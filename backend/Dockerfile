@@ -15,12 +15,4 @@ EXPOSE 8080
 # Tuned for Render Free 512MB RAM / fractional vCPU:
 # SerialGC avoids multi-thread GC thrash, TieredStopAtLevel=1 cuts cold-start time,
 # MaxRAMPercentage=62 leaves headroom for metaspace, threads, and OS buffers.
-ENTRYPOINT ["java", \
-  "-XX:+UseContainerSupport", \
-  "-XX:MaxRAMPercentage=62.0", \
-  "-XX:+UseSerialGC", \
-  "-XX:+TieredStopAtLevel=1", \
-  "-Xss512k", \
-  "-XX:ReservedCodeCacheSize=48m", \
-  "-Djava.security.egd=file:/dev/./urandom", \
-  "-jar", "app.jar"]
+ENTRYPOINT ["java", "-XX:+UseContainerSupport", "-XX:MaxRAMPercentage=62.0", "-XX:+UseSerialGC", "-XX:+TieredStopAtLevel=1", "-Xss512k", "-XX:ReservedCodeCacheSize=48m", "-Djava.security.egd=file:/dev/./urandom", "-jar", "app.jar"]
