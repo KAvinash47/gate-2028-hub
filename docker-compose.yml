@@ -1,0 +1,70 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: gatehub-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-gatehub}
+      POSTGRES_USER: ${DB_USER:-gatehub}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-gatehub} -d ${DB_NAME:-gatehub}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - gatehub-net
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: gatehub-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/${DB_NAME:-gatehub}
+      DB_USER: ${DB_USER:-gatehub}
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      SYNC_ACCESS_KEY: ${SYNC_ACCESS_KEY:?Set SYNC_ACCESS_KEY in .env}
+      DEFAULT_OWNER_ID: ${DEFAULT_OWNER_ID:-avinash}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-https://${APP_DOMAIN:-localhost}}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - gatehub-net
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: gatehub-caddy
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:-:80}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - .:/srv/site:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - gatehub-net
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:
+
+networks:
+  gatehub-net:
+    driver: bridge

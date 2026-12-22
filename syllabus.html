@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>GATE 2027 Syllabus Tracker — GATE 2028 Prep</title>
+  <meta name="theme-color" content="#161614">
+  <link rel="manifest" href="manifest.json">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%23161614'/%3E%3Cpath d='M7 8l2 2 4-4M7 15l2 2 4-4M15 8h3M15 15h3' fill='none' stroke='%23ffffff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="syllabus.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Skip to syllabus</a>
+
+  <!-- Single-Row Sticky Header -->
+  <header class="app-header">
+    <div class="container header-inner">
+      <div class="brand-group">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 11l3 3L22 4"></path>
+            <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path>
+          </svg>
+        </span>
+        <div>
+          <h1 class="app-title">GATE CS Syllabus Tracker</h1>
+          <p class="app-subtitle">2027 syllabus &amp; lecture-wise chapters</p>
+        </div>
+      </div>
+
+      <nav class="page-switch" aria-label="App pages">
+        <a href="index.html" class="page-link">Roadmap</a>
+        <a href="tracker.html" class="page-link">Daily tracker</a>
+        <a href="syllabus.html" class="page-link is-active" aria-current="page">Syllabus</a>
+      </nav>
+
+      <div class="header-actions">
+        <span id="save-indicator" class="save-indicator" aria-live="polite">Saved locally</span>
+        <button id="btn-export" class="btn btn-ghost" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="7 10 12 15 17 10"></polyline>
+            <line x1="12" y1="15" x2="12" y2="3"></line>
+          </svg>
+          <span>Export</span>
+        </button>
+        <label class="btn btn-ghost file-btn" tabindex="0">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="17 8 12 3 7 8"></polyline>
+            <line x1="12" y1="3" x2="12" y2="15"></line>
+          </svg>
+          <span>Import</span>
+          <input id="input-import" type="file" accept="application/json" hidden>
+        </label>
+        <button id="btn-reset" class="btn btn-ghost" type="button">Reset</button>
+        <button id="btn-add-subject" class="btn btn-primary" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="12" y1="5" x2="12" y2="19"></line>
+            <line x1="5" y1="12" x2="19" y2="12"></line>
+          </svg>
+          <span>Add subject</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" class="container main-layout">
+    <!-- Completion KPI Strip -->
+    <section class="kpi-strip" aria-label="Overall syllabus stats">
+      <div class="stat-block">
+        <span class="stat-label">Overall completion</span>
+        <div class="stat-value-row">
+          <span id="kpi-overall-pct" class="stat-value">0%</span>
+          <span id="kpi-chapters-done" class="stat-unit">0 / 0 ch</span>
+        </div>
+        <div class="meter-track" aria-hidden="true">
+          <div id="meter-overall" class="meter-fill meter-fill-done"></div>
+        </div>
+        <span id="kpi-overall-note" class="stat-note">Based on Lec, Notes &amp; PYQ checks</span>
+      </div>
+
+      <div class="stat-block">
+        <span class="stat-label">Weighted marks covered</span>
+        <div class="stat-value-row">
+          <span id="kpi-marks-covered" class="stat-value">0.0</span>
+          <span id="kpi-marks-total" class="stat-unit">/ 100m</span>
+        </div>
+        <div class="meter-track" aria-hidden="true">
+          <div id="meter-marks" class="meter-fill meter-fill-signal"></div>
+        </div>
+        <span id="kpi-marks-note" class="stat-note">100 marks remaining</span>
+      </div>
+
+      <div class="stat-block">
+        <span class="stat-label">Lectures &amp; notes</span>
+        <div class="stat-value-row">
+          <span id="kpi-lec-pct" class="stat-value">0%</span>
+          <span class="stat-unit">lec</span>
+          <span class="stat-sep">/</span>
+          <span id="kpi-notes-pct" class="stat-value-sm">0%</span>
+          <span class="stat-unit">notes</span>
+        </div>
+        <div class="meter-track" aria-hidden="true">
+          <div id="meter-lec" class="meter-fill meter-fill-bonus"></div>
+        </div>
+        <span id="kpi-pyq-note" class="stat-note">PYQs solved: 0%</span>
+      </div>
+
+      <div class="stat-block">
+        <span class="stat-label">Subjects completed</span>
+        <div class="stat-value-row">
+          <span id="kpi-subs-done" class="stat-value">0</span>
+          <span id="kpi-subs-total" class="stat-unit">/ 0</span>
+        </div>
+        <div class="meter-track" aria-hidden="true">
+          <div id="meter-subs" class="meter-fill meter-fill-done"></div>
+        </div>
+        <span id="kpi-remaining-note" class="stat-note">0 chapters left</span>
+      </div>
+    </section>
+
+    <!-- Controls Toolbar -->
+    <section class="panel controls-bar" aria-label="Filter and sort syllabus">
+      <div class="search-wrap">
+        <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="8"></circle>
+          <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+        </svg>
+        <input id="search-input" class="input search-input" type="search" placeholder="Search subject or chapter...">
+      </div>
+
+      <div class="filter-tabs" role="tablist" aria-label="Filter chapters">
+        <button class="filter-tab is-active" type="button" data-filter="all" role="tab" aria-selected="true">All</button>
+        <button class="filter-tab" type="button" data-filter="pending" role="tab" aria-selected="false">Remaining</button>
+        <button class="filter-tab" type="button" data-filter="done" role="tab" aria-selected="false">Completed</button>
+        <button class="filter-tab" type="button" data-filter="core" role="tab" aria-selected="false">GATE '27 core</button>
+      </div>
+
+      <div class="toolbar-right">
+        <select id="sort-select" class="input sort-select" aria-label="Sort subjects">
+          <option value="roadmap" selected>Roadmap order (Calendar)</option>
+          <option value="marks-desc">Marks: High to low</option>
+          <option value="marks-asc">Marks: Low to high</option>
+          <option value="pct-asc">Least complete first</option>
+          <option value="pct-desc">Most complete first</option>
+          <option value="name-asc">Name A to Z</option>
+        </select>
+        <button id="btn-expand-all" class="btn btn-secondary" type="button">Expand all</button>
+        <button id="btn-collapse-all" class="btn btn-ghost" type="button">Collapse all</button>
+      </div>
+    </section>
+
+    <!-- Priority Color Filter / Legend Strip -->
+    <section class="priority-bar" aria-label="GATE priority levels">
+      <span class="priority-hint">Click any chapter's color pill to change its GATE level:</span>
+      <div id="priority-filters" class="priority-filters"></div>
+    </section>
+
+    <!-- Subject Cards Container -->
+    <section id="subjects-list" class="subjects-list" aria-label="Subjects and chapters"></section>
+  </main>
+
+  <footer class="app-footer">
+    <div class="container footer-inner">
+      <span>Chapters sourced from your Telegram course and matched to the official IIT Madras GATE 2027 CS syllabus handbook.</span>
+      <span id="footer-echo">0 / 0 checks completed</span>
+    </div>
+  </footer>
+
+  <!-- Modal: Add / Edit Subject -->
+  <dialog id="modal-subject" class="modal" aria-labelledby="modal-subject-title">
+    <form id="form-subject" class="modal-inner" method="dialog">
+      <div class="modal-head">
+        <h3 id="modal-subject-title" class="modal-title">Add subject</h3>
+        <button class="icon-btn" type="button" data-close-modal="modal-subject" aria-label="Close">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <input type="hidden" id="sub-edit-id">
+      <label class="field">
+        <span class="field-label">Subject name</span>
+        <input id="sub-name" class="input" type="text" maxlength="48" placeholder="e.g. Machine Learning" required>
+      </label>
+      <div class="field-row">
+        <label class="field">
+          <span class="field-label">Marks weight</span>
+          <input id="sub-marks" class="input num-input" type="number" min="0" max="100" step="0.5" value="5" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Alignment tier</span>
+          <select id="sub-tier" class="input">
+            <option value="tier1">Backend core (Tier 1)</option>
+            <option value="tier2">Math &amp; GA (Tier 2)</option>
+            <option value="tier3">GATE focus (Tier 3)</option>
+          </select>
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button id="btn-del-subject" class="btn btn-danger" type="button" hidden>Delete subject</button>
+        <div class="modal-foot-right">
+          <button class="btn btn-ghost" type="button" data-close-modal="modal-subject">Cancel</button>
+          <button class="btn btn-primary" type="submit">Save subject</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modal: Reset Confirmation -->
+  <dialog id="modal-reset" class="modal" aria-labelledby="modal-reset-title">
+    <div class="modal-inner">
+      <div class="modal-head">
+        <h3 id="modal-reset-title" class="modal-title">Reset syllabus checklist?</h3>
+        <button class="icon-btn" type="button" data-close-modal="modal-reset" aria-label="Close">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <p class="modal-desc">This restores all default Telegram chapters and clears your checkmarks. Export first if you want a backup.</p>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" type="button" data-close-modal="modal-reset">Cancel</button>
+        <button id="btn-confirm-reset" class="btn btn-danger" type="button">Reset syllabus</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="level-popover" class="level-popover" role="menu" aria-label="Choose chapter priority level" hidden></div>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="sync.js"></script>
+  <script src="syllabus.js"></script>
+</body>
+</html>

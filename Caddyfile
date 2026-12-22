@@ -1,0 +1,24 @@
+{$APP_DOMAIN::80} {
+	encode gzip zstd
+
+	# Proxy API traffic to Spring Boot backend
+	handle /api/* {
+		reverse_proxy backend:8080
+	}
+
+	# Serve frontend static files + PWA assets (block backend/deploy internals)
+	handle {
+		@private path /backend/* /.env* /docker-compose.yml /Caddyfile /DEPLOY_ORACLE_CLOUD.md
+		respond @private 404
+
+		root * /srv/site
+		file_server
+
+		header {
+			X-Content-Type-Options nosniff
+			X-Frame-Options DENY
+			Referrer-Policy strict-origin-when-cross-origin
+		}
+		header /sw.js Cache-Control "no-cache"
+	}
+}

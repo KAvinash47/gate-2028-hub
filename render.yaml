@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: gate-2028-hub-api
+    runtime: docker
+    plan: free
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: DB_URL
+        sync: false
+      - key: DB_USER
+        sync: false
+      - key: DB_PASSWORD
+        sync: false
+      - key: SYNC_ACCESS_KEY
+        generateValue: true
+      - key: DEFAULT_OWNER_ID
+        value: avinash
+      - key: ALLOWED_ORIGINS
+        sync: false

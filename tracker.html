@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Daily Consistency Tracker — GATE 2028</title>
+  <meta name="theme-color" content="#161614">
+  <link rel="manifest" href="manifest.json">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%23161614'/%3E%3Ccircle cx='12' cy='12' r='6' fill='none' stroke='%23ffffff' stroke-width='2'/%3E%3Cpolyline points='12 8.5 12 12 14.5 13.5' stroke='%23ffffff' stroke-width='2' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="tracker.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Skip to tracker</a>
+
+  <!-- Single-Row Sticky Header -->
+  <header class="app-header">
+    <div class="container header-inner">
+      <div class="brand-group">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+            <line x1="7" y1="9" x2="10" y2="9"></line>
+            <line x1="14" y1="9" x2="17" y2="9"></line>
+            <line x1="7" y1="14" x2="10" y2="14"></line>
+            <line x1="14" y1="14" x2="17" y2="14"></line>
+          </svg>
+        </span>
+        <div>
+          <h1 class="app-title">Daily Consistency Tracker</h1>
+          <p class="app-subtitle">GATE 2028 study log and backlog buffer</p>
+        </div>
+      </div>
+
+      <nav class="page-switch" aria-label="App pages">
+        <a href="index.html" class="page-link">Roadmap</a>
+        <a href="tracker.html" class="page-link is-active" aria-current="page">Daily tracker</a>
+        <a href="syllabus.html" class="page-link">Syllabus</a>
+      </nav>
+
+      <div class="header-actions">
+        <span id="save-indicator" class="save-indicator" aria-live="polite">Saved locally</span>
+        <button id="btn-export" class="btn btn-ghost" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="7 10 12 15 17 10"></polyline>
+            <line x1="12" y1="15" x2="12" y2="3"></line>
+          </svg>
+          <span>Export</span>
+        </button>
+        <label class="btn btn-ghost file-btn" tabindex="0">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="17 8 12 3 7 8"></polyline>
+            <line x1="12" y1="3" x2="12" y2="15"></line>
+          </svg>
+          <span>Import</span>
+          <input id="input-import" type="file" accept="application/json" hidden>
+        </label>
+        <button id="btn-exempt-range" class="btn btn-secondary" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="18" rx="2"></rect>
+            <line x1="16" y1="2" x2="16" y2="6"></line>
+            <line x1="8" y1="2" x2="8" y2="6"></line>
+            <line x1="3" y1="10" x2="21" y2="10"></line>
+            <path d="M9 16l2 2 4-4"></path>
+          </svg>
+          <span>Plan off-days</span>
+        </button>
+        <button id="btn-settings" class="btn btn-ghost" type="button" aria-label="Goal settings" title="Goal settings">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+          <span>Goals</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" class="container main-layout">
+    <!-- Top Focus Row: Auto Timer + Today Manual Logger + Skip Day -->
+    <section class="today-band" aria-label="Today's study controls">
+      <div class="panel timer-panel">
+        <div class="timer-head">
+          <div>
+            <h2 class="panel-title" id="today-heading">Today's session</h2>
+            <p class="panel-subtitle" id="today-goal-label">Target: 3.0 hrs</p>
+          </div>
+          <button id="btn-skip-today" class="btn btn-exempt" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9"></circle>
+              <line x1="8" y1="12" x2="16" y2="12"></line>
+            </svg>
+            <span id="skip-today-label">Can't study today (Off / Tour)</span>
+          </button>
+        </div>
+
+        <div class="timer-body">
+          <div class="clock-block">
+            <span id="timer-display" class="timer-display" aria-live="off">00:00:00</span>
+            <span id="timer-state-text" class="timer-state-text">Auto mode ready</span>
+          </div>
+
+          <div class="timer-controls">
+            <select id="timer-subject" class="input select-subject" aria-label="Subject for this study session"></select>
+            <div class="timer-btns">
+              <button id="btn-timer-toggle" class="btn btn-primary btn-lg" type="button">
+                <svg id="timer-toggle-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <polygon points="6 4 20 12 6 20 6 4"></polygon>
+                </svg>
+                <span id="timer-toggle-text">Start timer</span>
+              </button>
+              <button id="btn-timer-save" class="btn btn-secondary btn-lg" type="button" disabled>Save session</button>
+              <button id="btn-timer-discard" class="btn btn-ghost btn-lg" type="button" disabled>Reset</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="today-progress-wrap">
+          <div class="today-progress-meta">
+            <span id="today-progress-text">0.0h logged today</span>
+            <span id="today-remaining-text">3.0h left for today's goal</span>
+          </div>
+          <div class="meter-track" aria-hidden="true">
+            <div id="today-meter" class="meter-fill meter-fill-done"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Manual Entry Panel -->
+      <div class="panel manual-panel">
+        <div class="manual-head">
+          <h2 class="panel-title">Log manually</h2>
+          <p class="panel-subtitle">Type hours for today or any past date</p>
+        </div>
+        <form id="form-manual" class="manual-form">
+          <div class="field-row">
+            <label class="field">
+              <span class="field-label">Date</span>
+              <input id="manual-date" class="input" type="date" required>
+            </label>
+            <label class="field">
+              <span class="field-label">Hours studied</span>
+              <input id="manual-hours" class="input num-input" type="number" min="0" max="24" step="0.25" placeholder="e.g. 2.5" required>
+            </label>
+          </div>
+          <div class="quick-bumps" aria-label="Quick add hours">
+            <button type="button" class="bump-btn" data-bump="0.5">+30m</button>
+            <button type="button" class="bump-btn" data-bump="1">+1h</button>
+            <button type="button" class="bump-btn" data-bump="2">+2h</button>
+            <button type="button" class="bump-btn" data-bump="3">+3h</button>
+          </div>
+          <div class="field-row">
+            <label class="field">
+              <span class="field-label">Subject</span>
+              <select id="manual-subject" class="input"></select>
+            </label>
+            <label class="field">
+              <span class="field-label">Note (optional)</span>
+              <input id="manual-note" class="input" type="text" maxlength="60" placeholder="e.g. CN TCP + PYQs">
+            </label>
+          </div>
+          <button class="btn btn-primary" type="submit">Add to day log</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- Motivation KPI Strip -->
+    <section class="kpi-strip" aria-label="Consistency metrics">
+      <div class="stat-block">
+        <span class="stat-label">Current streak</span>
+        <div class="stat-value-row">
+          <span id="kpi-streak" class="stat-value">0</span>
+          <span class="stat-unit">days</span>
+        </div>
+        <span id="kpi-best-streak" class="stat-note">Best streak: 0 days</span>
+      </div>
+
+      <div class="stat-block">
+        <span class="stat-label">Backlog buffer</span>
+        <div class="stat-value-row">
+          <span id="kpi-backlog" class="stat-value">0.0</span>
+          <span class="stat-unit">hrs</span>
+        </div>
+        <span id="kpi-backlog-note" class="stat-note">Extra hours pay down backlog</span>
+      </div>
+
+      <div class="stat-block">
+        <span class="stat-label" id="kpi-range-total-label">Studied in window</span>
+        <div class="stat-value-row">
+          <span id="kpi-range-total" class="stat-value">0.0</span>
+          <span id="kpi-range-goal" class="stat-unit">/ 0h</span>
+        </div>
+        <div class="meter-track" aria-hidden="true">
+          <div id="meter-range" class="meter-fill meter-fill-signal"></div>
+        </div>
+        <span id="kpi-range-pct-note" class="stat-note">0% of goal hit</span>
+      </div>
+
+      <div class="stat-block">
+        <span class="stat-label">Lifetime hours</span>
+        <div class="stat-value-row">
+          <span id="kpi-lifetime" class="stat-value">0.0</span>
+          <span class="stat-unit">hrs</span>
+        </div>
+        <span id="kpi-days-meta" class="stat-note">0 study days logged</span>
+      </div>
+    </section>
+
+    <!-- GitHub-style Consistency Heatmap -->
+    <section class="panel heatmap-panel" aria-label="Consistency heatmap">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">Consistency heatmap</h2>
+          <p class="panel-subtitle" id="heatmap-subtitle">Click any square to log hours or mark an exempt off-day</p>
+        </div>
+        <div class="range-controls" role="tablist" aria-label="Visibility window">
+          <button class="range-tab" type="button" data-range="day" role="tab" aria-selected="false">Day</button>
+          <button class="range-tab" type="button" data-range="week" role="tab" aria-selected="false">Week</button>
+          <button class="range-tab is-active" type="button" data-range="month" role="tab" aria-selected="true">Month</button>
+          <button class="range-tab" type="button" data-range="3m" role="tab" aria-selected="false">3 Months</button>
+          <button class="range-tab" type="button" data-range="6m" role="tab" aria-selected="false">6 Months</button>
+        </div>
+      </div>
+
+      <div class="heatmap-scroll">
+        <div class="heatmap-layout">
+          <div class="heatmap-weekdays" aria-hidden="true">
+            <span>Mon</span>
+            <span></span>
+            <span>Wed</span>
+            <span></span>
+            <span>Fri</span>
+            <span></span>
+            <span>Sun</span>
+          </div>
+          <div class="heatmap-right">
+            <div id="heatmap-months" class="heatmap-months" aria-hidden="true"></div>
+            <div id="heatmap-grid" class="heatmap-grid" role="grid" aria-label="Daily study heatmap"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="heatmap-footer">
+        <span id="heatmap-summary-line" class="stat-note">Daily goal: 3h weekdays, 4.5h Sat & Sun</span>
+        <div class="heatmap-legend" aria-label="Heatmap legend">
+          <span>Less</span>
+          <span class="heat-cell heat-0"></span>
+          <span class="heat-cell heat-1"></span>
+          <span class="heat-cell heat-2"></span>
+          <span class="heat-cell heat-3"></span>
+          <span class="heat-cell heat-4"></span>
+          <span>More</span>
+          <span class="legend-sep" aria-hidden="true"></span>
+          <span class="heat-cell heat-exempt"></span>
+          <span>Off / Tour</span>
+        </div>
+      </div>
+      <div id="heat-tooltip" class="heat-tooltip" hidden></div>
+    </section>
+
+    <!-- Study Hours Chart + Breakdown Table -->
+    <section class="insights-band" aria-label="Study charts and history">
+      <div class="panel chart-panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title" id="chart-title">Hours studied vs daily goal</h2>
+            <p class="panel-subtitle" id="chart-subtitle">Filtered to your active visibility window</p>
+          </div>
+          <div class="chart-legend">
+            <span class="legend-item"><span class="legend-swatch swatch-hit"></span>Goal met</span>
+            <span class="legend-item"><span class="legend-swatch swatch-short"></span>Below goal</span>
+            <span class="legend-item"><span class="legend-swatch swatch-exempt"></span>Off / Tour</span>
+          </div>
+        </div>
+        <div class="chart-wrap">
+          <svg id="hours-chart" class="hours-chart" role="img" aria-label="Bar chart of study hours against daily goal"></svg>
+          <div id="chart-tooltip" class="heat-tooltip" hidden></div>
+        </div>
+      </div>
+
+      <div class="panel history-panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">Detailed breakdown</h2>
+            <p class="panel-subtitle">Day-wise, month-wise, and subject-wise progress</p>
+          </div>
+          <div class="range-controls" role="tablist" aria-label="Breakdown view">
+            <button class="bd-tab is-active" type="button" data-bd="days" role="tab" aria-selected="true">By day</button>
+            <button class="bd-tab" type="button" data-bd="months" role="tab" aria-selected="false">By month</button>
+            <button class="bd-tab" type="button" data-bd="subjects" role="tab" aria-selected="false">By subject</button>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead id="breakdown-head"></thead>
+            <tbody id="breakdown-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="app-footer">
+    <div class="container footer-inner">
+      <span>Auto timer keeps running accurately across refreshes. Off / Tour days protect your streak and add zero backlog.</span>
+      <span id="footer-start-echo">Tracking from 2026-12-21</span>
+    </div>
+  </footer>
+
+  <!-- Modal: Edit / Skip Specific Day -->
+  <dialog id="modal-day" class="modal" aria-labelledby="modal-day-title">
+    <form id="form-day" class="modal-inner" method="dialog">
+      <div class="modal-head">
+        <h3 id="modal-day-title" class="modal-title">Edit day</h3>
+        <button class="icon-btn" type="button" data-close-modal="modal-day" aria-label="Close">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <p id="modal-day-meta" class="modal-desc">Goal: 3.0 hrs</p>
+      <input type="hidden" id="day-edit-date">
+
+      <label class="toggle-row">
+        <input id="day-exempt-toggle" type="checkbox">
+        <span><strong>Mark as Off / Tour day</strong> (excluded from backlog & keeps streak safe)</span>
+      </label>
+
+      <label class="field" id="day-reason-field" hidden>
+        <span class="field-label">Reason</span>
+        <select id="day-exempt-reason" class="input">
+          <option value="Tour / Travel">Tour / Travel</option>
+          <option value="College Exam">College Exam</option>
+          <option value="Sick / Rest">Sick / Rest</option>
+          <option value="Festival / Family">Festival / Family</option>
+          <option value="Planned Break">Planned Break</option>
+        </select>
+      </label>
+
+      <div class="field-row">
+        <label class="field">
+          <span class="field-label">Total manual hours (or add session below)</span>
+          <input id="day-manual-hours" class="input num-input" type="number" min="0" max="24" step="0.25" value="0">
+        </label>
+        <label class="field">
+          <span class="field-label">Day note</span>
+          <input id="day-note" class="input" type="text" maxlength="80" placeholder="Optional note...">
+        </label>
+      </div>
+
+      <div id="day-sessions-wrap" class="sessions-wrap" hidden>
+        <span class="field-label">Logged sessions</span>
+        <div id="day-sessions-list" class="sessions-list"></div>
+      </div>
+
+      <div class="modal-foot">
+        <button id="btn-clear-day" class="btn btn-danger" type="button">Clear day</button>
+        <div class="modal-foot-right">
+          <button class="btn btn-ghost" type="button" data-close-modal="modal-day">Cancel</button>
+          <button class="btn btn-primary" type="submit">Save day</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modal: Plan Multi-Day Off / Tour Window -->
+  <dialog id="modal-exempt-range" class="modal" aria-labelledby="modal-range-title">
+    <form id="form-exempt-range" class="modal-inner" method="dialog">
+      <div class="modal-head">
+        <h3 id="modal-range-title" class="modal-title">Plan off / tour window</h3>
+        <button class="icon-btn" type="button" data-close-modal="modal-exempt-range" aria-label="Close">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <p class="modal-desc">Days in this window won't add backlog or break your streak (great for tours, college exams, or travel).</p>
+      <div class="field-row">
+        <label class="field">
+          <span class="field-label">From date</span>
+          <input id="range-start" class="input" type="date" required>
+        </label>
+        <label class="field">
+          <span class="field-label">To date</span>
+          <input id="range-end" class="input" type="date" required>
+        </label>
+      </div>
+      <label class="field">
+        <span class="field-label">Reason</span>
+        <select id="range-reason" class="input">
+          <option value="Tour / Travel">Tour / Travel</option>
+          <option value="College Exam">College Exam</option>
+          <option value="Sick / Rest">Sick / Rest</option>
+          <option value="Festival / Family">Festival / Family</option>
+          <option value="Planned Break">Planned Break</option>
+        </select>
+      </label>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" type="button" data-close-modal="modal-exempt-range">Cancel</button>
+        <button class="btn btn-primary" type="submit">Mark days exempt</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modal: Goal Settings -->
+  <dialog id="modal-settings" class="modal" aria-labelledby="modal-settings-title">
+    <form id="form-settings" class="modal-inner" method="dialog">
+      <div class="modal-head">
+        <h3 id="modal-settings-title" class="modal-title">Study goal settings</h3>
+        <button class="icon-btn" type="button" data-close-modal="modal-settings" aria-label="Close">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+      <div class="field-row">
+        <label class="field">
+          <span class="field-label">Mon–Fri daily goal (hrs)</span>
+          <input id="set-weekday-goal" class="input num-input" type="number" min="0.5" max="16" step="0.5" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Sat–Sun daily goal (hrs)</span>
+          <input id="set-weekend-goal" class="input num-input" type="number" min="0.5" max="16" step="0.5" required>
+        </label>
+      </div>
+      <label class="field">
+        <span class="field-label">Backlog tracking start date</span>
+        <input id="set-start-date" class="input" type="date" required>
+        <span class="field-hint">Days before this date never count as missed backlog.</span>
+      </label>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" type="button" data-close-modal="modal-settings">Cancel</button>
+        <button class="btn btn-primary" type="submit">Save goals</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="sync.js"></script>
+  <script src="tracker.js"></script>
+</body>
+</html>
