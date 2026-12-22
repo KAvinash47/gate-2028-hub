@@ -98,14 +98,25 @@
         weekdayGoal: 3.0,
         weekendGoal: 4.5,
         startDate: getTodayKey(),
+        maintenanceMode: false,
+        savedGoalBackup: null,
+        implementationIntention: "",
+        amnestyNote: "",
+        amnestyHours: 0,
       },
-      // Map of YYYY-MM-DD -> { manualHours: number, sessions: [{ id, hours, subject, note, source, ts }], exempt: boolean, exemptReason: string, note: string }
+      // Map of YYYY-MM-DD -> { manualHours, sessions: [{ id, hours, subject, chapter, note, brainDump, distractions, mode, source, ts }], exempt, exemptReason, note }
       logs: {},
+      freezes: {
+        usedDates: [],
+      },
       timer: {
         running: false,
         startedAt: null,
         accumulatedMs: 0,
         subject: DEFAULT_SUBJECTS[0],
+        chapter: "",
+        mode: "flow",
+        distractions: 0,
       },
     };
   }
@@ -116,6 +127,9 @@
   function hasSafeKey(k) {
     return typeof k === "string" && !FORBIDDEN_KEYS.has(k);
   }
+
+  const VALID_TIMER_MODES = new Set(["flow", "pomo25", "pomo50"]);
+  const MODE_DURATION_MS = { flow: 0, pomo25: 25 * 60 * 1000, pomo50: 50 * 60 * 1000 };
 
   function sanitizeTrackerState(parsed) {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
@@ -138,11 +152,16 @@
         .filter((s) => s && typeof s === "object" && !Array.isArray(s))
         .map((s) => {
           const hrs = Number(s.hours);
+          const dist = Number(s.distractions);
           return {
             id: typeof s.id === "string" ? s.id.slice(0, 64) : `s-${Date.now()}`,
             hours: Number.isFinite(hrs) ? Math.max(0, Math.min(24, hrs)) : 0,
             subject: typeof s.subject === "string" ? s.subject.slice(0, 64) : "General / Revision",
+            chapter: typeof s.chapter === "string" ? s.chapter.slice(0, 120) : "",
             note: typeof s.note === "string" ? s.note.slice(0, 120) : "",
+            brainDump: typeof s.brainDump === "string" ? s.brainDump.slice(0, 400) : "",
+            distractions: Number.isFinite(dist) ? Math.max(0, Math.min(999, Math.round(dist))) : 0,
+            mode: VALID_TIMER_MODES.has(s.mode) ? s.mode : "flow",
             source: s.source === "timer" ? "timer" : "manual",
             ts: Number.isFinite(Number(s.ts)) ? Number(s.ts) : 0,
           };
@@ -157,6 +176,20 @@
       dayCount++;
     }
 
+    const rawBackup = parsed.settings?.savedGoalBackup;
+    const savedGoalBackup = rawBackup && typeof rawBackup === "object" && !Array.isArray(rawBackup)
+      && Number.isFinite(Number(rawBackup.weekdayGoal)) && Number.isFinite(Number(rawBackup.weekendGoal))
+      ? {
+          weekdayGoal: Math.max(0.5, Math.min(16, Number(rawBackup.weekdayGoal))),
+          weekendGoal: Math.max(0.5, Math.min(16, Number(rawBackup.weekendGoal))),
+        }
+      : null;
+
+    const rawUsedFreezes = Array.isArray(parsed.freezes?.usedDates) ? parsed.freezes.usedDates : [];
+    const usedDates = [...new Set(rawUsedFreezes.filter((d) => typeof d === "string" && SAFE_DATE_RE.test(d)))].slice(-365);
+
+    const rawAmnesty = Number(parsed.settings?.amnestyHours);
+    const rawDist = Number(parsed.timer?.distractions);
     return {
       settings: {
         weekdayGoal: Number.isFinite(wg) && wg > 0 ? Math.max(0.5, Math.min(16, wg)) : 3.0,
@@ -164,13 +197,28 @@
         startDate: typeof parsed.settings?.startDate === "string" && SAFE_DATE_RE.test(parsed.settings.startDate)
           ? parsed.settings.startDate
           : getTodayKey(),
+        maintenanceMode: Boolean(parsed.settings?.maintenanceMode),
+        savedGoalBackup,
+        implementationIntention: typeof parsed.settings?.implementationIntention === "string"
+          ? parsed.settings.implementationIntention.slice(0, 200)
+          : "",
+        amnestyNote: typeof parsed.settings?.amnestyNote === "string"
+          ? parsed.settings.amnestyNote.slice(0, 200)
+          : "",
+        amnestyHours: Number.isFinite(rawAmnesty) ? Math.max(0, Math.min(5000, rawAmnesty)) : 0,
       },
       logs: cleanLogs,
+      freezes: {
+        usedDates,
+      },
       timer: {
         running: Boolean(parsed.timer?.running),
         startedAt: Number.isFinite(Number(parsed.timer?.startedAt)) ? Number(parsed.timer.startedAt) : null,
         accumulatedMs: Number.isFinite(Number(parsed.timer?.accumulatedMs)) ? Math.max(0, Number(parsed.timer.accumulatedMs)) : 0,
         subject: typeof parsed.timer?.subject === "string" ? parsed.timer.subject.slice(0, 64) : DEFAULT_SUBJECTS[0],
+        chapter: typeof parsed.timer?.chapter === "string" ? parsed.timer.chapter.slice(0, 120) : "",
+        mode: VALID_TIMER_MODES.has(parsed.timer?.mode) ? parsed.timer.mode : "flow",
+        distractions: Number.isFinite(rawDist) ? Math.max(0, Math.min(999, Math.round(rawDist))) : 0,
       },
     };
   }
@@ -196,20 +244,58 @@
   let activeRange = "month";
   let activeBreakdown = "days";
   let toastTimer = null;
+  let lastSavedSessionRef = null;
+  let pomoCompletedForRun = false;
+  let focusAudioCtx = null;
+  let focusAudioNodes = null;
+  let undoMgr = null;
 
   const els = {
+    nbaHeroCard: document.getElementById("nba-hero-card"),
+    trackerBanners: document.getElementById("tracker-banners"),
+    btnUndo: document.getElementById("btn-undo"),
     todayHeading: document.getElementById("today-heading"),
     todayGoalLabel: document.getElementById("today-goal-label"),
     btnSkipToday: document.getElementById("btn-skip-today"),
     skipTodayLabel: document.getElementById("skip-today-label"),
+    focusAudioSelect: document.getElementById("focus-audio-select"),
+    btnDistraction: document.getElementById("btn-distraction"),
     timerDisplay: document.getElementById("timer-display"),
     timerStateText: document.getElementById("timer-state-text"),
+    earnedBreakNote: document.getElementById("earned-break-note"),
     timerSubject: document.getElementById("timer-subject"),
+    timerChapter: document.getElementById("timer-chapter"),
     btnTimerToggle: document.getElementById("btn-timer-toggle"),
     timerToggleText: document.getElementById("timer-toggle-text"),
     timerToggleIcon: document.getElementById("timer-toggle-icon"),
     btnTimerSave: document.getElementById("btn-timer-save"),
     btnTimerDiscard: document.getElementById("btn-timer-discard"),
+    brainDumpDrawer: document.getElementById("brain-dump-drawer"),
+    brainDumpTitle: document.getElementById("brain-dump-title"),
+    brainDumpText: document.getElementById("brain-dump-text"),
+    btnDumpSave: document.getElementById("btn-dump-save"),
+    btnDumpSkip: document.getElementById("btn-dump-skip"),
+    implementationIntentionEcho: document.getElementById("implementation-intention-echo"),
+    btnWeeklyReview: document.getElementById("btn-weekly-review"),
+    btnSnapshotCard: document.getElementById("btn-snapshot-card"),
+    freezeBadge: document.getElementById("freeze-badge"),
+    btnUseFreeze: document.getElementById("btn-use-freeze"),
+    backlogActionsRow: document.getElementById("backlog-actions-row"),
+    backlogPayoffNote: document.getElementById("backlog-payoff-note"),
+    btnAmnesty: document.getElementById("btn-amnesty"),
+    modalWeeklyReview: document.getElementById("modal-weekly-review"),
+    reviewKpis: document.getElementById("review-kpis"),
+    reviewSubjectBars: document.getElementById("review-subject-bars"),
+    reviewIntention: document.getElementById("review-intention"),
+    reviewPeakNote: document.getElementById("review-peak-note"),
+    btnSaveIntention: document.getElementById("btn-save-intention"),
+    modalSnapshot: document.getElementById("modal-snapshot"),
+    snapshotCanvas: document.getElementById("snapshot-canvas"),
+    btnDownloadSnapshot: document.getElementById("btn-download-snapshot"),
+    modalAmnesty: document.getElementById("modal-amnesty"),
+    formAmnesty: document.getElementById("form-amnesty"),
+    amnestyDesc: document.getElementById("amnesty-desc"),
+    amnestyNote: document.getElementById("amnesty-note"),
     todayProgressText: document.getElementById("today-progress-text"),
     todayRemainingText: document.getElementById("today-remaining-text"),
     todayMeter: document.getElementById("today-meter"),
@@ -285,11 +371,85 @@
 
   function showToast(msg) {
     clearTimeout(toastTimer);
+    els.toast.classList.remove("has-action");
     els.toast.textContent = msg;
     els.toast.hidden = false;
     toastTimer = setTimeout(() => {
       els.toast.hidden = true;
     }, 2800);
+  }
+
+  function pushUndo(label) {
+    if (undoMgr) undoMgr.push(label);
+  }
+
+  function playChime() {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      const ctx = new AC();
+      [523.25, 659.25, 783.99].forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.001, ctx.currentTime + i * 0.14);
+        gain.gain.exponentialRampToValueAtTime(0.12, ctx.currentTime + i * 0.14 + 0.03);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.14 + 0.35);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(ctx.currentTime + i * 0.14);
+        osc.stop(ctx.currentTime + i * 0.14 + 0.38);
+      });
+    } catch {
+      // Ignore audio errors
+    }
+  }
+
+  function setFocusAudio(kind) {
+    if (focusAudioNodes) {
+      try { focusAudioNodes.source.stop(); } catch { /* ignore */ }
+      try { focusAudioNodes.gain.disconnect(); } catch { /* ignore */ }
+      focusAudioNodes = null;
+    }
+    if (kind === "off") return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!focusAudioCtx) focusAudioCtx = new AC();
+      if (focusAudioCtx.state === "suspended") focusAudioCtx.resume();
+      const bufSize = focusAudioCtx.sampleRate * 2;
+      const buffer = focusAudioCtx.createBuffer(1, bufSize, focusAudioCtx.sampleRate);
+      const data = buffer.getChannelData(0);
+      let lastOut = 0;
+      for (let i = 0; i < bufSize; i++) {
+        const white = Math.random() * 2 - 1;
+        if (kind === "brown") {
+          data[i] = (lastOut + 0.02 * white) / 1.02;
+          lastOut = data[i];
+          data[i] *= 2.4;
+        } else {
+          // Soft rain: gentle pink-ish filtered noise
+          data[i] = (lastOut * 0.72 + white * 0.28) * 0.45;
+          lastOut = data[i];
+        }
+      }
+      const source = focusAudioCtx.createBufferSource();
+      source.buffer = buffer;
+      source.loop = true;
+      const filter = focusAudioCtx.createBiquadFilter();
+      filter.type = "lowpass";
+      filter.frequency.value = kind === "brown" ? 320 : 1200;
+      const gain = focusAudioCtx.createGain();
+      gain.gain.value = kind === "brown" ? 0.24 : 0.16;
+      source.connect(filter);
+      filter.connect(gain);
+      gain.connect(focusAudioCtx.destination);
+      source.start();
+      focusAudioNodes = { source, gain };
+    } catch {
+      showToast("Focus audio unavailable in this browser.");
+    }
   }
 
   function ensureDay(key) {
@@ -361,6 +521,8 @@
     let lifetimeHours = 0;
     let studyDays = 0;
     let exemptDays = 0;
+    let totalGoalHitDays = 0;
+    const freezeSet = new Set(state.freezes?.usedDates || []);
 
     // Collect all tracked keys from startDate through today (plus any older manually logged keys)
     const loggedKeys = Object.keys(state.logs).sort();
@@ -382,38 +544,50 @@
       const goal = getGoalForDate(key);
       const studied = getStudiedForDate(key);
       const isExempt = Boolean(entry?.exempt);
+      const isFrozen = freezeSet.has(key);
       const isToday = key === todayKey;
 
-      if (isExempt) {
-        exemptDays++;
-        // Exempt/tour days protect streak without adding backlog
-        dayStatusList.push({ key, goal, studied, isExempt, isToday, met: true });
+      if (isExempt || isFrozen) {
+        if (isExempt) exemptDays++;
+        // Exempt/tour or freeze-protected days protect streak without adding backlog
+        dayStatusList.push({ key, goal, studied, isExempt, isFrozen, isToday, met: true });
         continue;
       }
 
       const met = studied >= goal - 1e-6;
       if (met) {
         runningStreak++;
+        totalGoalHitDays++;
         bestStreak = Math.max(bestStreak, runningStreak);
         surplusPaid += studied - goal;
       } else if (!isToday) {
         runningStreak = 0;
         grossMissed += goal - studied;
       }
-      dayStatusList.push({ key, goal, studied, isExempt, isToday, met });
+      dayStatusList.push({ key, goal, studied, isExempt, isFrozen, isToday, met });
     }
 
     // Current streak: walk backwards from today (if today isn't done yet, don't break yesterday's live streak)
     for (let i = dayStatusList.length - 1; i >= 0; i--) {
       const row = dayStatusList[i];
-      if (row.isExempt) continue;
+      if (row.isExempt || row.isFrozen) continue;
       if (row.met) currentStreak++;
       else if (row.isToday) continue;
       else break;
     }
 
-    const netBacklog = Math.max(0, grossMissed - surplusPaid);
-    const excessBank = Math.max(0, surplusPaid - grossMissed);
+    const earnedFreezes = Math.floor(totalGoalHitDays / 7);
+    const usedFreezeCount = (state.freezes?.usedDates || []).length;
+    const availableFreezes = Math.max(0, Math.min(3, earnedFreezes - usedFreezeCount));
+
+    const yesterdayKey = toDateKey(addDays(today, -1));
+    const yesterdayRow = dayStatusList.find((r) => r.key === yesterdayKey);
+    const missedYesterday = Boolean(yesterdayRow && !yesterdayRow.met && !yesterdayRow.isExempt && !yesterdayRow.isFrozen);
+
+    const amnestyHours = Math.max(0, Number(state.settings?.amnestyHours) || 0);
+    const adjustedMissed = Math.max(0, grossMissed - amnestyHours);
+    const netBacklog = Math.max(0, adjustedMissed - surplusPaid);
+    const excessBank = Math.max(0, surplusPaid - adjustedMissed);
 
     // Active range stats
     const bounds = getRangeBounds(activeRange);
@@ -477,8 +651,14 @@
     return {
       todayKey,
       startKey,
+      yesterdayKey,
+      missedYesterday,
+      availableFreezes,
+      earnedFreezes,
+      totalGoalHitDays,
       netBacklog,
       grossMissed,
+      adjustedMissed,
       surplusPaid,
       excessBank,
       lifetimeHours,
@@ -495,6 +675,167 @@
     };
   }
 
+  function renderNextBestActionAndBanners(m) {
+    if (els.nbaHeroCard && window.GateShared) {
+      const nba = window.GateShared.computeNextBestAction();
+      const readiness = window.GateShared.computeReadinessScore();
+      if (!nba) {
+        els.nbaHeroCard.hidden = true;
+      } else {
+        els.nbaHeroCard.hidden = false;
+        els.nbaHeroCard.innerHTML = `
+          <div class="nba-main">
+            <span class="nba-kicker">Today's Next Best Action${nba.monthLabel ? ` · ${escapeHtml(nba.monthLabel)}` : ""}</span>
+            <div class="nba-title">${escapeHtml(nba.trackerSubject)}: ${escapeHtml(nba.chapterTitle)}</div>
+            <div class="nba-meta">Next step: <strong>${escapeHtml(nba.step)}</strong> (~${nba.estMin}m) · Readiness ${readiness.score}% weighted</div>
+          </div>
+          <div class="nba-actions">
+            <span class="readiness-pill" title="Weighted by marks × completion × freshness">Readiness <strong>${readiness.score}%</strong></span>
+            <button id="btn-nba-load" type="button" class="btn btn-primary">Start Session</button>
+          </div>
+        `;
+        const loadBtn = document.getElementById("btn-nba-load");
+        if (loadBtn) {
+          loadBtn.addEventListener("click", () => {
+            applySessionPreset(nba.trackerSubject, nba.chapterTitle, "pomo50", true);
+          });
+        }
+      }
+    }
+
+    if (els.trackerBanners) {
+      els.trackerBanners.innerHTML = "";
+      const examPhase = window.GateShared ? window.GateShared.detectExamPhase() : null;
+      if (examPhase || state.settings.maintenanceMode) {
+        const b = document.createElement("div");
+        b.className = "soft-banner is-exam";
+        if (state.settings.maintenanceMode) {
+          b.innerHTML = `<span><strong>Maintenance Mode active (1.0h/day)</strong>${examPhase ? ` for ${escapeHtml(examPhase.label)} ${escapeHtml(examPhase.tag)}` : ""}. Protect your streak during exams!</span>
+            <div class="soft-banner-actions"><button type="button" id="btn-exit-maint" class="btn btn-secondary btn-sm">Restore normal goal</button></div>`;
+          b.querySelector("#btn-exit-maint").addEventListener("click", () => {
+            pushUndo("Exit Maintenance Mode");
+            const bak = state.settings.savedGoalBackup || { weekdayGoal: 3.0, weekendGoal: 4.5 };
+            state.settings.weekdayGoal = bak.weekdayGoal;
+            state.settings.weekendGoal = bak.weekendGoal;
+            state.settings.maintenanceMode = false;
+            state.settings.savedGoalBackup = null;
+            saveState();
+            render();
+            showToast("Restored normal daily goals.");
+          });
+        } else {
+          b.innerHTML = `<span><strong>Exam phase detected (${escapeHtml(examPhase.label)} · ${escapeHtml(examPhase.tag)}).</strong> Switch to low-friction Maintenance Mode (1.0h/day)?</span>
+            <div class="soft-banner-actions"><button type="button" id="btn-enter-maint" class="btn btn-primary btn-sm">Switch to 1.0h/day</button></div>`;
+          b.querySelector("#btn-enter-maint").addEventListener("click", () => {
+            pushUndo("Enable Maintenance Mode");
+            state.settings.savedGoalBackup = {
+              weekdayGoal: state.settings.weekdayGoal,
+              weekendGoal: state.settings.weekendGoal,
+            };
+            state.settings.weekdayGoal = 1.0;
+            state.settings.weekendGoal = 1.0;
+            state.settings.maintenanceMode = true;
+            saveState();
+            render();
+            showToast("Maintenance Mode enabled (1.0h/day).");
+          });
+        }
+        els.trackerBanners.appendChild(b);
+      }
+
+      if (m.missedYesterday && !state.logs[m.todayKey]?.exempt) {
+        const b = document.createElement("div");
+        b.className = "soft-banner is-calm";
+        b.innerHTML = `<span><strong>Never Miss Twice:</strong> Missed once — normal. Hit just 30m today to keep the habit alive.</span>
+          <div class="soft-banner-actions">
+            ${m.availableFreezes > 0 ? `<button type="button" id="btn-banner-freeze" class="btn btn-secondary btn-sm">Use Freeze (${m.availableFreezes})</button>` : ""}
+          </div>`;
+        const bf = b.querySelector("#btn-banner-freeze");
+        if (bf) bf.addEventListener("click", () => useFreezeOnYesterday(m));
+        els.trackerBanners.appendChild(b);
+      }
+    }
+
+    if (els.implementationIntentionEcho) {
+      els.implementationIntentionEcho.textContent = state.settings.implementationIntention
+        ? `Plan: "${state.settings.implementationIntention}"`
+        : "Set a weekly trigger plan inside Weekly review.";
+    }
+  }
+
+  function applySessionPreset(subjectName, chapterTitle, mode, autoStart = false) {
+    if (subjectName) {
+      if (![...els.timerSubject.options].some((o) => o.value === subjectName)) {
+        const opt = document.createElement("option");
+        opt.value = subjectName;
+        opt.textContent = subjectName;
+        els.timerSubject.appendChild(opt);
+      }
+      els.timerSubject.value = subjectName;
+      state.timer.subject = subjectName;
+    }
+    if (chapterTitle && els.timerChapter) {
+      els.timerChapter.value = chapterTitle;
+      state.timer.chapter = chapterTitle;
+    }
+    if (VALID_TIMER_MODES.has(mode) && !state.timer.running) {
+      state.timer.mode = mode;
+      pomoCompletedForRun = false;
+    }
+    if (autoStart && !state.timer.running) {
+      state.timer.running = true;
+      state.timer.startedAt = Date.now();
+      pomoCompletedForRun = false;
+      els.timerSubject.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    saveState();
+    renderTimerUI();
+    if (autoStart) showToast(`Started ${state.timer.mode === "pomo50" ? "50/10" : state.timer.mode === "pomo25" ? "25/5" : "Flowtime"}: ${subjectName}`);
+  }
+
+  function useFreezeOnYesterday(m) {
+    if (!m.missedYesterday || m.availableFreezes <= 0) return;
+    pushUndo("Use Freeze token");
+    if (!state.freezes) state.freezes = { usedDates: [] };
+    if (!state.freezes.usedDates.includes(m.yesterdayKey)) {
+      state.freezes.usedDates.push(m.yesterdayKey);
+    }
+    saveState();
+    render();
+    undoMgr.showUndoToast(`Streak freeze applied to ${fmtShortDate(m.yesterdayKey)}.`);
+  }
+
+  function updateClockDisplay() {
+    const elapsed = getElapsedTimerMs();
+    const mode = state.timer.mode || "flow";
+    const targetMs = MODE_DURATION_MS[mode] || 0;
+    if (targetMs > 0) {
+      const rem = Math.max(0, targetMs - elapsed);
+      els.timerDisplay.textContent = fmtClock(rem);
+      if (state.timer.running && elapsed >= targetMs && !pomoCompletedForRun) {
+        pomoCompletedForRun = true;
+        playChime();
+        showToast(`${mode === "pomo25" ? "25m" : "50m"} block complete! Take a ${mode === "pomo25" ? "5m" : "10m"} break.`);
+        if ("Notification" in window && Notification.permission === "granted") {
+          try {
+            new Notification("GATE 2028 Focus Block Complete", { body: `${state.timer.subject}: time for your break!` });
+          } catch { /* ignore */ }
+        }
+      }
+    } else {
+      els.timerDisplay.textContent = fmtClock(elapsed);
+    }
+    if (els.earnedBreakNote) {
+      if (mode === "flow" && elapsed >= 60000) {
+        const breakMins = Math.max(1, Math.round(elapsed / 60000 / 5));
+        els.earnedBreakNote.textContent = `Earned break: ${breakMins}m`;
+        els.earnedBreakNote.hidden = false;
+      } else {
+        els.earnedBreakNote.hidden = true;
+      }
+    }
+  }
+
   function renderTimerUI() {
     const todayKey = getTodayKey();
     const todayEntry = state.logs[todayKey];
@@ -506,13 +847,29 @@
     els.todayHeading.textContent = `Today (${dayName})`;
     els.todayGoalLabel.textContent = isExempt
       ? `Off / Tour day (${todayEntry.exemptReason || "Exempt"}) — zero backlog`
-      : `Daily goal: ${fmtHrs(todayGoal)} (${parseDateKey(todayKey).getDay() === 0 || parseDateKey(todayKey).getDay() === 6 ? "weekend" : "weekday"})`;
+      : `Daily goal: ${fmtHrs(todayGoal)} (${parseDateKey(todayKey).getDay() === 0 || parseDateKey(todayKey).getDay() === 6 ? "weekend" : "weekday"})${state.settings.maintenanceMode ? " · Maintenance" : ""}`;
 
     els.btnSkipToday.classList.toggle("is-active", isExempt);
     els.skipTodayLabel.textContent = isExempt ? "Undo Off / Tour today" : "Can't study today (Off / Tour)";
 
+    const mode = state.timer.mode || "flow";
+    document.querySelectorAll(".mode-tab").forEach((t) => {
+      const active = t.dataset.mode === mode;
+      t.classList.toggle("is-active", active);
+      t.setAttribute("aria-selected", active ? "true" : "false");
+    });
+
+    if (els.timerChapter && els.timerChapter !== document.activeElement) {
+      els.timerChapter.value = state.timer.chapter || "";
+    }
+
+    if (els.btnDistraction) {
+      els.btnDistraction.hidden = !state.timer.running;
+      els.btnDistraction.textContent = `Distraction (+1) · ${state.timer.distractions || 0}`;
+    }
+
     const elapsed = getElapsedTimerMs();
-    els.timerDisplay.textContent = fmtClock(elapsed);
+    updateClockDisplay();
     els.timerDisplay.classList.toggle("is-running", state.timer.running);
     els.btnTimerToggle.classList.toggle("is-running", state.timer.running);
     els.timerToggleText.textContent = state.timer.running ? "Pause timer" : elapsed > 0 ? "Resume timer" : "Start timer";
@@ -520,10 +877,10 @@
       ? '<rect x="6" y="5" width="4" height="14" rx="1"></rect><rect x="14" y="5" width="4" height="14" rx="1"></rect>'
       : '<polygon points="6 4 20 12 6 20 6 4"></polygon>';
     els.timerStateText.textContent = state.timer.running
-      ? `Recording ${state.timer.subject}...`
+      ? `Recording ${state.timer.subject}${state.timer.chapter ? ` · ${state.timer.chapter}` : ""}...`
       : elapsed > 0
         ? "Paused — hit Save session to log"
-        : "Auto mode ready";
+        : mode === "pomo50" ? "50/10 Pomodoro ready" : mode === "pomo25" ? "25/5 Pomodoro ready" : "Flowtime ready";
 
     els.btnTimerSave.disabled = elapsed < 1000;
     els.btnTimerDiscard.disabled = elapsed < 1000;
@@ -545,16 +902,32 @@
     const streakUnit = els.kpiStreak.nextElementSibling;
     if (streakUnit) streakUnit.textContent = m.currentStreak === 1 ? "day" : "days";
     els.kpiBestStreak.textContent = `Best streak: ${m.bestStreak} ${m.bestStreak === 1 ? "day" : "days"}`;
+    if (els.freezeBadge) {
+      els.freezeBadge.textContent = `${m.availableFreezes}/3 freezes`;
+    }
+    if (els.btnUseFreeze) {
+      els.btnUseFreeze.hidden = !(m.missedYesterday && m.availableFreezes > 0);
+      els.btnUseFreeze.dataset.yesterday = m.yesterdayKey;
+    }
 
     els.kpiBacklog.textContent = fmtHrsShort(m.netBacklog);
     els.kpiBacklog.classList.toggle("is-warn", m.netBacklog > 0.05);
     els.kpiBacklog.classList.toggle("is-good", m.netBacklog <= 0.05);
     if (m.netBacklog > 0.05) {
       els.kpiBacklogNote.textContent = `${fmtHrs(m.surplusPaid)} repaid by extra study`;
+      if (els.backlogActionsRow && els.backlogPayoffNote) {
+        const payoffDays = Math.ceil(m.netBacklog / 0.5);
+        els.backlogPayoffNote.textContent = `Pay off with +30 min/day for ${payoffDays}d`;
+        els.backlogActionsRow.hidden = false;
+      }
     } else if (m.excessBank > 0.05) {
       els.kpiBacklogNote.textContent = `Clear! +${fmtHrs(m.excessBank)} surplus buffer`;
+      if (els.backlogActionsRow) els.backlogActionsRow.hidden = true;
     } else {
-      els.kpiBacklogNote.textContent = "All caught up — zero backlog";
+      els.kpiBacklogNote.textContent = state.settings.amnestyNote
+        ? `Reset: ${state.settings.amnestyNote}`
+        : "All caught up — zero backlog";
+      if (els.backlogActionsRow) els.backlogActionsRow.hidden = true;
     }
 
     els.kpiRangeTotalLabel.textContent = `Studied (${m.bounds.label})`;
@@ -617,6 +990,7 @@
 
         const btn = document.createElement("button");
         btn.type = "button";
+        btn.setAttribute("role", "gridcell");
         btn.className = `heat-cell ${getHeatLevel(studied, goal, isExempt)}${isFuture ? " is-out" : ""}${key === m.todayKey ? " is-today" : ""}${inWindow && !isFuture ? " is-in-window" : ""}`;
         if (!inWindow && !isFuture && activeRange !== "6m") {
           btn.style.opacity = "0.55";
@@ -624,21 +998,26 @@
         btn.setAttribute("aria-label", `${fmtLongDate(key)}: ${isExempt ? "Off / Tour" : `${fmtHrs(studied)} of ${fmtHrs(goal)}`}`);
 
         if (!isFuture) {
-          btn.addEventListener("mouseenter", (e) => {
-            const rect = e.target.getBoundingClientRect();
-            const statusText = isExempt
-              ? `Off / Tour (${escapeHtml(entry.exemptReason || "Exempt")})`
-              : studied >= goal
-                ? `Goal met (+${fmtHrs(studied - goal)})`
-                : `${fmtHrs(goal - studied)} below goal`;
-            els.heatTooltip.innerHTML = `<strong>${escapeHtml(fmtLongDate(key))}</strong><br>${isExempt ? statusText : `${fmtHrs(studied)} / ${fmtHrs(goal)} · ${statusText}`}`;
+          const showTip = (target) => {
+            const rect = target.getBoundingClientRect();
+            const isFrozen = (state.freezes?.usedDates || []).includes(key);
+            const statusText = isFrozen
+              ? "Streak Freeze used"
+              : isExempt
+                ? `Off / Tour (${escapeHtml(entry.exemptReason || "Exempt")})`
+                : studied >= goal
+                  ? `Goal met (+${fmtHrs(studied - goal)})`
+                  : `${fmtHrs(goal - studied)} below goal`;
+            els.heatTooltip.innerHTML = `<strong>${escapeHtml(fmtLongDate(key))}</strong><br>${isExempt || isFrozen ? statusText : `${fmtHrs(studied)} / ${fmtHrs(goal)} · ${statusText}`}`;
             els.heatTooltip.style.left = `${rect.left + rect.width / 2}px`;
             els.heatTooltip.style.top = `${rect.top}px`;
             els.heatTooltip.hidden = false;
-          });
-          btn.addEventListener("mouseleave", () => {
-            els.heatTooltip.hidden = true;
-          });
+          };
+          const hideTip = () => { els.heatTooltip.hidden = true; };
+          btn.addEventListener("mouseenter", (e) => showTip(e.target));
+          btn.addEventListener("focus", (e) => showTip(e.target));
+          btn.addEventListener("mouseleave", hideTip);
+          btn.addEventListener("blur", hideTip);
           btn.addEventListener("click", () => openDayModal(key));
         }
 
@@ -878,17 +1257,30 @@
     sessions.forEach((sess, idx) => {
       const div = document.createElement("div");
       div.className = "session-item";
+      const extras = [
+        sess.chapter ? escapeHtml(sess.chapter) : "",
+        sess.note ? escapeHtml(sess.note) : "",
+        sess.distractions ? `${sess.distractions} dist` : "",
+      ].filter(Boolean).join(" · ");
+      const dumpHtml = sess.brainDump
+        ? `<div style="font-size:0.74rem;color:var(--ink-secondary);margin-top:3px;">Recall: ${escapeHtml(sess.brainDump)}</div>`
+        : "";
       div.innerHTML = `
-        <span><strong>${escapeHtml(sess.subject || "General")}</strong> — ${fmtHrs(sess.hours)}${sess.note ? ` · ${escapeHtml(sess.note)}` : ""}</span>
+        <div style="min-width:0;flex:1;">
+          <span><strong>${escapeHtml(sess.subject || "General")}</strong> — ${fmtHrs(sess.hours)}${extras ? ` · ${extras}` : ""}</span>
+          ${dumpHtml}
+        </div>
         <button type="button" class="icon-btn" aria-label="Remove session">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
         </button>
       `;
       div.querySelector("button").addEventListener("click", () => {
+        pushUndo("Delete session");
         ensureDay(key).sessions.splice(idx, 1);
         saveState();
         openDayModal(key);
         render();
+        undoMgr.showUndoToast("Session removed.");
       });
       els.daySessionsList.appendChild(div);
     });
@@ -896,8 +1288,138 @@
     els.modalDay.showModal();
   }
 
+  function openWeeklyReview() {
+    const today = parseDateKey(getTodayKey());
+    let totalHrs = 0;
+    let totalGoal = 0;
+    let distractions = 0;
+    const subMap = {};
+    const hourBuckets = new Array(24).fill(0);
+
+    for (let i = 6; i >= 0; i--) {
+      const k = toDateKey(addDays(today, -i));
+      const e = state.logs[k];
+      if (!e?.exempt && k >= state.settings.startDate) totalGoal += getGoalForDate(k);
+      if (e) {
+        totalHrs += getStudiedForDate(k);
+        (e.sessions || []).forEach((s) => {
+          const hrs = Number(s.hours) || 0;
+          const name = s.subject || "General / Revision";
+          subMap[name] = (subMap[name] || 0) + hrs;
+          distractions += Number(s.distractions) || 0;
+          if (Number(s.ts) > 0) {
+            const h = new Date(Number(s.ts)).getHours();
+            hourBuckets[h] += hrs;
+          }
+        });
+      }
+    }
+
+    const peakVal = Math.max(...hourBuckets);
+    const peakHourIdx = peakVal > 0 ? hourBuckets.indexOf(peakVal) : -1;
+    const peakLabel = peakHourIdx >= 0
+      ? new Date(2026, 0, 1, peakHourIdx).toLocaleTimeString("en-IN", { hour: "numeric", hour12: true })
+      : "—";
+
+    const pct = totalGoal > 0 ? Math.round((totalHrs / totalGoal) * 100) : 0;
+    els.reviewKpis.innerHTML = `
+      <div class="review-kpi"><div class="review-kpi-label">7-day focus</div><div class="review-kpi-val">${fmtHrs(totalHrs)} <span style="font-size:0.76rem;color:var(--ink-secondary);font-weight:600;">/ ${fmtHrs(totalGoal)} (${pct}%)</span></div></div>
+      <div class="review-kpi"><div class="review-kpi-label">Peak hour</div><div class="review-kpi-val">${escapeHtml(peakLabel)}</div></div>
+      <div class="review-kpi"><div class="review-kpi-label">Distractions</div><div class="review-kpi-val">${distractions}</div></div>
+    `;
+
+    const entries = Object.entries(subMap).sort((a, b) => b[1] - a[1]);
+    const maxSub = entries.length > 0 ? Math.max(...entries.map((x) => x[1])) : 1;
+    els.reviewSubjectBars.innerHTML = entries.length === 0
+      ? `<p class="panel-subtitle">No sessions logged in the last 7 days yet.</p>`
+      : entries.map(([name, hrs]) => `
+          <div class="review-bar-row">
+            <span class="review-bar-name" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
+            <div class="review-bar-track"><div class="review-bar-fill" style="width:${Math.max(4, Math.round((hrs / maxSub) * 100))}%"></div></div>
+            <span class="review-bar-hrs">${fmtHrs(hrs)}</span>
+          </div>
+        `).join("");
+
+    els.reviewIntention.value = state.settings.implementationIntention || "";
+    els.reviewPeakNote.textContent = peakHourIdx >= 0 ? `Most productive around ${peakLabel}` : "Log timed sessions to discover your peak hour.";
+    els.modalWeeklyReview.showModal();
+  }
+
+  function renderSnapshotCard() {
+    const m = computeMetrics();
+    const isDark = document.documentElement.dataset.theme === "dark";
+    const readiness = window.GateShared ? window.GateShared.computeReadinessScore() : { score: 0, completedPct: 0 };
+    const monthPrefix = getTodayKey().slice(0, 7);
+    const monthRow = m.monthsList.find((x) => x.key === monthPrefix);
+    const monthHrs = monthRow ? monthRow.studied : 0;
+    const examDate = new Date("2028-02-06T09:30:00+05:30");
+    const daysLeft = Math.max(0, Math.ceil((examDate.getTime() - Date.now()) / 86400000));
+
+    const canvas = els.snapshotCanvas;
+    const ctx = canvas.getContext("2d");
+    const W = canvas.width;
+    const H = canvas.height;
+
+    const bg = isDark ? "#121210" : "#f6f4ef";
+    const card = isDark ? "#1b1a17" : "#ffffff";
+    const ink = isDark ? "#f2efe9" : "#161614";
+    const muted = isDark ? "#9d978c" : "#66625a";
+    const line = isDark ? "#2d2b26" : "#e2ddd2";
+    const accent = isDark ? "#d95a3d" : "#c84b31";
+
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.fillStyle = card;
+    ctx.strokeStyle = line;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.roundRect(42, 42, W - 84, H - 84, 24);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = accent;
+    ctx.font = "700 20px Inter, system-ui, sans-serif";
+    ctx.fillText("GATE 2028 HUB · PROGRESS SNAPSHOT", 88, 108);
+
+    ctx.fillStyle = ink;
+    ctx.font = "800 44px 'Plus Jakarta Sans', Inter, system-ui, sans-serif";
+    ctx.fillText(`${daysLeft} days to GATE 2028`, 88, 168);
+
+    const stats = [
+      { label: "CURRENT STREAK", val: `${m.currentStreak}d`, sub: `Best ${m.bestStreak}d` },
+      { label: "THIS MONTH", val: `${fmtHrs(monthHrs)}`, sub: `${fmtHrs(m.lifetimeHours)} total` },
+      { label: "SYLLABUS", val: `${readiness.completedPct}%`, sub: `Readiness ${readiness.score}%` },
+    ];
+    stats.forEach((st, i) => {
+      const x = 88 + i * 270;
+      ctx.fillStyle = bg;
+      ctx.beginPath();
+      ctx.roundRect(x, 224, 242, 168, 16);
+      ctx.fill();
+      ctx.fillStyle = muted;
+      ctx.font = "700 15px Inter, system-ui, sans-serif";
+      ctx.fillText(st.label, x + 22, 266);
+      ctx.fillStyle = ink;
+      ctx.font = "800 52px 'Plus Jakarta Sans', Inter, system-ui, sans-serif";
+      ctx.fillText(st.val, x + 22, 332);
+      ctx.fillStyle = muted;
+      ctx.font = "500 16px Inter, system-ui, sans-serif";
+      ctx.fillText(st.sub, x + 22, 366);
+    });
+
+    ctx.fillStyle = muted;
+    ctx.font = "500 16px Inter, system-ui, sans-serif";
+    ctx.fillText(`Snapshot date: ${fmtLongDate(m.todayKey)}`, 88, 456);
+    ctx.fillStyle = accent;
+    ctx.font = "600 16px Inter, system-ui, sans-serif";
+    ctx.fillText("gate-2028-hub.vercel.app", W - 295, 456);
+    els.modalSnapshot.showModal();
+  }
+
   function render() {
     const metrics = computeMetrics();
+    renderNextBestActionAndBanners(metrics);
     renderTimerUI();
     renderKPIs(metrics);
     renderHeatmap(metrics);
@@ -943,33 +1465,172 @@
   els.btnTimerSave.addEventListener("click", () => {
     const ms = getElapsedTimerMs();
     if (ms < 1000) return;
+    pushUndo("Save timer session");
     const hrs = Math.max(0.02, Math.round((ms / 3600000) * 100) / 100);
     const todayKey = getTodayKey();
     const day = ensureDay(todayKey);
-    day.sessions.push({
+    const session = {
       id: `s-${Date.now()}`,
       hours: hrs,
       subject: state.timer.subject || els.timerSubject.value,
-      note: "Auto timer",
+      chapter: (els.timerChapter?.value || state.timer.chapter || "").trim().slice(0, 120),
+      note: state.timer.mode === "flow" ? "Flowtime" : state.timer.mode === "pomo50" ? "Pomodoro 50/10" : "Pomodoro 25/5",
+      brainDump: "",
+      distractions: state.timer.distractions || 0,
+      mode: state.timer.mode || "flow",
       source: "timer",
       ts: Date.now(),
-    });
+    };
+    day.sessions.push(session);
+    lastSavedSessionRef = { key: todayKey, id: session.id };
     state.timer.running = false;
     state.timer.startedAt = null;
     state.timer.accumulatedMs = 0;
+    state.timer.distractions = 0;
+    pomoCompletedForRun = false;
     saveState();
     render();
-    showToast(`Saved ${fmtHrs(hrs)} to today!`);
+    if (els.brainDumpDrawer && els.brainDumpText) {
+      els.brainDumpTitle.textContent = `30s Brain Dump — ${session.chapter || session.subject}`;
+      els.brainDumpText.value = "";
+      els.brainDumpDrawer.hidden = false;
+      els.brainDumpText.focus();
+    }
+    undoMgr.showUndoToast(`Saved ${fmtHrs(hrs)} to today!`);
   });
 
   els.btnTimerDiscard.addEventListener("click", () => {
     state.timer.running = false;
     state.timer.startedAt = null;
     state.timer.accumulatedMs = 0;
+    state.timer.distractions = 0;
+    pomoCompletedForRun = false;
     saveState();
     renderTimerUI();
     showToast("Timer reset.");
   });
+
+  document.querySelectorAll(".mode-tab").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      const m = tab.dataset.mode;
+      if (!VALID_TIMER_MODES.has(m)) return;
+      state.timer.mode = m;
+      pomoCompletedForRun = false;
+      if (m !== "flow" && "Notification" in window && Notification.permission === "default") {
+        // Only ask gently when user picks Pomodoro
+        Notification.requestPermission().catch(() => {});
+      }
+      saveState();
+      renderTimerUI();
+    });
+  });
+
+  if (els.timerChapter) {
+    els.timerChapter.addEventListener("input", () => {
+      state.timer.chapter = els.timerChapter.value.slice(0, 120);
+    });
+    els.timerChapter.addEventListener("change", () => saveState());
+  }
+
+  if (els.btnDistraction) {
+    els.btnDistraction.addEventListener("click", () => {
+      state.timer.distractions = Math.min(999, (state.timer.distractions || 0) + 1);
+      saveState();
+      renderTimerUI();
+    });
+  }
+
+  if (els.focusAudioSelect) {
+    els.focusAudioSelect.addEventListener("change", () => {
+      setFocusAudio(els.focusAudioSelect.value);
+    });
+  }
+
+  if (els.btnDumpSave) {
+    els.btnDumpSave.addEventListener("click", () => {
+      const text = els.brainDumpText.value.trim().slice(0, 400);
+      if (lastSavedSessionRef && text) {
+        const entry = state.logs[lastSavedSessionRef.key];
+        const sess = entry?.sessions?.find((s) => s.id === lastSavedSessionRef.id);
+        if (sess) {
+          sess.brainDump = text;
+          saveState();
+          showToast("Brain dump saved to session.");
+        }
+      }
+      lastSavedSessionRef = null;
+      els.brainDumpDrawer.hidden = true;
+    });
+  }
+
+  if (els.btnDumpSkip) {
+    els.btnDumpSkip.addEventListener("click", () => {
+      lastSavedSessionRef = null;
+      els.brainDumpDrawer.hidden = true;
+    });
+  }
+
+  if (els.btnUseFreeze) {
+    els.btnUseFreeze.addEventListener("click", () => {
+      useFreezeOnYesterday(computeMetrics());
+    });
+  }
+
+  if (els.btnAmnesty) {
+    els.btnAmnesty.addEventListener("click", () => {
+      const m = computeMetrics();
+      els.amnestyDesc.textContent = `Forgive ${fmtHrs(m.netBacklog)} of backlog to restart with calm momentum. Undo is available right after.`;
+      els.amnestyNote.value = "";
+      els.modalAmnesty.showModal();
+    });
+  }
+
+  if (els.formAmnesty) {
+    els.formAmnesty.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const m = computeMetrics();
+      if (m.netBacklog <= 0.05) {
+        els.modalAmnesty.close();
+        return;
+      }
+      pushUndo("Backlog Fresh Start");
+      state.settings.amnestyHours = Math.max(0, (Number(state.settings.amnestyHours) || 0) + m.netBacklog);
+      state.settings.amnestyNote = els.amnestyNote.value.trim().slice(0, 200);
+      saveState();
+      els.modalAmnesty.close();
+      render();
+      undoMgr.showUndoToast(`Backlog cleared (${fmtHrs(m.netBacklog)} forgiven).`);
+    });
+  }
+
+  if (els.btnWeeklyReview) {
+    els.btnWeeklyReview.addEventListener("click", openWeeklyReview);
+  }
+
+  if (els.btnSaveIntention) {
+    els.btnSaveIntention.addEventListener("click", () => {
+      state.settings.implementationIntention = els.reviewIntention.value.trim().slice(0, 200);
+      saveState();
+      els.modalWeeklyReview.close();
+      render();
+      showToast("Weekly implementation intention saved.");
+    });
+  }
+
+  if (els.btnSnapshotCard) {
+    els.btnSnapshotCard.addEventListener("click", renderSnapshotCard);
+  }
+
+  if (els.btnDownloadSnapshot) {
+    els.btnDownloadSnapshot.addEventListener("click", () => {
+      const url = els.snapshotCanvas.toDataURL("image/png");
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `gate-2028-snapshot-${getTodayKey()}.png`;
+      a.click();
+      showToast("Snapshot PNG downloaded.");
+    });
+  }
 
   els.btnSkipToday.addEventListener("click", () => {
     const todayKey = getTodayKey();
@@ -1066,11 +1727,12 @@
 
   els.btnClearDay.addEventListener("click", () => {
     const key = els.dayEditDate.value;
+    pushUndo(`Clear ${fmtShortDate(key)}`);
     delete state.logs[key];
     saveState();
     els.modalDay.close();
     render();
-    showToast(`Cleared ${fmtShortDate(key)}.`);
+    undoMgr.showUndoToast(`Cleared ${fmtShortDate(key)}.`);
   });
 
   els.btnExemptRange.addEventListener("click", () => {
@@ -1184,13 +1846,46 @@
   }
 
   // Init
+  undoMgr = window.GateShared
+    ? window.GateShared.createUndoManager({
+        getSnapshot: () => JSON.stringify(state),
+        applySnapshot: (snap) => {
+          const clean = sanitizeTrackerState(JSON.parse(snap));
+          if (clean) {
+            state = clean;
+            saveState();
+            populateSubjectSelects();
+            render();
+          }
+        },
+        buttonEl: els.btnUndo,
+        toastEl: els.toast,
+        showToastFn: showToast,
+      })
+    : { push: () => {}, showUndoToast: showToast };
+
   els.manualDate.value = getTodayKey();
   populateSubjectSelects();
+
+  // Handle cross-page deep link from "Start Session" (?start=1&subject=...&chapter=...&mode=pomo50)
+  const qp = new URLSearchParams(location.search);
+  if (qp.get("subject") || qp.get("chapter") || qp.get("mode")) {
+    applySessionPreset(
+      (qp.get("subject") || "").slice(0, 64),
+      (qp.get("chapter") || "").slice(0, 120),
+      qp.get("mode") || state.timer.mode,
+      qp.get("start") === "1"
+    );
+    if (window.history && window.history.replaceState) {
+      window.history.replaceState({}, document.title, location.pathname);
+    }
+  }
+
   render();
   setInterval(() => {
     if (state.timer.running) {
+      updateClockDisplay();
       const elapsed = getElapsedTimerMs();
-      els.timerDisplay.textContent = fmtClock(elapsed);
       if (elapsed >= 1000) {
         els.btnTimerSave.disabled = false;
         els.btnTimerDiscard.disabled = false;

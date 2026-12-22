@@ -70,6 +70,9 @@
   };
   const LEVEL_ORDER = ["red", "amber", "blue", "green", "grey"];
 
+  const SR_INTERVALS = [1, 3, 7, 16, 35];
+  const SAFE_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
   function ch(id, title, level = "red") {
     return {
       id,
@@ -79,7 +82,51 @@
       lec: false,
       notes: false,
       pyq: false,
+      note: "",
+      srs: null,
     };
+  }
+
+  function todayKey() {
+    if (window.GateShared) return window.GateShared.toDateKey();
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+
+  function addDaysKey(baseKey, days) {
+    if (window.GateShared) return window.GateShared.addDaysToKey(baseKey, days);
+    const [y, m, d] = baseKey.split("-").map(Number);
+    const dt = new Date(y, m - 1, d);
+    dt.setDate(dt.getDate() + days);
+    return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+  }
+
+  function daysAgo(dateKey) {
+    if (!SAFE_DATE_RE.test(String(dateKey || ""))) return null;
+    if (window.GateShared) return Math.max(0, window.GateShared.daysBetween(dateKey, todayKey()));
+    return 0;
+  }
+
+  function sanitizeSrs(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const box = Number(raw.box);
+    const lapses = Number(raw.lapses);
+    const hardCount = Number(raw.hardCount);
+    return {
+      box: Number.isFinite(box) ? Math.max(0, Math.min(SR_INTERVALS.length - 1, Math.round(box))) : 0,
+      nextReview: typeof raw.nextReview === "string" && SAFE_DATE_RE.test(raw.nextReview) ? raw.nextReview : "",
+      lastReviewed: typeof raw.lastReviewed === "string" && SAFE_DATE_RE.test(raw.lastReviewed) ? raw.lastReviewed : "",
+      lapses: Number.isFinite(lapses) ? Math.max(0, Math.min(99, Math.round(lapses))) : 0,
+      hardCount: Number.isFinite(hardCount) ? Math.max(0, Math.min(99, Math.round(hardCount))) : 0,
+    };
+  }
+
+  function isChapterDue(c, tk) {
+    return Boolean(c.srs && c.srs.nextReview && c.srs.nextReview <= tk);
+  }
+
+  function isChapterWeak(c) {
+    return Boolean(c.srs && ((c.srs.lapses || 0) + (c.srs.hardCount || 0) >= 2));
   }
 
   function createDefaultState() {
@@ -405,6 +452,8 @@
                   lec: Boolean(item.lec),
                   notes: Boolean(item.notes),
                   pyq: Boolean(item.pyq),
+                  note: typeof item.note === "string" ? item.note.slice(0, 500) : "",
+                  srs: sanitizeSrs(item.srs),
                 };
               })
           : [],
@@ -437,8 +486,11 @@
   let searchQuery = "";
   let toastTimer = null;
   let popoverTargetChapter = null;
+  let openNoteIds = new Set();
+  let undoMgr = null;
 
   const els = {
+    btnUndo: document.getElementById("btn-undo"),
     kpiOverallPct: document.getElementById("kpi-overall-pct"),
     kpiChaptersDone: document.getElementById("kpi-chapters-done"),
     meterOverall: document.getElementById("meter-overall"),
@@ -494,11 +546,50 @@
 
   function showToast(msg) {
     clearTimeout(toastTimer);
+    els.toast.classList.remove("has-action");
     els.toast.textContent = msg;
     els.toast.hidden = false;
     toastTimer = setTimeout(() => {
       els.toast.hidden = true;
     }, 2600);
+  }
+
+  function pushUndo(label) {
+    if (undoMgr) undoMgr.push(label);
+  }
+
+  function findChapterById(subId, chId) {
+    const sub = state.subjects.find((s) => s.id === subId);
+    if (!sub) return { sub: null, chapter: null };
+    const chapter = sub.chapters.find((c) => c.id === chId) || null;
+    return { sub, chapter };
+  }
+
+  function applySrsRating(chapter, rating) {
+    const tk = todayKey();
+    if (!chapter.srs) {
+      chapter.srs = { box: 0, nextReview: tk, lastReviewed: "", lapses: 0, hardCount: 0 };
+    }
+    const srs = chapter.srs;
+    let nextBox = srs.box || 0;
+    if (rating === "again") {
+      nextBox = 0;
+      srs.lapses = Math.min(99, (srs.lapses || 0) + 1);
+    } else if (rating === "hard") {
+      nextBox = Math.max(0, nextBox);
+      srs.hardCount = Math.min(99, (srs.hardCount || 0) + 1);
+    } else if (rating === "good") {
+      nextBox = Math.min(SR_INTERVALS.length - 1, nextBox + 1);
+    } else if (rating === "easy") {
+      nextBox = Math.min(SR_INTERVALS.length - 1, nextBox + 2);
+    }
+    srs.box = nextBox;
+    srs.lastReviewed = tk;
+    const waitDays = rating === "again" ? 1 : rating === "hard" ? Math.max(1, Math.round(SR_INTERVALS[nextBox] * 0.7)) : SR_INTERVALS[nextBox];
+    srs.nextReview = addDaysKey(tk, waitDays);
+    saveState();
+    render();
+    showToast(`Next review for "${chapter.title}" in ${waitDays}d.`);
   }
 
   function fmtNum(val, dec = 1) {
@@ -615,6 +706,12 @@
     }
   });
 
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !els.levelPopover.hidden) {
+      els.levelPopover.hidden = true;
+    }
+  });
+
   function renderKPIs() {
     let totalChapters = 0;
     let doneChapters = 0;
@@ -626,6 +723,9 @@
     let totalMarks = 0;
     let coveredMarks = 0;
     let subsDone = 0;
+    let dueCount = 0;
+    let weakCount = 0;
+    const tk = todayKey();
 
     state.subjects.forEach((sub) => {
       const st = getSubjectStats(sub);
@@ -639,7 +739,16 @@
       totalMarks += Number(sub.marks) || 0;
       coveredMarks += st.earnedMarks;
       if (st.total > 0 && st.checksDone === st.checksTotal) subsDone++;
+      sub.chapters.forEach((c) => {
+        if (isChapterDue(c, tk)) dueCount++;
+        if (isChapterWeak(c)) weakCount++;
+      });
     });
+
+    const dueTab = document.querySelector('.filter-tab[data-filter="due"]');
+    if (dueTab) dueTab.textContent = `Due Today (${dueCount})`;
+    const weakTab = document.querySelector('.filter-tab[data-filter="weak"]');
+    if (weakTab) weakTab.textContent = `Weak Spots (${weakCount})`;
 
     const overallPct = totalChecks > 0 ? Math.round((doneChecks / totalChecks) * 100) : 0;
     const lecPct = totalChapters > 0 ? Math.round((lecDone / totalChapters) * 100) : 0;
@@ -686,6 +795,9 @@
     els.subjectsList.innerHTML = "";
     const q = searchQuery.trim().toLowerCase();
     const plannerOrder = getPlannerOrderMap();
+    const tk = todayKey();
+    const activity = window.GateShared ? window.GateShared.computeChapterActivityMap() : { byChapter: {}, bySubject: {} };
+    const normTitle = window.GateShared ? window.GateShared.normalizeTitle : (x) => String(x || "").toLowerCase();
 
     const sorted = [...state.subjects].sort((a, b) => {
       if (activeSort === "roadmap") {
@@ -708,6 +820,8 @@
       const subMatches = !q || sub.name.toLowerCase().includes(q);
 
       const visibleChapters = sub.chapters.filter((c) => {
+        if (activeFilter === "due" && !isChapterDue(c, tk)) return false;
+        if (activeFilter === "weak" && !isChapterWeak(c)) return false;
         if (activeFilter === "pending" && isChapterDone(c)) return false;
         if (activeFilter === "done" && !isChapterDone(c)) return false;
         if (activeFilter === "core" && c.level === "grey") return false;
@@ -720,7 +834,7 @@
       renderedCount++;
 
       const card = document.createElement("article");
-      const forceOpen = Boolean(q) || activeLevelFilter !== "all";
+      const forceOpen = Boolean(q) || activeLevelFilter !== "all" || activeFilter === "due" || activeFilter === "weak";
       card.className = `subject-card${sub.open || forceOpen ? " is-open" : ""}`;
       card.dataset.subjectId = sub.id;
 
@@ -735,7 +849,7 @@
       head.className = "subject-head";
       head.innerHTML = `
         <div class="subject-head-left">
-          <button type="button" class="master-check${allDone ? " is-checked" : partial ? " is-partial" : ""}" aria-label="Toggle all chapters in ${escapeHtml(sub.name)}">
+          <button type="button" class="master-check${allDone ? " is-checked" : partial ? " is-partial" : ""}" data-action="master" aria-label="Toggle all chapters in ${escapeHtml(sub.name)}">
             ${allDone ? checkIconSvg() : partial ? '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5"><line x1="5" y1="12" x2="19" y2="12"></line></svg>' : ""}
           </button>
           <div class="subject-title-block">
@@ -757,45 +871,19 @@
           </div>
         </div>
         <div class="subject-head-actions">
-          <button type="button" class="icon-btn btn-edit-sub" title="Edit subject name & marks" aria-label="Edit ${escapeHtml(sub.name)}">
+          <button type="button" class="icon-btn btn-edit-sub" data-action="edit-sub" title="Edit subject name & marks" aria-label="Edit ${escapeHtml(sub.name)}">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M12 20h9"></path>
               <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path>
             </svg>
           </button>
-          <button type="button" class="icon-btn btn-toggle-open" aria-label="Expand or collapse ${escapeHtml(sub.name)}">
+          <button type="button" class="icon-btn btn-toggle-open" data-action="toggle-open" aria-label="Expand or collapse ${escapeHtml(sub.name)}">
             <svg class="chevron-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="6 9 12 15 18 9"></polyline>
             </svg>
           </button>
         </div>
       `;
-
-      head.querySelector(".master-check").addEventListener("click", (e) => {
-        e.stopPropagation();
-        const targetVal = !allDone;
-        sub.chapters.forEach((c) => {
-          c.lec = targetVal;
-          c.notes = targetVal;
-          c.pyq = targetVal;
-        });
-        saveState();
-        render();
-        showToast(targetVal ? `Marked all chapters complete in ${sub.name}.` : `Cleared checkmarks in ${sub.name}.`);
-      });
-
-      head.querySelector(".btn-edit-sub").addEventListener("click", (e) => {
-        e.stopPropagation();
-        openSubjectModal(sub.id);
-      });
-
-      head.addEventListener("click", (e) => {
-        if (e.target.closest(".master-check, .btn-edit-sub")) return;
-        sub.open = !sub.open;
-        saveState();
-        card.classList.toggle("is-open", sub.open);
-        body.hidden = !sub.open;
-      });
 
       const body = document.createElement("div");
       body.className = "subject-body";
@@ -810,54 +898,77 @@
         const done = isChapterDone(c);
         const lvl = LEVELS[c.level] ? c.level : "red";
         const meta = LEVELS[lvl];
+        const due = isChapterDue(c, tk);
+        const weak = isChapterWeak(c);
+        const drawerOpen = openNoteIds.has(c.id) || due;
+        const chAct = activity.byChapter[normTitle(c.title)];
+        const lastDate = (c.srs && SAFE_DATE_RE.test(c.srs.lastReviewed) ? c.srs.lastReviewed : "")
+          || (chAct ? chAct.lastKey : "");
+        const age = lastDate ? daysAgo(lastDate) : null;
+        const ageClass = age === null ? "" : age <= 7 ? "age-fresh" : age <= 18 ? "age-warn" : "age-stale";
+        const ageHtml = age !== null ? `<span class="age-badge ${ageClass}">${age === 0 ? "today" : `${age}d ago`}</span>` : "";
+        const hrsHtml = chAct && chAct.hours > 0 ? `<span class="age-badge age-fresh">${fmtNum(chAct.hours)}h</span>` : "";
+        const dueHtml = due ? `<span class="srs-badge">Due</span>` : "";
+        const weakHtml = weak ? `<span class="weak-badge">Weak</span>` : "";
+
         const row = document.createElement("div");
         row.className = `chapter-row lvl-row-${lvl}${done ? " is-done" : ""}`;
+        row.dataset.chapterId = c.id;
+        row.dataset.subjectId = sub.id;
+
+        const srsBarHtml = c.srs
+          ? `<div class="srs-rate-bar">
+              <span>${due ? "Review due:" : `Next review: ${escapeHtml(c.srs.nextReview || "—")}`} (Box ${c.srs.box + 1}/${SR_INTERVALS.length})</span>
+              <button type="button" class="srs-btn srs-btn-again" data-action="srs-rate" data-rating="again">Again</button>
+              <button type="button" class="srs-btn srs-btn-hard" data-action="srs-rate" data-rating="hard">Hard</button>
+              <button type="button" class="srs-btn srs-btn-good" data-action="srs-rate" data-rating="good">Good</button>
+              <button type="button" class="srs-btn srs-btn-easy" data-action="srs-rate" data-rating="easy">Easy</button>
+            </div>`
+          : "";
+
+        const drawerHtml = drawerOpen
+          ? `<div class="chapter-sub-drawer">
+              ${srsBarHtml}
+              <div class="mistake-note-wrap">
+                <label class="field-label" style="font-size:0.72rem;">PYQ Mistake Log &amp; Notes (${(c.note || "").length}/500)</label>
+                <textarea class="mistake-note-input" data-action="mistake-note" maxlength="500" placeholder="Trap formulas, GATE year refs, common mistakes...">${escapeHtml(c.note || "")}</textarea>
+              </div>
+            </div>`
+          : "";
 
         row.innerHTML = `
           <div class="chapter-left">
             <span class="chapter-idx">${idx + 1}.</span>
-            <span class="chapter-title">${escapeHtml(c.title)}</span>
-            <button type="button" class="level-btn lvl-btn-${lvl}" title="Click to change GATE priority color">
-              <span class="prio-dot ${meta.dot}" aria-hidden="true"></span>
-              <span>${meta.short}</span>
+            <div style="display:flex;flex-direction:column;gap:3px;min-width:0;flex:1;">
+              <div class="chapter-meta-inline">
+                <span class="chapter-title">${escapeHtml(c.title)}</span>
+                <button type="button" class="level-btn lvl-btn-${lvl}" data-action="level-pop" title="Click to change GATE priority color">
+                  <span class="prio-dot ${meta.dot}" aria-hidden="true"></span>
+                  <span>${meta.short}</span>
+                </button>
+                ${dueHtml}${weakHtml}${hrsHtml}${ageHtml}
+              </div>
+            </div>
+          </div>
+          <div class="check-cell">
+            <button type="button" class="mini-check${c.lec ? " is-checked" : ""}" data-action="toggle-check" data-field="lec" aria-label="Lecture done: ${escapeHtml(c.title)}" aria-pressed="${c.lec}">${c.lec ? checkIconSvg() : ""}</button>
+          </div>
+          <div class="check-cell">
+            <button type="button" class="mini-check${c.notes ? " is-checked" : ""}" data-action="toggle-check" data-field="notes" aria-label="Notes done: ${escapeHtml(c.title)}" aria-pressed="${c.notes}">${c.notes ? checkIconSvg() : ""}</button>
+          </div>
+          <div class="check-cell">
+            <button type="button" class="mini-check${c.pyq ? " is-checked" : ""}" data-action="toggle-check" data-field="pyq" aria-label="PYQs done: ${escapeHtml(c.title)}" aria-pressed="${c.pyq}">${c.pyq ? checkIconSvg() : ""}</button>
+          </div>
+          <div class="check-cell" style="gap:2px;">
+            <button type="button" class="icon-btn btn-note-toggle${c.note ? " has-note" : ""}" data-action="toggle-note" title="Mistake log & notes" aria-label="Notes for ${escapeHtml(c.title)}" aria-expanded="${drawerOpen}">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="8" y1="13" x2="16" y2="13"></line><line x1="8" y1="17" x2="13" y2="17"></line></svg>
+            </button>
+            <button type="button" class="icon-btn btn-del-ch" data-action="del-ch" title="Remove chapter" aria-label="Remove ${escapeHtml(c.title)}">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
             </button>
           </div>
-          <div class="check-cell">
-            <button type="button" class="mini-check${c.lec ? " is-checked" : ""}" data-field="lec" aria-label="Lecture done: ${escapeHtml(c.title)}" aria-pressed="${c.lec}">${c.lec ? checkIconSvg() : ""}</button>
-          </div>
-          <div class="check-cell">
-            <button type="button" class="mini-check${c.notes ? " is-checked" : ""}" data-field="notes" aria-label="Notes done: ${escapeHtml(c.title)}" aria-pressed="${c.notes}">${c.notes ? checkIconSvg() : ""}</button>
-          </div>
-          <div class="check-cell">
-            <button type="button" class="mini-check${c.pyq ? " is-checked" : ""}" data-field="pyq" aria-label="PYQs done: ${escapeHtml(c.title)}" aria-pressed="${c.pyq}">${c.pyq ? checkIconSvg() : ""}</button>
-          </div>
-          <div class="check-cell">
-            <button type="button" class="icon-btn btn-del-ch" title="Remove chapter" aria-label="Remove ${escapeHtml(c.title)}">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
-            </button>
-          </div>
+          ${drawerHtml}
         `;
-
-        row.querySelector(".level-btn").addEventListener("click", (e) => {
-          e.stopPropagation();
-          openLevelPopover(e.currentTarget, c);
-        });
-
-        row.querySelectorAll(".mini-check").forEach((chk) => {
-          chk.addEventListener("click", () => {
-            const field = chk.dataset.field;
-            c[field] = !c[field];
-            saveState();
-            render();
-          });
-        });
-
-        row.querySelector(".btn-del-ch").addEventListener("click", () => {
-          sub.chapters = sub.chapters.filter((item) => item.id !== c.id);
-          saveState();
-          render();
-          showToast(`Removed "${c.title}".`);
-        });
 
         body.appendChild(row);
       });
@@ -865,6 +976,7 @@
       // Add chapter inline form (with priority picker!)
       const addForm = document.createElement("form");
       addForm.className = "add-chapter-form";
+      addForm.dataset.subjectId = sub.id;
       addForm.innerHTML = `
         <input type="text" class="input add-chapter-input" placeholder="+ Add custom chapter to ${escapeHtml(sub.name)}..." maxlength="90" required>
         <select class="input add-level-select" aria-label="Priority level for new chapter">
@@ -876,18 +988,6 @@
         </select>
         <button type="submit" class="btn btn-secondary">Add chapter</button>
       `;
-      addForm.addEventListener("submit", (e) => {
-        e.preventDefault();
-        const inp = addForm.querySelector("input");
-        const sel = addForm.querySelector("select");
-        const title = inp.value.trim();
-        if (!title) return;
-        sub.chapters.push(ch(`${sub.id}-${Date.now()}`, title, sel.value));
-        sub.open = true;
-        saveState();
-        render();
-        showToast(`Added "${title}" (${LEVELS[sel.value].label}).`);
-      });
       body.appendChild(addForm);
 
       card.appendChild(head);
@@ -982,25 +1082,156 @@
     render();
   });
 
+  // Delegated events on #subjects-list (snappy, preserves clean structure)
+  els.subjectsList.addEventListener("click", (e) => {
+    const card = e.target.closest(".subject-card");
+    if (!card) return;
+    const subId = card.dataset.subjectId;
+    const sub = state.subjects.find((s) => s.id === subId);
+    if (!sub) return;
+
+    const actionEl = e.target.closest("[data-action]");
+    const action = actionEl?.dataset?.action;
+
+    if (action === "master") {
+      e.stopPropagation();
+      const st = getSubjectStats(sub);
+      const targetVal = !(st.total > 0 && st.checksDone === st.checksTotal);
+      pushUndo(`Toggle all in ${sub.name}`);
+      sub.chapters.forEach((c) => {
+        c.lec = targetVal;
+        c.notes = targetVal;
+        c.pyq = targetVal;
+        if (targetVal && !c.srs) {
+          c.srs = { box: 0, nextReview: addDaysKey(todayKey(), SR_INTERVALS[0]), lastReviewed: "", lapses: 0, hardCount: 0 };
+        }
+      });
+      saveState();
+      render();
+      undoMgr.showUndoToast(targetVal ? `Marked all complete in ${sub.name}.` : `Cleared checkmarks in ${sub.name}.`);
+      return;
+    }
+
+    if (action === "edit-sub") {
+      e.stopPropagation();
+      openSubjectModal(sub.id);
+      return;
+    }
+
+    const row = e.target.closest(".chapter-row");
+    if (row) {
+      const { chapter } = findChapterById(subId, row.dataset.chapterId);
+      if (!chapter) return;
+
+      if (action === "level-pop") {
+        e.stopPropagation();
+        openLevelPopover(actionEl, chapter);
+        return;
+      }
+
+      if (action === "toggle-check") {
+        const field = actionEl.dataset.field;
+        pushUndo(`Toggle ${field}`);
+        chapter[field] = !chapter[field];
+        if (field === "pyq" && chapter.pyq && !chapter.srs) {
+          chapter.srs = {
+            box: 0,
+            nextReview: addDaysKey(todayKey(), SR_INTERVALS[0]),
+            lastReviewed: todayKey(),
+            lapses: 0,
+            hardCount: 0,
+          };
+          showToast(`Enrolled "${chapter.title}" in revision queue (+1d).`);
+        }
+        saveState();
+        render();
+        return;
+      }
+
+      if (action === "toggle-note") {
+        if (openNoteIds.has(chapter.id)) openNoteIds.delete(chapter.id);
+        else openNoteIds.add(chapter.id);
+        renderSubjects();
+        return;
+      }
+
+      if (action === "srs-rate") {
+        pushUndo(`Review ${chapter.title}`);
+        applySrsRating(chapter, actionEl.dataset.rating);
+        return;
+      }
+
+      if (action === "del-ch") {
+        pushUndo(`Delete ${chapter.title}`);
+        sub.chapters = sub.chapters.filter((item) => item.id !== chapter.id);
+        saveState();
+        render();
+        undoMgr.showUndoToast(`Removed "${chapter.title}".`);
+        return;
+      }
+      return;
+    }
+
+    const head = e.target.closest(".subject-head");
+    if (head) {
+      sub.open = !sub.open;
+      saveState();
+      card.classList.toggle("is-open", sub.open);
+      const body = card.querySelector(".subject-body");
+      if (body) body.hidden = !sub.open;
+    }
+  });
+
+  els.subjectsList.addEventListener("change", (e) => {
+    if (e.target.dataset?.action !== "mistake-note") return;
+    const row = e.target.closest(".chapter-row");
+    if (!row) return;
+    const { chapter } = findChapterById(row.dataset.subjectId, row.dataset.chapterId);
+    if (!chapter) return;
+    chapter.note = e.target.value.slice(0, 500);
+    saveState();
+    showToast("Mistake note saved.");
+  });
+
+  els.subjectsList.addEventListener("submit", (e) => {
+    const form = e.target.closest(".add-chapter-form");
+    if (!form) return;
+    e.preventDefault();
+    const sub = state.subjects.find((s) => s.id === form.dataset.subjectId);
+    if (!sub) return;
+    const inp = form.querySelector("input");
+    const sel = form.querySelector("select");
+    const title = inp.value.trim();
+    if (!title) return;
+    pushUndo(`Add ${title}`);
+    sub.chapters.push(ch(`${sub.id}-${Date.now()}`, title, sel.value));
+    sub.open = true;
+    saveState();
+    render();
+    showToast(`Added "${title}" (${LEVELS[sel.value].label}).`);
+  });
+
   els.btnDelSubject.addEventListener("click", () => {
     const id = els.subEditId.value.trim();
     const s = state.subjects.find((item) => item.id === id);
     if (!s) return;
+    pushUndo(`Delete ${s.name}`);
     state.subjects = state.subjects.filter((item) => item.id !== id);
     saveState();
     els.modalSubject.close();
     render();
-    showToast(`Deleted ${s.name}.`);
+    undoMgr.showUndoToast(`Deleted ${s.name}.`);
   });
 
   els.btnReset.addEventListener("click", () => els.modalReset.showModal());
 
   els.btnConfirmReset.addEventListener("click", () => {
+    pushUndo("Reset syllabus");
     state = createDefaultState();
     saveState();
     els.modalReset.close();
     render();
-    showToast("Syllabus checklist reset with official GATE 2027 tags.");
+    undoMgr.showUndoToast("Syllabus checklist reset.");
   });
 
   els.btnExport.addEventListener("click", () => {
@@ -1036,7 +1267,7 @@
   });
 
   window.addEventListener("storage", (e) => {
-    if (e.key === PLANNER_STORAGE_KEY) {
+    if (e.key === PLANNER_STORAGE_KEY || e.key === "gate_2028_daily_tracker_v1") {
       renderSubjects();
     } else if (e.key === STORAGE_KEY && e.newValue) {
       try {
@@ -1063,6 +1294,23 @@
       }
     });
   }
+
+  undoMgr = window.GateShared
+    ? window.GateShared.createUndoManager({
+        getSnapshot: () => JSON.stringify(state),
+        applySnapshot: (snap) => {
+          const clean = sanitizeSyllabusState(JSON.parse(snap), buildDefaultLevelMap());
+          if (clean) {
+            state = clean;
+            saveState();
+            render();
+          }
+        },
+        buttonEl: els.btnUndo,
+        toastEl: els.toast,
+        showToastFn: showToast,
+      })
+    : { push: () => {}, showUndoToast: showToast };
 
   render();
 })();

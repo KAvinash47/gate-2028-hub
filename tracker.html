@@ -10,8 +10,10 @@
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%23161614'/%3E%3Ccircle cx='12' cy='12' r='6' fill='none' stroke='%23ffffff' stroke-width='2'/%3E%3Cpolyline points='12 8.5 12 12 14.5 13.5' stroke='%23ffffff' stroke-width='2' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="tracker.css">
+  <link rel="stylesheet" href="shared.css">
+  <script src="shared.js"></script>
 </head>
 <body>
   <a href="#main-content" class="skip-link">Skip to tracker</a>
@@ -43,6 +45,17 @@
 
       <div class="header-actions">
         <span id="save-indicator" class="save-indicator" aria-live="polite">Saved locally</span>
+        <button class="theme-toggle-btn" type="button" aria-label="Switch to dark mode" title="Switch to dark mode" aria-pressed="false">
+          <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
+          <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line></svg>
+        </button>
+        <button id="btn-undo" class="btn btn-ghost" type="button" title="Undo last change (Ctrl+Z)" disabled>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 7v6h6"></path>
+            <path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"></path>
+          </svg>
+          <span>Undo</span>
+        </button>
         <button id="btn-export" class="btn btn-ghost" type="button">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
@@ -82,6 +95,12 @@
   </header>
 
   <main id="main-content" class="container main-layout">
+    <!-- Today's Next Best Action Hero Strip -->
+    <section id="nba-hero-card" class="nba-card" aria-label="Today's next best action" hidden></section>
+
+    <!-- Calm Contextual Banners (Exam-Phase Auto-Mode / Never Miss Twice) -->
+    <div id="tracker-banners" class="tracker-banners" aria-live="polite"></div>
+
     <!-- Top Focus Row: Auto Timer + Today Manual Logger + Skip Day -->
     <section class="today-band" aria-label="Today's study controls">
       <div class="panel timer-panel">
@@ -99,14 +118,32 @@
           </button>
         </div>
 
+        <div class="timer-mode-row">
+          <div class="timer-mode-tabs" role="tablist" aria-label="Timer mode">
+            <button type="button" class="mode-tab is-active" data-mode="flow" role="tab" aria-selected="true">Flowtime</button>
+            <button type="button" class="mode-tab" data-mode="pomo25" role="tab" aria-selected="false">25/5</button>
+            <button type="button" class="mode-tab" data-mode="pomo50" role="tab" aria-selected="false">50/10</button>
+          </div>
+          <div class="focus-tools-row">
+            <select id="focus-audio-select" class="input audio-select" aria-label="Focus ambient sound">
+              <option value="off">Sound: Off</option>
+              <option value="brown">Brown Noise</option>
+              <option value="rain">Soft Rain</option>
+            </select>
+            <button id="btn-distraction" type="button" class="btn-distraction" title="Log a focus intrusion" hidden>Distraction (+1) · 0</button>
+          </div>
+        </div>
+
         <div class="timer-body">
           <div class="clock-block">
             <span id="timer-display" class="timer-display" aria-live="off">00:00:00</span>
             <span id="timer-state-text" class="timer-state-text">Auto mode ready</span>
+            <span id="earned-break-note" class="earned-break-note" hidden></span>
           </div>
 
           <div class="timer-controls">
             <select id="timer-subject" class="input select-subject" aria-label="Subject for this study session"></select>
+            <input id="timer-chapter" class="input timer-chapter-input" type="text" maxlength="120" placeholder="Chapter / topic (optional)" aria-label="Chapter or topic for this session">
             <div class="timer-btns">
               <button id="btn-timer-toggle" class="btn btn-primary btn-lg" type="button">
                 <svg id="timer-toggle-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -117,6 +154,18 @@
               <button id="btn-timer-save" class="btn btn-secondary btn-lg" type="button" disabled>Save session</button>
               <button id="btn-timer-discard" class="btn btn-ghost btn-lg" type="button" disabled>Reset</button>
             </div>
+          </div>
+        </div>
+
+        <div id="brain-dump-drawer" class="brain-dump-drawer" hidden>
+          <div class="brain-dump-head">
+            <span id="brain-dump-title">30s Post-Session Brain Dump</span>
+            <button type="button" id="btn-dump-skip" class="btn-micro">Skip</button>
+          </div>
+          <p class="panel-subtitle">Write 1–2 key takeaways without looking to lock in recall.</p>
+          <textarea id="brain-dump-text" class="brain-dump-textarea" maxlength="400" placeholder="e.g. Go-Back-N sender window max is 2^k - 1; SR is 2^(k-1)..."></textarea>
+          <div style="display:flex;justify-content:flex-end;gap:8px;">
+            <button type="button" id="btn-dump-save" class="btn btn-primary">Save takeaway</button>
           </div>
         </div>
 
@@ -169,6 +218,15 @@
       </div>
     </section>
 
+    <!-- Toolbar: Weekly Review & Progress Snapshot -->
+    <div class="tracker-tools-bar">
+      <div id="implementation-intention-echo" class="panel-subtitle" style="font-style:italic;"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button id="btn-weekly-review" class="btn btn-secondary" type="button">Weekly review</button>
+        <button id="btn-snapshot-card" class="btn btn-ghost" type="button">Share snapshot</button>
+      </div>
+    </div>
+
     <!-- Motivation KPI Strip -->
     <section class="kpi-strip" aria-label="Consistency metrics">
       <div class="stat-block">
@@ -178,6 +236,10 @@
           <span class="stat-unit">days</span>
         </div>
         <span id="kpi-best-streak" class="stat-note">Best streak: 0 days</span>
+        <div class="freeze-chip-row">
+          <span id="freeze-badge" class="freeze-badge">0/3 freezes</span>
+          <button id="btn-use-freeze" type="button" class="btn-micro" hidden>Use freeze</button>
+        </div>
       </div>
 
       <div class="stat-block">
@@ -187,6 +249,10 @@
           <span class="stat-unit">hrs</span>
         </div>
         <span id="kpi-backlog-note" class="stat-note">Extra hours pay down backlog</span>
+        <div id="backlog-actions-row" class="backlog-actions-row" hidden>
+          <span id="backlog-payoff-note" class="stat-note"></span>
+          <button id="btn-amnesty" type="button" class="btn-micro">Fresh start</button>
+        </div>
       </div>
 
       <div class="stat-block">
@@ -439,6 +505,77 @@
       <div class="modal-foot">
         <button class="btn btn-ghost" type="button" data-close-modal="modal-settings">Cancel</button>
         <button class="btn btn-primary" type="submit">Save goals</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modal: Weekly Review (Sunday Audit & Pivot) -->
+  <dialog id="modal-weekly-review" class="modal modal-wide" aria-labelledby="modal-review-title">
+    <div class="modal-inner">
+      <div class="modal-head">
+        <h3 id="modal-review-title" class="modal-title">Weekly review — Sunday Audit &amp; Pivot</h3>
+        <button class="icon-btn" type="button" data-close-modal="modal-weekly-review" aria-label="Close">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+      <div id="review-kpis" class="review-kpis"></div>
+      <div>
+        <span class="field-label" style="display:block;margin-bottom:6px;">Last 7 days by subject</span>
+        <div id="review-subject-bars" class="review-bars"></div>
+      </div>
+      <label class="field">
+        <span class="field-label">Next week's Implementation Intention ("When X, I will do Y at Z")</span>
+        <input id="review-intention" class="input" type="text" maxlength="200" placeholder="e.g. After dinner at 8:30 PM, I will start a 50m CN session at my desk.">
+      </label>
+      <div class="modal-foot">
+        <span id="review-peak-note" class="stat-note"></span>
+        <div class="modal-foot-right">
+          <button class="btn btn-ghost" type="button" data-close-modal="modal-weekly-review">Close</button>
+          <button id="btn-save-intention" class="btn btn-primary" type="button">Save plan</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Modal: Shareable Progress Snapshot Card (PNG) -->
+  <dialog id="modal-snapshot" class="modal modal-wide" aria-labelledby="modal-snapshot-title">
+    <div class="modal-inner">
+      <div class="modal-head">
+        <h3 id="modal-snapshot-title" class="modal-title">Progress snapshot card</h3>
+        <button class="icon-btn" type="button" data-close-modal="modal-snapshot" aria-label="Close">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+      <div class="snapshot-canvas-wrap">
+        <canvas id="snapshot-canvas" class="snapshot-canvas" width="960" height="540"></canvas>
+      </div>
+      <div class="modal-foot">
+        <span class="stat-note">Rendered locally — zero data leaves your device.</span>
+        <div class="modal-foot-right">
+          <button class="btn btn-ghost" type="button" data-close-modal="modal-snapshot">Close</button>
+          <button id="btn-download-snapshot" class="btn btn-primary" type="button">Download PNG</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Modal: Backlog Fresh Start / Amnesty -->
+  <dialog id="modal-amnesty" class="modal" aria-labelledby="modal-amnesty-title">
+    <form id="form-amnesty" class="modal-inner" method="dialog">
+      <div class="modal-head">
+        <h3 id="modal-amnesty-title" class="modal-title">Fresh start / Backlog amnesty</h3>
+        <button class="icon-btn" type="button" data-close-modal="modal-amnesty" aria-label="Close">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+      <p id="amnesty-desc" class="modal-desc">Forgive your current backlog to restart with calm momentum. Undo is available right after.</p>
+      <label class="field">
+        <span class="field-label">1-line reflection note (optional)</span>
+        <input id="amnesty-note" class="input" type="text" maxlength="200" placeholder="e.g. Post-exam reset, starting fresh this week">
+      </label>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" type="button" data-close-modal="modal-amnesty">Cancel</button>
+        <button class="btn btn-primary" type="submit">Reset backlog</button>
       </div>
     </form>
   </dialog>

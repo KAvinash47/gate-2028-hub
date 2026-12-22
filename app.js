@@ -175,6 +175,7 @@
     kpiPlanned: document.getElementById("kpi-planned"),
     kpiSubjects: document.getElementById("kpi-subjects"),
     kpiSubjectsMax: document.getElementById("kpi-subjects-max"),
+    nbaRoadmapStrip: document.getElementById("nba-roadmap-strip"),
     cdMonths: document.getElementById("cd-months"),
     cdDays: document.getElementById("cd-days"),
     cdHours: document.getElementById("cd-hours"),
@@ -477,6 +478,9 @@
       chip.className = `subject-chip${loc ? " is-placed" : ""}`;
       chip.draggable = true;
       chip.dataset.subjectId = s.id;
+      chip.setAttribute("role", "button");
+      chip.tabIndex = 0;
+      chip.setAttribute("aria-label", `${s.name}, ${formatNum(s.marks)} marks${loc ? `, placed in ${state.months[loc.monthIndex].label}` : ", unassigned"}. Press Enter to edit.`);
       chip.title = loc ? `Placed in ${state.months[loc.monthIndex].label} — click to edit details` : "Drag into a month slot or click to edit";
       chip.innerHTML = `
         <span class="chip-left">
@@ -500,6 +504,12 @@
         dragPayload = null;
       });
       chip.addEventListener("click", () => openSubjectModal(s.id));
+      chip.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          openSubjectModal(s.id);
+        }
+      });
 
       els.subjectBank.appendChild(chip);
     });
@@ -507,6 +517,8 @@
 
   function renderMonths(totals) {
     els.monthsContainer.innerHTML = "";
+    const shared = window.GateShared;
+    const syllabusData = shared ? shared.readSyllabusState() : null;
     totals.monthStats.forEach((ms, mIdx) => {
       const m = ms.month;
       const card = document.createElement("article");
@@ -555,6 +567,10 @@
       // Slots stack (strictly 2 slots)
       const stack = document.createElement("div");
       stack.className = "slots-stack";
+      let monthDoneCh = 0;
+      let monthTotalCh = 0;
+      let monthDoneChecks = 0;
+      let monthTotalChecks = 0;
 
       for (let sIdx = 0; sIdx < MAX_SLOTS_PER_MONTH; sIdx++) {
         const sub = ms.resolved[sIdx];
@@ -577,6 +593,16 @@
           emptyBtn.addEventListener("click", () => openAssignModal(mIdx, sIdx));
           slotEl.appendChild(emptyBtn);
         } else {
+          const subProg = shared && syllabusData ? shared.computeSubjectProgressForPlannerId(sub.id, syllabusData) : null;
+          if (subProg) {
+            monthDoneCh += subProg.doneCh;
+            monthTotalCh += subProg.totalCh;
+            monthDoneChecks += subProg.doneChecks || 0;
+            monthTotalChecks += subProg.totalChecks || 0;
+          }
+          const slotBarHtml = subProg
+            ? `<div class="slot-progress-track" title="Live Syllabus: ${subProg.pct}% (${subProg.doneCh}/${subProg.totalCh} chapters)"><div class="slot-progress-fill" style="transform:scaleX(${subProg.pct / 100})"></div></div>`
+            : "";
           slotEl.draggable = true;
           slotEl.innerHTML = `
             <div class="slot-content">
@@ -586,7 +612,8 @@
                 </button>
                 <div class="slot-title-group">
                   <span class="slot-subject-name" title="${escapeAttr(sub.name)}">${escapeHtml(sub.name)}</span>
-                  <span class="slot-tier-label">${TIER_META[sub.tier].label}</span>
+                  <span class="slot-tier-label">${TIER_META[sub.tier].label}${subProg ? ` · ${subProg.pct}%` : ""}</span>
+                  ${slotBarHtml}
                 </div>
               </div>
               <div class="slot-right">
@@ -695,9 +722,13 @@
         handleDropOnSlot(mIdx, emptyIdx, card);
       });
 
-      // Footer totals
+      // Footer totals + live Syllabus progress bar
       const foot = document.createElement("div");
       foot.className = "month-foot";
+      const livePct = monthTotalChecks > 0 ? Math.round((monthDoneChecks / monthTotalChecks) * 100) : null;
+      const liveBarHtml = livePct !== null
+        ? `<div class="month-live-progress" title="${monthDoneCh}/${monthTotalCh} chapters done (${monthDoneChecks}/${monthTotalChecks} checks)"><div class="month-live-track"><div class="month-live-fill" style="transform:scaleX(${livePct / 100})"></div></div><span>${livePct}%</span></div>`
+        : "";
       foot.innerHTML = `
         <span class="month-subtotal">Month: ${formatNum(ms.monthMarks)} marks</span>
         <span class="month-cumulative">Running total: ${formatNum(ms.cumulative)}</span>
@@ -705,6 +736,11 @@
 
       card.appendChild(top);
       card.appendChild(stack);
+      if (liveBarHtml) {
+        const barWrap = document.createElement("div");
+        barWrap.innerHTML = liveBarHtml;
+        card.appendChild(barWrap.firstElementChild);
+      }
       card.appendChild(foot);
       els.monthsContainer.appendChild(card);
     });
@@ -816,9 +852,31 @@
     els.modalSubject.showModal();
   }
 
+  function renderNextBestActionStrip() {
+    if (!els.nbaRoadmapStrip || !window.GateShared) return;
+    const nba = window.GateShared.computeNextBestAction(state);
+    const readiness = window.GateShared.computeReadinessScore();
+    if (!nba) {
+      els.nbaRoadmapStrip.hidden = true;
+      return;
+    }
+    els.nbaRoadmapStrip.hidden = false;
+    els.nbaRoadmapStrip.innerHTML = `
+      <div class="nba-slim-left">
+        <span class="nba-slim-badge">Next up</span>
+        <span class="nba-slim-text" title="${escapeAttr(`${nba.subjectName}: ${nba.chapterTitle} (${nba.step})`)}">${escapeHtml(nba.trackerSubject)} — ${escapeHtml(nba.chapterTitle)} · ${escapeHtml(nba.step)} (~${nba.estMin}m)</span>
+      </div>
+      <div class="nba-slim-right">
+        <span class="readiness-pill" title="Weighted by marks × completion × freshness">Readiness <strong>${readiness.score}%</strong></span>
+        <a class="btn btn-primary btn-sm" href="${escapeAttr(nba.url)}">Start session</a>
+      </div>
+    `;
+  }
+
   function render() {
     const totals = computeTotals();
     renderKPIs(totals);
+    renderNextBestActionStrip();
     renderBank();
     renderMonths(totals);
     renderTable(totals);
@@ -1060,6 +1118,8 @@
       } catch {
         // Ignore corrupt cross-tab event
       }
+    } else if (e.key === "gate_2028_syllabus_v1" || e.key === "gate_2028_daily_tracker_v1") {
+      render();
     }
   });
   window.addEventListener("pagehide", () => {
