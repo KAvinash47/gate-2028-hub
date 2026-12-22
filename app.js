@@ -219,28 +219,47 @@
     toast: document.getElementById("toast"),
   };
 
+  const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+  const VALID_TIERS = new Set(["tier1", "tier2", "tier3"]);
+  const VALID_TAG_TYPES = new Set(["", "exam", "rev", "gate"]);
+
   function sanitizeState(parsed) {
-    if (!parsed || !Array.isArray(parsed.subjects) || !Array.isArray(parsed.months) || parsed.months.length === 0) {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if (!Array.isArray(parsed.subjects) || !Array.isArray(parsed.months) || parsed.months.length === 0) {
       return null;
     }
-    parsed.subjects = parsed.subjects
-      .filter((s) => s && typeof s.id === "string" && typeof s.name === "string")
+    const subjects = parsed.subjects
+      .slice(0, 100)
+      .filter((s) => s && typeof s === "object" && !Array.isArray(s)
+        && typeof s.id === "string" && !FORBIDDEN_KEYS.has(s.id) && s.id.length <= 64
+        && typeof s.name === "string" && s.name.trim().length > 0)
       .map((s) => ({
         id: s.id,
-        name: s.name,
+        name: s.name.slice(0, 64),
         marks: Number.isFinite(Number(s.marks)) ? Math.max(0, Math.min(100, Number(s.marks))) : 0,
-        tier: ["tier1", "tier2", "tier3"].includes(s.tier) ? s.tier : "tier1",
+        tier: VALID_TIERS.has(s.tier) ? s.tier : "tier1",
         done: Boolean(s.done),
-        notes: typeof s.notes === "string" ? s.notes : "",
+        notes: typeof s.notes === "string" ? s.notes.slice(0, 1000) : "",
       }));
-    parsed.months = parsed.months
-      .filter((m) => m && typeof m.id === "string" && typeof m.label === "string")
+    const validIds = new Set(subjects.map((s) => s.id));
+    const months = parsed.months
+      .slice(0, 60)
+      .filter((m) => m && typeof m === "object" && !Array.isArray(m)
+        && typeof m.id === "string" && !FORBIDDEN_KEYS.has(m.id) && m.id.length <= 64
+        && typeof m.label === "string" && m.label.trim().length > 0)
       .map((m) => ({
-        ...m,
-        slots: [m.slots?.[0] || null, m.slots?.[1] || null],
+        id: m.id,
+        label: m.label.slice(0, 32),
+        tag: typeof m.tag === "string" ? m.tag.slice(0, 32) : "",
+        tagType: VALID_TAG_TYPES.has(m.tagType) ? m.tagType : "",
+        note: typeof m.note === "string" ? m.note.slice(0, 120) : "",
+        slots: [
+          typeof m.slots?.[0] === "string" && validIds.has(m.slots[0]) ? m.slots[0] : null,
+          typeof m.slots?.[1] === "string" && validIds.has(m.slots[1]) ? m.slots[1] : null,
+        ],
         isExam: Boolean(m.isExam),
       }));
-    return parsed.months.length > 0 ? parsed : null;
+    return months.length > 0 ? { subjects, months } : null;
   }
 
   function loadState() {
@@ -984,14 +1003,12 @@
     reader.onload = () => {
       try {
         const parsed = JSON.parse(String(reader.result));
-        if (!Array.isArray(parsed.subjects) || !Array.isArray(parsed.months)) {
+        const clean = sanitizeState(parsed);
+        if (!clean) {
           throw new Error("Invalid shape");
         }
-        parsed.months.forEach((m) => {
-          m.slots = [m.slots?.[0] || null, m.slots?.[1] || null];
-        });
         pushUndo();
-        state = parsed;
+        state = clean;
         saveState();
         render();
         showToast("Imported roadmap successfully.");
@@ -1045,7 +1062,10 @@
       }
     }
   });
-  window.addEventListener("pagehide", () => saveState(true));
+  window.addEventListener("pagehide", () => {
+    saveState(true);
+    if (window.GateSync && typeof window.GateSync.flush === "function") window.GateSync.flush();
+  });
   if (window.GateSync) {
     window.GateSync.register("planner", (remote) => {
       const clean = sanitizeState(remote);

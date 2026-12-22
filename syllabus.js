@@ -371,26 +371,35 @@
     return map;
   }
 
+  const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
   function sanitizeSyllabusState(parsed, defaultLevels) {
-    if (!parsed || !Array.isArray(parsed.subjects) || parsed.subjects.length === 0) return null;
-    parsed.subjects = parsed.subjects
-      .filter((sub) => sub && typeof sub.id === "string" && typeof sub.name === "string")
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if (!Array.isArray(parsed.subjects) || parsed.subjects.length === 0) return null;
+    const subjects = parsed.subjects
+      .slice(0, 60)
+      .filter((sub) => sub && typeof sub === "object" && !Array.isArray(sub)
+        && typeof sub.id === "string" && !FORBIDDEN_KEYS.has(sub.id) && sub.id.length <= 64
+        && typeof sub.name === "string" && sub.name.trim().length > 0)
       .map((sub) => ({
         id: sub.id,
-        name: sub.name,
+        name: sub.name.slice(0, 64),
         marks: Number.isFinite(Number(sub.marks)) ? Math.max(0, Math.min(100, Number(sub.marks))) : 0,
         tier: ["tier1", "tier2", "tier3"].includes(sub.tier) ? sub.tier : "tier1",
         open: Boolean(sub.open),
         chapters: Array.isArray(sub.chapters)
           ? sub.chapters
-              .filter((item) => item && typeof item.id === "string" && typeof item.title === "string")
+              .slice(0, 200)
+              .filter((item) => item && typeof item === "object" && !Array.isArray(item)
+                && typeof item.id === "string" && !FORBIDDEN_KEYS.has(item.id) && item.id.length <= 64
+                && typeof item.title === "string" && item.title.trim().length > 0)
               .map((item) => {
                 const lvl = LEVELS[item.level]
                   ? item.level
                   : (defaultLevels[item.id] || (item.tag === "dropped" ? "grey" : "red"));
                 return {
                   id: item.id,
-                  title: item.title,
+                  title: item.title.slice(0, 140),
                   level: lvl,
                   tag: lvl === "grey" ? "dropped" : "core",
                   lec: Boolean(item.lec),
@@ -400,7 +409,7 @@
               })
           : [],
       }));
-    return parsed.subjects.length > 0 ? parsed : null;
+    return subjects.length > 0 ? { subjects } : null;
   }
 
   function loadState() {
@@ -1012,8 +1021,9 @@
     reader.onload = () => {
       try {
         const parsed = JSON.parse(String(reader.result));
-        if (!Array.isArray(parsed.subjects)) throw new Error("Invalid");
-        state = parsed;
+        const clean = sanitizeSyllabusState(parsed, buildDefaultLevelMap());
+        if (!clean) throw new Error("Invalid");
+        state = clean;
         saveState();
         render();
         showToast("Imported syllabus progress.");
@@ -1040,7 +1050,10 @@
       }
     }
   });
-  window.addEventListener("pagehide", () => saveState(true));
+  window.addEventListener("pagehide", () => {
+    saveState(true);
+    if (window.GateSync && typeof window.GateSync.flush === "function") window.GateSync.flush();
+  });
   if (window.GateSync) {
     window.GateSync.register("syllabus", (remote) => {
       const clean = sanitizeSyllabusState(remote, buildDefaultLevelMap());

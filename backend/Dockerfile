@@ -12,4 +12,15 @@ RUN addgroup -S spring && adduser -S spring -G spring
 USER spring:spring
 COPY --from=builder /app/target/gate-2028-hub-backend-1.0.0.jar app.jar
 EXPOSE 8080
-ENTRYPOINT ["java", "-XX:+UseContainerSupport", "-XX:MaxRAMPercentage=70.0", "-jar", "app.jar"]
+# Tuned for Render Free 512MB RAM / fractional vCPU:
+# SerialGC avoids multi-thread GC thrash, TieredStopAtLevel=1 cuts cold-start time,
+# MaxRAMPercentage=62 leaves headroom for metaspace, threads, and OS buffers.
+ENTRYPOINT ["java", \
+  "-XX:+UseContainerSupport", \
+  "-XX:MaxRAMPercentage=62.0", \
+  "-XX:+UseSerialGC", \
+  "-XX:+TieredStopAtLevel=1", \
+  "-Xss512k", \
+  "-XX:ReservedCodeCacheSize=48m", \
+  "-Djava.security.egd=file:/dev/./urandom", \
+  "-jar", "app.jar"]

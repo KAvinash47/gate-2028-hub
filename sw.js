@@ -1,5 +1,5 @@
 /* GATE 2028 Hub Service Worker — Offline-First App Shell */
-const CACHE_NAME = "gate-2028-hub-v1";
+const CACHE_NAME = "gate-2028-hub-v2";
 const CORE_ASSETS = [
   "./",
   "./index.html",
@@ -37,8 +37,8 @@ self.addEventListener("fetch", (event) => {
   if (req.method !== "GET") return;
   const url = new URL(req.url);
 
-  // Never cache live API calls — always go to network so sync stays fresh
-  if (url.pathname.startsWith("/api/")) return;
+  // Never cache cross-origin calls or live API responses — always hit network
+  if (url.origin !== self.location.origin || url.pathname.startsWith("/api/")) return;
 
   // Network-first for HTML so updates ship immediately; fallback to cache offline
   if (req.mode === "navigate" || req.destination === "document") {

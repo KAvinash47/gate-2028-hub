@@ -4,6 +4,6 @@ Caddyfile
 render.yaml
 .env
 .env.example
-DEPLOY_ORACLE_CLOUD.md
+*.md
 .git
 .gitignore

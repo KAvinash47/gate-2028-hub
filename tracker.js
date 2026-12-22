@@ -110,24 +110,67 @@
     };
   }
 
+  const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+  const SAFE_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+  function hasSafeKey(k) {
+    return typeof k === "string" && !FORBIDDEN_KEYS.has(k);
+  }
+
   function sanitizeTrackerState(parsed) {
-    if (!parsed || typeof parsed !== "object") return null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if (!parsed.settings || typeof parsed.settings !== "object" || Array.isArray(parsed.settings)) return null;
     const wg = Number(parsed.settings?.weekdayGoal);
     const weg = Number(parsed.settings?.weekendGoal);
+    const rawLogs = parsed.logs && typeof parsed.logs === "object" && !Array.isArray(parsed.logs) ? parsed.logs : null;
+    if (!rawLogs) return null;
+
+    const cleanLogs = {};
+    let dayCount = 0;
+    for (const key of Object.keys(rawLogs)) {
+      if (dayCount >= 2000) break;
+      if (!hasSafeKey(key) || !SAFE_DATE_RE.test(key)) continue;
+      const entry = rawLogs[key];
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const mh = Number(entry.manualHours);
+      const rawSessions = Array.isArray(entry.sessions) ? entry.sessions.slice(0, 100) : [];
+      const cleanSessions = rawSessions
+        .filter((s) => s && typeof s === "object" && !Array.isArray(s))
+        .map((s) => {
+          const hrs = Number(s.hours);
+          return {
+            id: typeof s.id === "string" ? s.id.slice(0, 64) : `s-${Date.now()}`,
+            hours: Number.isFinite(hrs) ? Math.max(0, Math.min(24, hrs)) : 0,
+            subject: typeof s.subject === "string" ? s.subject.slice(0, 64) : "General / Revision",
+            note: typeof s.note === "string" ? s.note.slice(0, 120) : "",
+            source: s.source === "timer" ? "timer" : "manual",
+            ts: Number.isFinite(Number(s.ts)) ? Number(s.ts) : 0,
+          };
+        });
+      cleanLogs[key] = {
+        manualHours: Number.isFinite(mh) ? Math.max(0, Math.min(24, mh)) : 0,
+        sessions: cleanSessions,
+        exempt: Boolean(entry.exempt),
+        exemptReason: typeof entry.exemptReason === "string" ? entry.exemptReason.slice(0, 64) : "",
+        note: typeof entry.note === "string" ? entry.note.slice(0, 160) : "",
+      };
+      dayCount++;
+    }
+
     return {
       settings: {
-        weekdayGoal: Number.isFinite(wg) && wg > 0 ? wg : 3.0,
-        weekendGoal: Number.isFinite(weg) && weg > 0 ? weg : 4.5,
-        startDate: typeof parsed.settings?.startDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(parsed.settings.startDate)
+        weekdayGoal: Number.isFinite(wg) && wg > 0 ? Math.max(0.5, Math.min(16, wg)) : 3.0,
+        weekendGoal: Number.isFinite(weg) && weg > 0 ? Math.max(0.5, Math.min(16, weg)) : 4.5,
+        startDate: typeof parsed.settings?.startDate === "string" && SAFE_DATE_RE.test(parsed.settings.startDate)
           ? parsed.settings.startDate
           : getTodayKey(),
       },
-      logs: parsed.logs && typeof parsed.logs === "object" && !Array.isArray(parsed.logs) ? parsed.logs : {},
+      logs: cleanLogs,
       timer: {
         running: Boolean(parsed.timer?.running),
         startedAt: Number.isFinite(Number(parsed.timer?.startedAt)) ? Number(parsed.timer.startedAt) : null,
         accumulatedMs: Number.isFinite(Number(parsed.timer?.accumulatedMs)) ? Math.max(0, Number(parsed.timer.accumulatedMs)) : 0,
-        subject: typeof parsed.timer?.subject === "string" ? parsed.timer.subject : DEFAULT_SUBJECTS[0],
+        subject: typeof parsed.timer?.subject === "string" ? parsed.timer.subject.slice(0, 64) : DEFAULT_SUBJECTS[0],
       },
     };
   }
@@ -584,7 +627,7 @@
           btn.addEventListener("mouseenter", (e) => {
             const rect = e.target.getBoundingClientRect();
             const statusText = isExempt
-              ? `Off / Tour (${entry.exemptReason || "Exempt"})`
+              ? `Off / Tour (${escapeHtml(entry.exemptReason || "Exempt")})`
               : studied >= goal
                 ? `Goal met (+${fmtHrs(studied - goal)})`
                 : `${fmtHrs(goal - studied)} below goal`;
@@ -1096,9 +1139,11 @@
     reader.onload = () => {
       try {
         const parsed = JSON.parse(String(reader.result));
-        if (!parsed.settings || typeof parsed.logs !== "object") throw new Error("Invalid");
-        state = parsed;
+        const clean = sanitizeTrackerState(parsed);
+        if (!clean) throw new Error("Invalid");
+        state = clean;
         saveState();
+        populateSubjectSelects();
         render();
         showToast("Imported study tracker backup.");
       } catch {
@@ -1124,7 +1169,10 @@
       }
     }
   });
-  window.addEventListener("pagehide", () => saveState(true));
+  window.addEventListener("pagehide", () => {
+    saveState(true);
+    if (window.GateSync && typeof window.GateSync.flush === "function") window.GateSync.flush();
+  });
   if (window.GateSync) {
     window.GateSync.register("tracker", (remote) => {
       const clean = sanitizeTrackerState(remote);
