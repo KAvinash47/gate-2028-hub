@@ -34,15 +34,23 @@ public class UserAppState {
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt = Instant.now();
 
+    @Column(name = "version", nullable = false)
+    private long version = 1L;
+
+    @Column(name = "payload_bytes", nullable = false)
+    private int payloadBytes = 0;
+
     public UserAppState() {
     }
 
-    public UserAppState(String ownerId, String appKey, JsonNode payload, long updatedAtMs) {
+    public UserAppState(String ownerId, String appKey, JsonNode payload, long updatedAtMs, int payloadBytes) {
         this.ownerId = ownerId;
         this.appKey = appKey;
         this.payload = payload;
         this.updatedAtMs = updatedAtMs;
         this.updatedAt = Instant.now();
+        this.version = 1L;
+        this.payloadBytes = payloadBytes;
     }
 
     public String getOwnerId() {
@@ -75,5 +83,21 @@ public class UserAppState {
 
     public void setUpdatedAt(Instant updatedAt) {
         this.updatedAt = updatedAt;
+    }
+
+    public long getVersion() {
+        return version;
+    }
+
+    public void setVersion(long version) {
+        this.version = version;
+    }
+
+    public int getPayloadBytes() {
+        return payloadBytes;
+    }
+
+    public void setPayloadBytes(int payloadBytes) {
+        this.payloadBytes = payloadBytes;
     }
 }

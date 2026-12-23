@@ -32,8 +32,8 @@ public class CorsConfig {
         CorsConfiguration config = new CorsConfiguration();
         config.setAllowedOrigins(origins);
         config.setAllowedMethods(List.of("GET", "PUT", "OPTIONS"));
-        config.setAllowedHeaders(List.of("Content-Type", "X-Sync-Key", "Authorization"));
-        config.setExposedHeaders(List.of("Retry-After"));
+        config.setAllowedHeaders(List.of("Content-Type", "X-Sync-Key", "Authorization", "If-Match"));
+        config.setExposedHeaders(List.of("ETag", "Retry-After"));
         config.setAllowCredentials(false);
         config.setMaxAge(3600L);
 

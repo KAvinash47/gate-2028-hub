@@ -4,10 +4,13 @@
 
   const CONFIG_KEY = "gate_2028_sync_config_v1";
   const TS_PREFIX = "gate_2028_sync_ts_";
+  const VERSIONS_KEY = "gate2028_sync_versions";
+  const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
   const KEY_MAP = {
     planner: "gate_2028_planner_state_v1",
     tracker: "gate_2028_daily_tracker_v1",
     syllabus: "gate_2028_syllabus_v1",
+    mocks: "gate2028_mocks_v1",
   };
 
   const SYNC_TIMEOUT_MS = 25000;
@@ -24,6 +27,63 @@
   let authFailed = false;
   let deferredInstallPrompt = null;
   let onRemoteHandlers = {};
+  let syncVersions = loadVersions();
+
+  function loadVersions() {
+    const out = Object.create(null);
+    try {
+      const raw = localStorage.getItem(VERSIONS_KEY);
+      if (!raw) return out;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const k of Object.keys(KEY_MAP)) {
+          if (FORBIDDEN_KEYS.has(k)) continue;
+          const v = Number(parsed[k]);
+          if (Number.isInteger(v) && v >= 1) out[k] = v;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return out;
+  }
+
+  function saveVersions() {
+    try {
+      const clean = {};
+      for (const k of Object.keys(KEY_MAP)) {
+        if (Number.isInteger(syncVersions[k]) && syncVersions[k] >= 1) {
+          clean[k] = syncVersions[k];
+        }
+      }
+      localStorage.setItem(VERSIONS_KEY, JSON.stringify(clean));
+    } catch {
+      // ignore
+    }
+  }
+
+  function getVersion(appKey) {
+    const v = Number(syncVersions[appKey]);
+    return Number.isInteger(v) && v >= 1 ? v : null;
+  }
+
+  function setVersion(appKey, v) {
+    const n = Number(v);
+    if (!KEY_MAP[appKey] || !Number.isInteger(n) || n < 1) return;
+    syncVersions[appKey] = n;
+    saveVersions();
+  }
+
+  function parseEtagVersion(headerVal) {
+    if (typeof headerVal !== "string") return null;
+    let s = headerVal.trim();
+    if (s.startsWith("W/") || s.startsWith("w/")) s = s.slice(2).trim();
+    if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) s = s.slice(1, -1).trim();
+    if (s.startsWith("v") || s.startsWith("V")) s = s.slice(1).trim();
+    if (!/^\d{1,18}$/.test(s)) return null;
+    const n = Number(s);
+    return Number.isInteger(n) && n >= 1 ? n : null;
+  }
 
   function isValidApiBase(rawUrl) {
     if (!rawUrl) return true; // blank = same origin
@@ -75,6 +135,19 @@
     el.dataset.syncTone = tone;
   }
 
+  function notifyUser(message) {
+    if (window.GateShared && typeof window.GateShared.showToast === "function") {
+      window.GateShared.showToast(message);
+      return;
+    }
+    const toast = document.getElementById("toast");
+    if (!toast) return;
+    toast.classList.remove("has-action");
+    toast.textContent = message;
+    toast.hidden = false;
+    setTimeout(() => { toast.hidden = true; }, 3400);
+  }
+
   function getLocalTs(appKey) {
     return Number(localStorage.getItem(TS_PREFIX + appKey) || 0);
   }
@@ -91,9 +164,13 @@
     return `${config.apiBase}${path}`;
   }
 
-  function buildHeaders() {
+  function buildHeaders(appKey, includeIfMatch = false) {
     const h = { "Content-Type": "application/json" };
     if (config.accessKey) h["X-Sync-Key"] = config.accessKey;
+    if (includeIfMatch && appKey) {
+      const ver = getVersion(appKey);
+      if (ver !== null) h["If-Match"] = `"v${ver}"`;
+    }
     return h;
   }
 
@@ -145,7 +222,59 @@
     }
   }
 
-  async function pushNow(appKey, payload) {
+  async function handleConflict(appKey, payload, res, localTs, conflictRetried) {
+    const conflict = await res.json().catch(() => null);
+    const etagVer = parseEtagVersion(res.headers.get("ETag"));
+    const remoteVer = (conflict && Number.isInteger(Number(conflict.currentVersion)) && Number(conflict.currentVersion) >= 1)
+      ? Number(conflict.currentVersion)
+      : etagVer;
+    if (remoteVer !== null) setVersion(appKey, remoteVer);
+
+    const remoteTs = conflict ? Number(conflict.updatedAtMs) || 0 : 0;
+    const storageKey = KEY_MAP[appKey];
+
+    // Always snapshot local state before resolving so zero user data is ever lost
+    try {
+      const prevLocal = localStorage.getItem(storageKey);
+      if (prevLocal) localStorage.setItem(`${storageKey}_conflict_bak`, prevLocal);
+      else if (payload && typeof payload === "object") {
+        localStorage.setItem(`${storageKey}_conflict_bak`, JSON.stringify(payload));
+      }
+    } catch {
+      // ignore backup quota errors
+    }
+
+    if (
+      conflict &&
+      conflict.payload &&
+      typeof conflict.payload === "object" &&
+      !Array.isArray(conflict.payload) &&
+      remoteTs >= localTs
+    ) {
+      const ser = JSON.stringify(conflict.payload);
+      localStorage.setItem(storageKey, ser);
+      localStorage.setItem(`${storageKey}_bak`, ser);
+      setLocalTs(appKey, remoteTs || Date.now());
+      delete pendingPayloads[appKey];
+      clearRetry(appKey);
+      if (typeof onRemoteHandlers[appKey] === "function") {
+        onRemoteHandlers[appKey](conflict.payload);
+      }
+      setStatus("Cloud synced", "ok");
+      notifyUser("Synced newer version from another device");
+      return true;
+    }
+
+    // Local edit is strictly newer than server row — retry once with refreshed version
+    if (!conflictRetried && remoteVer !== null) {
+      return pushNow(appKey, payload, true);
+    }
+
+    setStatus("Sync conflict — backup saved locally", "warn");
+    return false;
+  }
+
+  async function pushNow(appKey, payload, conflictRetried = false) {
     if (!config.enabled || !KEY_MAP[appKey] || !isValidApiBase(config.apiBase)) return false;
     if (authFailed) {
       setStatus("Sync auth failed — check key", "warn");
@@ -161,7 +290,7 @@
         buildUrl(`/api/v1/state/${appKey}`),
         {
           method: "PUT",
-          headers: buildHeaders(),
+          headers: buildHeaders(appKey, true),
           body: JSON.stringify({ payload, updatedAtMs: nowMs }),
         },
         SYNC_TIMEOUT_MS,
@@ -173,6 +302,9 @@
         clearRetry(appKey);
         setStatus("Sync auth failed — check key", "warn");
         return false;
+      }
+      if (res.status === 409) {
+        return handleConflict(appKey, payload, res, nowMs, conflictRetried);
       }
       if (res.status === 429) {
         clearRetry(appKey);
@@ -195,10 +327,16 @@
       delete pendingPayloads[appKey];
       clearRetry(appKey);
 
+      const etagVer = parseEtagVersion(res.headers.get("ETag"));
       const data = await res.json().catch(() => null);
       if (data && Number.isFinite(Number(data.updatedAtMs))) {
         setLocalTs(appKey, Number(data.updatedAtMs));
       }
+      const nextVer = (data && Number.isInteger(Number(data.version)) && Number(data.version) >= 1)
+        ? Number(data.version)
+        : etagVer;
+      if (nextVer !== null) setVersion(appKey, nextVer);
+
       if (data && data.status === "ignored_stale") {
         await pullAndReconcile(appKey, false);
         return true;
@@ -245,7 +383,7 @@
       try {
         fetch(buildUrl(`/api/v1/state/${appKey}`), {
           method: "PUT",
-          headers: buildHeaders(),
+          headers: buildHeaders(appKey, true),
           body,
           keepalive: true,
         }).catch(() => {
@@ -263,7 +401,7 @@
     try {
       const res = await fetchWithTimeout(
         buildUrl(`/api/v1/state/${appKey}`),
-        { method: "GET", headers: buildHeaders(), cache: "no-store" },
+        { method: "GET", headers: buildHeaders(appKey, false), cache: "no-store" },
         SYNC_TIMEOUT_MS,
         () => setStatus("Waking cloud server...", "busy")
       );
@@ -293,7 +431,13 @@
       }
 
       authFailed = false;
+      const etagVer = parseEtagVersion(res.headers.get("ETag"));
       const remote = await res.json();
+      const nextVer = (remote && Number.isInteger(Number(remote.version)) && Number(remote.version) >= 1)
+        ? Number(remote.version)
+        : etagVer;
+      if (nextVer !== null) setVersion(appKey, nextVer);
+
       const localTs = getLocalTs(appKey);
       const remoteTs = Number(remote.updatedAtMs) || 0;
       const localRaw = localStorage.getItem(KEY_MAP[appKey]);
@@ -369,7 +513,7 @@
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
           </button>
         </div>
-        <p class="modal-desc">Connect your Render + Neon Spring Boot backend to sync Roadmap, Tracker, and Syllabus across phone and laptop. Leave off for local-only mode. First request after idle may take ~30–60s to wake Render Free.</p>
+        <p class="modal-desc">Connect your Render + Neon Spring Boot backend to sync Roadmap, Tracker, Syllabus, and Mocks across phone and laptop. Leave off for local-only mode. First request after idle may take ~30–60s to wake Render Free.</p>
         <label class="toggle-row" style="display:flex;align-items:center;gap:8px;padding:9px 11px;border-radius:6px;background:var(--bg-paper);border:1px solid var(--line-hairline);font-size:0.85rem;cursor:pointer;">
           <input id="sync-enabled" type="checkbox">
           <span><strong>Enable cloud sync</strong> (PostgreSQL on Neon via Render)</span>
@@ -504,5 +648,5 @@
     injectSyncUI();
   }
 
-  window.GateSync = { register, push, pullAndReconcile, flush };
+  window.GateSync = { register, push, pullAndReconcile, flush, getVersion };
 })();

@@ -1,18 +1,21 @@
 /* GATE 2028 Hub Service Worker — Offline-First App Shell */
-const CACHE_NAME = "gate-2028-hub-v3";
+const CACHE_NAME = "gate-2028-hub-v4";
 const CORE_ASSETS = [
   "./",
   "./index.html",
   "./tracker.html",
   "./syllabus.html",
+  "./mocks.html",
   "./styles.css",
   "./tracker.css",
   "./syllabus.css",
+  "./mocks.css",
   "./shared.css",
   "./shared.js",
   "./app.js",
   "./tracker.js",
   "./syllabus.js",
+  "./mocks.js",
   "./sync.js",
   "./manifest.json",
   "./icons/icon-192.png",

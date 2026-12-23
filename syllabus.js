@@ -1312,5 +1312,21 @@
       })
     : { push: () => {}, showUndoToast: showToast };
 
+  const qp = new URLSearchParams(location.search);
+  const initialQ = (qp.get("q") || "").trim().slice(0, 80);
+  if (initialQ) {
+    searchQuery = initialQ;
+    if (els.searchInput) els.searchInput.value = initialQ;
+    const ql = initialQ.toLowerCase();
+    for (const s of state.subjects) {
+      const subMatch = s.name.toLowerCase().includes(ql);
+      const chMatch = (s.chapters || []).some((c) => c.title.toLowerCase().includes(ql));
+      if (subMatch || chMatch) s.open = true;
+    }
+    if (window.history && window.history.replaceState) {
+      window.history.replaceState({}, document.title, location.pathname);
+    }
+  }
+
   render();
 })();

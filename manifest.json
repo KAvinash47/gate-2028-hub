@@ -41,6 +41,12 @@
       "short_name": "Syllabus",
       "url": "./syllabus.html",
       "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "Mock FLTs",
+      "short_name": "Mocks",
+      "url": "./mocks.html",
+      "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192" }]
     }
   ]
 }

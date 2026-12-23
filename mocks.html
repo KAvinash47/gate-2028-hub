@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Mock FLT Analyzer — GATE 2028</title>
+  <meta name="theme-color" content="#161614">
+  <link rel="manifest" href="manifest.json">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%23161614'/%3E%3Cpolyline points='4 15 9 11 13 14 20 7' fill='none' stroke='%23ffffff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="mocks.css">
+  <link rel="stylesheet" href="shared.css">
+  <script src="shared.js"></script>
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Skip to mock analyzer</a>
+
+  <header class="app-header">
+    <div class="container header-inner">
+      <div class="brand-group">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+          </svg>
+        </span>
+        <div>
+          <h1 class="app-title">Mock FLT Analyzer</h1>
+          <p class="app-subtitle">Full-length tests &amp; error leaks</p>
+        </div>
+      </div>
+
+      <nav class="page-switch" aria-label="App pages">
+        <a href="index.html" class="page-link">Roadmap</a>
+        <a href="tracker.html" class="page-link">Daily tracker</a>
+        <a href="syllabus.html" class="page-link">Syllabus</a>
+        <a href="mocks.html" class="page-link is-active" aria-current="page">Mocks</a>
+      </nav>
+
+      <div class="header-actions">
+        <span id="save-indicator" class="save-indicator" aria-live="polite">Saved locally</span>
+        <button class="theme-toggle-btn" type="button" aria-label="Switch to dark mode" title="Switch to dark mode" aria-pressed="false">
+          <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
+          <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line></svg>
+        </button>
+        <button id="btn-undo" class="btn btn-ghost" type="button" title="Undo last change (Ctrl+Z)" disabled>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 7v6h6"></path>
+            <path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"></path>
+          </svg>
+          <span>Undo</span>
+        </button>
+        <button id="btn-export" class="btn btn-ghost" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="7 10 12 15 17 10"></polyline>
+            <line x1="12" y1="15" x2="12" y2="3"></line>
+          </svg>
+          <span>Export</span>
+        </button>
+        <label class="btn btn-ghost file-btn" tabindex="0">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="17 8 12 3 7 8"></polyline>
+            <line x1="12" y1="3" x2="12" y2="15"></line>
+          </svg>
+          <span>Import</span>
+          <input id="input-import" type="file" accept="application/json" hidden>
+        </label>
+        <button id="btn-target" class="btn btn-secondary" type="button">
+          <span>Target</span>
+        </button>
+        <button id="btn-add-mock" class="btn btn-primary" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="12" y1="5" x2="12" y2="19"></line>
+            <line x1="5" y1="12" x2="19" y2="12"></line>
+          </svg>
+          <span>Log mock</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" class="container main-layout">
+    <!-- KPI Strip -->
+    <section class="mocks-kpi-strip" aria-label="Mock test performance metrics">
+      <div class="stat-block">
+        <span class="stat-label">Mocks taken</span>
+        <div class="stat-value-row">
+          <span id="kpi-taken" class="stat-value">0</span>
+          <span id="kpi-target-unit" class="stat-unit">/ 25</span>
+        </div>
+        <div class="meter-track" aria-hidden="true">
+          <div id="meter-mocks" class="meter-fill meter-fill-done"></div>
+        </div>
+        <span id="kpi-taken-note" class="stat-note">25 FLTs remaining</span>
+      </div>
+
+      <div class="stat-block">
+        <span class="stat-label">Avg score</span>
+        <div class="stat-value-row">
+          <span id="kpi-avg-score" class="stat-value">—</span>
+          <span class="stat-unit">/ 100</span>
+        </div>
+        <div class="meter-track" aria-hidden="true">
+          <div id="meter-avg-score" class="meter-fill meter-fill-signal"></div>
+        </div>
+        <span id="kpi-avg-note" class="stat-note">GATE CS: 65 Qs · 180 min</span>
+      </div>
+
+      <div class="stat-block">
+        <span class="stat-label">Best score</span>
+        <div class="stat-value-row">
+          <span id="kpi-best-score" class="stat-value">—</span>
+          <span class="stat-unit">/ 100</span>
+        </div>
+        <span id="kpi-best-note" class="stat-note">Log Mock #1 to track peak</span>
+      </div>
+
+      <div class="stat-block">
+        <span class="stat-label">Avg accuracy</span>
+        <div class="stat-value-row">
+          <span id="kpi-accuracy" class="stat-value">—</span>
+          <span class="stat-unit">%</span>
+        </div>
+        <span id="kpi-acc-note" class="stat-note">Correct ÷ Attempted</span>
+      </div>
+
+      <div class="stat-block">
+        <span class="stat-label">Latest trend</span>
+        <div class="stat-value-row">
+          <span id="kpi-trend" class="stat-value">—</span>
+          <span class="stat-unit">vs prev</span>
+        </div>
+        <span id="kpi-trend-note" class="stat-note">Need 2+ mocks for delta</span>
+      </div>
+    </section>
+
+    <!-- Chart + Error Breakdown Row -->
+    <section class="mocks-insights-grid" aria-label="Score trend and error leak analysis">
+      <div class="panel chart-panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">Score trend (/100)</h2>
+            <p class="panel-subtitle">Target benchmarks at 65, 75, and 85 marks</p>
+          </div>
+          <div class="bench-pills" aria-hidden="true">
+            <span class="bench-pill">65 Good</span>
+            <span class="bench-pill">75 Top 500</span>
+            <span class="bench-pill is-signal">85 IIT CS</span>
+          </div>
+        </div>
+
+        <div id="score-chart-wrap" class="score-chart-wrap">
+          <svg id="score-chart" class="score-chart" viewBox="0 0 760 250" role="img" aria-label="Full-length mock test score trend chart"></svg>
+          <div id="score-chart-empty" class="mocks-empty-chart">
+            <p class="empty-title">No full-length tests logged yet</p>
+            <p class="empty-desc">Start with Mock #1 to map your climb toward 75+ marks and spot where marks leak.</p>
+            <button id="btn-empty-log" class="btn btn-primary" type="button">Log Mock #1</button>
+          </div>
+          <div id="score-tooltip" class="heat-tooltip" hidden></div>
+        </div>
+      </div>
+
+      <div class="panel error-panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">Error leak breakdown</h2>
+            <p class="panel-subtitle">Total marks/questions lost by root cause</p>
+          </div>
+          <span id="error-total-pill" class="hdr-pill">0 logged</span>
+        </div>
+
+        <div class="stacked-bar" id="error-stacked-bar" role="img" aria-label="Error breakdown stacked bar">
+          <div id="bar-concept" class="stack-seg seg-concept"></div>
+          <div id="bar-silly" class="stack-seg seg-silly"></div>
+          <div id="bar-time" class="stack-seg seg-time"></div>
+        </div>
+
+        <div class="error-rows">
+          <div class="error-row">
+            <div class="error-row-left">
+              <span class="err-dot seg-concept" aria-hidden="true"></span>
+              <span class="error-row-label">Concept gap</span>
+            </div>
+            <span class="error-row-val"><strong id="err-concept-count">0</strong> <span id="err-concept-pct" class="stat-note">(0%)</span></span>
+          </div>
+          <div class="error-row">
+            <div class="error-row-left">
+              <span class="err-dot seg-silly" aria-hidden="true"></span>
+              <span class="error-row-label">Silly mistake</span>
+            </div>
+            <span class="error-row-val"><strong id="err-silly-count">0</strong> <span id="err-silly-pct" class="stat-note">(0%)</span></span>
+          </div>
+          <div class="error-row">
+            <div class="error-row-left">
+              <span class="err-dot seg-time" aria-hidden="true"></span>
+              <span class="error-row-label">Time pressure</span>
+            </div>
+            <span class="error-row-val"><strong id="err-time-count">0</strong> <span id="err-time-pct" class="stat-note">(0%)</span></span>
+          </div>
+        </div>
+
+        <div id="error-cue" class="error-cue">
+          <span class="error-cue-title">Coaching cue</span>
+          <p id="error-cue-text" class="error-cue-text">Log error tags after every mock so you fix the highest-ROI leak first.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Mock History Table -->
+    <section class="panel history-panel" aria-label="Mock test history">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">Mock FLT history</h2>
+          <p class="panel-subtitle">Filter by test series, sort metrics, and review key takeaways</p>
+        </div>
+        <div class="history-controls">
+          <select id="filter-source" class="input compact-select" aria-label="Filter by source">
+            <option value="all">All sources</option>
+            <option value="GO Classes">GO Classes</option>
+            <option value="Made Easy">Made Easy</option>
+            <option value="GateOverflow">GateOverflow</option>
+            <option value="ACE">ACE</option>
+            <option value="PYQ Mock">PYQ Mock</option>
+            <option value="Other">Other</option>
+          </select>
+          <select id="sort-mocks" class="input compact-select" aria-label="Sort mocks">
+            <option value="date-desc">Date: Newest</option>
+            <option value="date-asc">Date: Oldest</option>
+            <option value="score-desc">Score: High → Low</option>
+            <option value="score-asc">Score: Low → High</option>
+            <option value="acc-desc">Accuracy: High → Low</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="table-wrap mocks-table-wrap">
+        <table class="mocks-table">
+          <thead>
+            <tr>
+              <th>Test</th>
+              <th>Source</th>
+              <th>Date</th>
+              <th class="num-col">Score</th>
+              <th class="num-col">Accuracy</th>
+              <th class="num-col">Time</th>
+              <th>Errors (C / S / T)</th>
+              <th>Key takeaway</th>
+              <th class="actions-col">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="mocks-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer class="app-footer">
+    <div class="container footer-inner">
+      <span>GATE CS pattern: 65 questions · 100 marks · 180 minutes. Saved locally and synced via Cloud Sync when enabled.</span>
+      <span id="footer-mocks-echo">0 / 25 FLTs logged</span>
+    </div>
+  </footer>
+
+  <!-- Modal: Add / Edit Mock FLT -->
+  <dialog id="modal-mock" class="modal modal-wide" aria-labelledby="modal-mock-title">
+    <form id="form-mock" class="modal-inner" method="dialog">
+      <div class="modal-head">
+        <h3 id="modal-mock-title" class="modal-title">Log Mock FLT</h3>
+        <button class="icon-btn" type="button" data-close-modal="modal-mock" aria-label="Close">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+      <input type="hidden" id="mock-edit-id">
+
+      <div class="field-row">
+        <label class="field">
+          <span class="field-label">Test name / #</span>
+          <input id="mock-name" class="input" type="text" maxlength="80" placeholder="e.g. GO Classes AIMT #1" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Source</span>
+          <select id="mock-source" class="input">
+            <option value="GO Classes">GO Classes</option>
+            <option value="Made Easy">Made Easy</option>
+            <option value="GateOverflow">GateOverflow</option>
+            <option value="ACE">ACE</option>
+            <option value="PYQ Mock">PYQ Mock</option>
+            <option value="Other">Other</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="field-row-3">
+        <label class="field">
+          <span class="field-label">Date</span>
+          <input id="mock-date" class="input" type="date" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Score / 100</span>
+          <input id="mock-score" class="input num-input" type="number" min="0" max="100" step="0.01" placeholder="e.g. 64.67" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Time used (min)</span>
+          <input id="mock-time" class="input num-input" type="number" min="1" max="180" step="1" value="180" required>
+        </label>
+      </div>
+
+      <div class="field-row-4">
+        <label class="field">
+          <span class="field-label">Attempted / 65</span>
+          <input id="mock-attempted" class="input num-input" type="number" min="0" max="65" step="1" value="0" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Correct</span>
+          <input id="mock-correct" class="input num-input" type="number" min="0" max="65" step="1" value="0" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Incorrect</span>
+          <input id="mock-incorrect" class="input num-input" type="number" min="0" max="65" step="1" value="0" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Unattempted</span>
+          <input id="mock-unattempted" class="input num-input" type="number" min="0" max="65" step="1" value="65" required>
+        </label>
+      </div>
+
+      <div class="field-row-3">
+        <label class="field">
+          <span class="field-label">Concept errors</span>
+          <input id="mock-err-concept" class="input num-input" type="number" min="0" max="65" step="1" value="0">
+        </label>
+        <label class="field">
+          <span class="field-label">Silly errors</span>
+          <input id="mock-err-silly" class="input num-input" type="number" min="0" max="65" step="1" value="0">
+        </label>
+        <label class="field">
+          <span class="field-label">Time errors</span>
+          <input id="mock-err-time" class="input num-input" type="number" min="0" max="65" step="1" value="0">
+        </label>
+      </div>
+
+      <label class="field">
+        <span class="field-label">Key takeaway / action note (max 400 chars)</span>
+        <textarea id="mock-note" class="input textarea" rows="3" maxlength="400" placeholder="e.g. Lost 6m on OS deadlock edge case & misread virtual address bits. Revise paging PYQs before next FLT."></textarea>
+      </label>
+
+      <p id="mock-form-error" class="form-error-msg" role="alert" hidden></p>
+
+      <div class="modal-foot">
+        <button id="btn-delete-mock-modal" class="btn btn-danger" type="button" hidden>Delete mock</button>
+        <div class="modal-foot-right">
+          <button class="btn btn-ghost" type="button" data-close-modal="modal-mock">Cancel</button>
+          <button class="btn btn-primary" type="submit">Save mock</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modal: Edit Mock Target -->
+  <dialog id="modal-target" class="modal" aria-labelledby="modal-target-title">
+    <form id="form-target" class="modal-inner" method="dialog">
+      <div class="modal-head">
+        <h3 id="modal-target-title" class="modal-title">Edit FLT target</h3>
+        <button class="icon-btn" type="button" data-close-modal="modal-target" aria-label="Close">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+      <p class="modal-desc">Set how many Full-Length Tests you aim to complete before GATE CS 2028.</p>
+      <label class="field">
+        <span class="field-label">Target FLTs (1–100)</span>
+        <input id="input-target-mocks" class="input num-input" type="number" min="1" max="100" step="1" value="25" required>
+      </label>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" type="button" data-close-modal="modal-target">Cancel</button>
+        <button class="btn btn-primary" type="submit">Save target</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="sync.js"></script>
+  <script src="mocks.js"></script>
+</body>
+</html>

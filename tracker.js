@@ -1882,6 +1882,12 @@
   }
 
   render();
+  if (qp.get("open") === "review" && els.btnWeeklyReview) {
+    els.btnWeeklyReview.click();
+    if (window.history && window.history.replaceState) {
+      window.history.replaceState({}, document.title, location.pathname);
+    }
+  }
   setInterval(() => {
     if (state.timer.running) {
       updateClockDisplay();

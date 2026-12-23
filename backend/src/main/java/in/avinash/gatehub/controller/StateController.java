@@ -12,6 +12,7 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.PositiveOrZero;
 import org.springframework.http.CacheControl;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -21,6 +22,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -32,7 +34,7 @@ import java.util.Set;
 @RequestMapping("/api")
 public class StateController {
 
-    private static final Set<String> VALID_KEYS = Set.of("planner", "tracker", "syllabus");
+    private static final Set<String> VALID_KEYS = Set.of("planner", "tracker", "syllabus", "mocks");
     private static final long MAX_CLOCK_SKEW_MS = 60_000L;
 
     private final UserAppStateRepository repository;
@@ -59,10 +61,12 @@ public class StateController {
         return repository.findById(new UserAppStateId(ownerId, appKey))
                 .<ResponseEntity<?>>map(s -> ResponseEntity.ok()
                         .cacheControl(CacheControl.noStore())
+                        .header(HttpHeaders.ETAG, formatEtag(s.getVersion()))
                         .body(Map.of(
                                 "appKey", s.getAppKey(),
                                 "payload", s.getPayload(),
-                                "updatedAtMs", s.getUpdatedAtMs()
+                                "updatedAtMs", s.getUpdatedAtMs(),
+                                "version", s.getVersion()
                         )))
                 .orElseGet(() -> ResponseEntity.status(HttpStatus.NOT_FOUND)
                         .cacheControl(CacheControl.noStore())
@@ -72,6 +76,7 @@ public class StateController {
     @PutMapping("/v1/state/{appKey}")
     public ResponseEntity<?> putState(
             @PathVariable String appKey,
+            @RequestHeader(value = HttpHeaders.IF_MATCH, required = false) String ifMatchHeader,
             @Valid @RequestBody StateUpsertRequest body,
             HttpServletRequest request
     ) {
@@ -80,6 +85,23 @@ public class StateController {
         }
         if (body.payload() == null || !body.payload().isObject()) {
             return ResponseEntity.badRequest().body(Map.of("error", "Payload must be a JSON object"));
+        }
+
+        Long expectedVersion;
+        if (ifMatchHeader != null && !ifMatchHeader.isBlank()) {
+            String trimmed = ifMatchHeader.trim();
+            if ("*".equals(trimmed)) {
+                expectedVersion = null;
+            } else {
+                expectedVersion = parseIfMatchVersion(trimmed);
+                if (expectedVersion == null) {
+                    return ResponseEntity.badRequest()
+                            .cacheControl(CacheControl.noStore())
+                            .body(Map.of("error", "Invalid If-Match header"));
+                }
+            }
+        } else {
+            expectedVersion = body.expectedVersion();
         }
 
         int payloadBytes;
@@ -103,14 +125,29 @@ public class StateController {
                 .orElse(null);
 
         if (entity == null) {
-            entity = new UserAppState(ownerId, appKey, body.payload(), nowMs);
+            entity = new UserAppState(ownerId, appKey, body.payload(), nowMs, payloadBytes);
             repository.save(entity);
             return ResponseEntity.ok()
                     .cacheControl(CacheControl.noStore())
+                    .header(HttpHeaders.ETAG, formatEtag(entity.getVersion()))
                     .body(Map.of(
                             "appKey", entity.getAppKey(),
                             "updatedAtMs", entity.getUpdatedAtMs(),
+                            "version", entity.getVersion(),
                             "status", "saved"
+                    ));
+        }
+
+        if (expectedVersion != null && expectedVersion.longValue() != entity.getVersion()) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .cacheControl(CacheControl.noStore())
+                    .header(HttpHeaders.ETAG, formatEtag(entity.getVersion()))
+                    .body(Map.of(
+                            "error", "Version conflict",
+                            "appKey", entity.getAppKey(),
+                            "currentVersion", entity.getVersion(),
+                            "payload", entity.getPayload(),
+                            "updatedAtMs", entity.getUpdatedAtMs()
                     ));
         }
 
@@ -118,24 +155,61 @@ public class StateController {
         if (nowMs >= entity.getUpdatedAtMs()) {
             entity.setPayload(body.payload());
             entity.setUpdatedAtMs(nowMs);
+            entity.setVersion(entity.getVersion() + 1L);
+            entity.setPayloadBytes(payloadBytes);
             entity.setUpdatedAt(Instant.now());
             repository.save(entity);
             return ResponseEntity.ok()
                     .cacheControl(CacheControl.noStore())
+                    .header(HttpHeaders.ETAG, formatEtag(entity.getVersion()))
                     .body(Map.of(
                             "appKey", entity.getAppKey(),
                             "updatedAtMs", entity.getUpdatedAtMs(),
+                            "version", entity.getVersion(),
                             "status", "saved"
                     ));
         }
 
         return ResponseEntity.ok()
                 .cacheControl(CacheControl.noStore())
+                .header(HttpHeaders.ETAG, formatEtag(entity.getVersion()))
                 .body(Map.of(
                         "appKey", entity.getAppKey(),
                         "updatedAtMs", entity.getUpdatedAtMs(),
+                        "version", entity.getVersion(),
                         "status", "ignored_stale"
                 ));
+    }
+
+    private static String formatEtag(long version) {
+        return "\"v" + version + "\"";
+    }
+
+    private static Long parseIfMatchVersion(String raw) {
+        String s = raw.trim();
+        if (s.startsWith("W/") || s.startsWith("w/")) {
+            s = s.substring(2).trim();
+        }
+        if (s.length() >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
+            s = s.substring(1, s.length() - 1).trim();
+        }
+        if (s.startsWith("v") || s.startsWith("V")) {
+            s = s.substring(1).trim();
+        }
+        if (s.isEmpty() || s.length() > 18) {
+            return null;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            if (!Character.isDigit(s.charAt(i))) {
+                return null;
+            }
+        }
+        try {
+            long val = Long.parseLong(s);
+            return val >= 1L ? val : null;
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     @ExceptionHandler({HttpMessageNotReadableException.class, MethodArgumentNotValidException.class})
@@ -147,7 +221,8 @@ public class StateController {
 
     public record StateUpsertRequest(
             @NotNull JsonNode payload,
-            @PositiveOrZero long updatedAtMs
+            @PositiveOrZero long updatedAtMs,
+            Long expectedVersion
     ) {
     }
 }

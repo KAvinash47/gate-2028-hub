@@ -809,6 +809,276 @@
   height: 28px;
 }
 
+/* Ensure single-row crisp header on desktop across all 4 pages */
+.page-link {
+  white-space: nowrap;
+}
+
+@media (min-width: 661px) {
+  .header-inner {
+    flex-wrap: nowrap;
+    gap: 10px;
+  }
+
+  .header-actions {
+    flex-wrap: nowrap;
+    gap: 5px;
+  }
+
+  .page-switch {
+    flex-shrink: 0;
+  }
+
+  .page-link {
+    padding: 4px 9px;
+    font-size: 0.8rem;
+  }
+
+  .header-actions .btn {
+    padding: 0 9px;
+    font-size: 0.82rem;
+  }
+
+  .app-subtitle {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .app-title {
+    white-space: nowrap;
+  }
+}
+
+/* Compact ⌘K Command Palette Trigger */
+.cmdk-trigger {
+  height: 34px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-hairline);
+  background-color: var(--bg-surface);
+  color: var(--ink-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  flex-shrink: 0;
+  font-size: 0.76rem;
+  font-weight: 600;
+  transition: background-color var(--dur-fast) var(--ease-out),
+              color var(--dur-fast) var(--ease-out),
+              border-color var(--dur-fast) var(--ease-out);
+}
+
+.cmdk-trigger:hover {
+  background-color: var(--bg-inset);
+  color: var(--ink-primary);
+  border-color: var(--line-strong);
+}
+
+.cmdk-kbd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: var(--ink-tertiary);
+  background-color: var(--bg-inset);
+  border: 1px solid var(--line-hairline);
+  border-radius: 4px;
+  padding: 1px 4px;
+  line-height: 1.25;
+}
+
+/* Command Palette Dialog */
+.cmdk-modal {
+  padding: 0;
+  border: none;
+  background: transparent;
+  width: min(580px, calc(100vw - 24px));
+  max-height: min(76vh, 560px);
+  margin: min(14vh, 110px) auto auto;
+  overflow: visible;
+}
+
+.cmdk-modal::backdrop {
+  background-color: var(--backdrop);
+  backdrop-filter: blur(4px);
+}
+
+.cmdk-shell {
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  max-height: min(76vh, 560px);
+  overflow: hidden;
+}
+
+.cmdk-input-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--line-hairline);
+}
+
+.cmdk-search-icon {
+  color: var(--ink-tertiary);
+  flex-shrink: 0;
+}
+
+.cmdk-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  font-size: 0.96rem;
+  color: var(--ink-primary);
+  outline: none;
+  padding: 2px 0;
+}
+
+.cmdk-input:focus-visible {
+  box-shadow: none;
+}
+
+.cmdk-input::placeholder {
+  color: var(--ink-tertiary);
+}
+
+.cmdk-esc {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.68rem;
+  font-weight: 600;
+  color: var(--ink-tertiary);
+  background-color: var(--bg-inset);
+  border: 1px solid var(--line-hairline);
+  border-radius: 4px;
+  padding: 2px 6px;
+}
+
+.cmdk-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.cmdk-group-label {
+  padding: 8px 10px 4px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink-tertiary);
+}
+
+.cmdk-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  color: var(--ink-primary);
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.cmdk-item.is-active {
+  background-color: var(--signal-soft);
+  color: var(--ink-primary);
+}
+
+.cmdk-item-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-inset);
+  color: var(--ink-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.cmdk-item.is-active .cmdk-item-icon {
+  background-color: var(--bg-surface);
+  color: var(--signal-text);
+}
+
+.cmdk-item-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.cmdk-item-label {
+  font-size: 0.87rem;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cmdk-item-sub {
+  font-size: 0.75rem;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cmdk-item-hint {
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--ink-tertiary);
+  white-space: nowrap;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background-color: var(--bg-inset);
+  opacity: 0;
+}
+
+.cmdk-item.is-active .cmdk-item-hint {
+  opacity: 1;
+}
+
+.cmdk-empty {
+  padding: 28px 16px;
+  text-align: center;
+  font-size: 0.86rem;
+  color: var(--ink-secondary);
+}
+
+.cmdk-footer {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  border-top: 1px solid var(--line-hairline);
+  background-color: var(--bg-paper);
+  font-size: 0.72rem;
+  color: var(--ink-tertiary);
+}
+
+.cmdk-footer kbd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.67rem;
+  font-weight: 600;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--line-hairline);
+  color: var(--ink-secondary);
+}
+
 /* Mobile Bottom Tab Bar (hidden on desktop) */
 .mobile-bottom-nav {
   display: none;
@@ -816,6 +1086,17 @@
 
 /* Responsive Mobile Ergonomics (<= 660px) */
 @media (max-width: 660px) {
+  .cmdk-trigger .cmdk-kbd {
+    display: none;
+  }
+
+  .cmdk-trigger {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    justify-content: center;
+  }
+
   body {
     padding-bottom: calc(var(--bottom-nav-h) + env(safe-area-inset-bottom, 0px) + 12px);
   }
@@ -920,7 +1201,7 @@
     backdrop-filter: blur(12px);
     border-top: 1px solid var(--line-hairline);
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 
   .mobile-tab-link {

@@ -8,6 +8,7 @@
     planner: "gate_2028_planner_state_v1",
     tracker: "gate_2028_daily_tracker_v1",
     syllabus: "gate_2028_syllabus_v1",
+    mocks: "gate2028_mocks_v1",
   };
   const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
   const SAFE_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -137,6 +138,25 @@
     const s = safeReadJson(STORAGE_KEYS.syllabus);
     if (!s || !Array.isArray(s.subjects)) return null;
     return s;
+  }
+
+  function readMocksState() {
+    const m = safeReadJson(STORAGE_KEYS.mocks);
+    if (!m || !Array.isArray(m.mocks)) return null;
+    return m;
+  }
+
+  let sharedToastTimer = null;
+  function showToast(message) {
+    const toast = document.getElementById("toast");
+    if (!toast) return;
+    clearTimeout(sharedToastTimer);
+    toast.classList.remove("has-action");
+    toast.textContent = String(message ?? "");
+    toast.hidden = false;
+    sharedToastTimer = setTimeout(() => {
+      toast.hidden = true;
+    }, 3200);
   }
 
   function parseMonthLabelToYm(label) {
@@ -449,6 +469,394 @@
     return { push, undo, showUndoToast, canUndo: () => stack.length > 0 };
   }
 
+  // ---- Command Palette (Ctrl+K / Cmd+K) ----
+  const CMDK_ICONS = {
+    page: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>',
+    action: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>',
+    subject: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path></svg>',
+    chapter: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 11 12 14 22 4"></polyline><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg>',
+  };
+
+  function getCommandItems() {
+    const items = [];
+    const path = (location.pathname || "").toLowerCase();
+    const isTracker = path.includes("tracker");
+
+    // Pages
+    items.push(
+      { group: "Pages", icon: "page", label: "Roadmap", subtitle: "Monthly schedule & subject bank", keywords: "index home planner schedule months", run: () => { location.href = "index.html"; } },
+      { group: "Pages", icon: "page", label: "Daily tracker", subtitle: "Focus timer, heatmap & backlog", keywords: "tracker study log timer pomodoro heatmap", run: () => { location.href = "tracker.html"; } },
+      { group: "Pages", icon: "page", label: "Syllabus", subtitle: "GATE '27 chapters, SRS & notes", keywords: "syllabus checklist chapters srs pyq", run: () => { location.href = "syllabus.html"; } },
+      { group: "Pages", icon: "page", label: "Mock FLTs", subtitle: "Full-length test scores & error analysis", keywords: "mocks flt test analyzer scores accuracy", run: () => { location.href = "mocks.html"; } }
+    );
+
+    // Quick Actions
+    const undoBtn = document.getElementById("btn-undo");
+    const isDark = document.documentElement.dataset.theme === "dark";
+    items.push(
+      {
+        group: "Quick Actions",
+        icon: "action",
+        label: "Toggle Dark Mode",
+        subtitle: isDark ? "Switch to warm paper light mode" : "Switch to architectural dark mode",
+        keywords: "theme light dark appearance night",
+        run: () => { toggleTheme(); showToast(document.documentElement.dataset.theme === "dark" ? "Dark mode enabled" : "Light mode enabled"); },
+      },
+      {
+        group: "Quick Actions",
+        icon: "action",
+        label: "Start 50/10 Pomodoro",
+        subtitle: "Open tracker & start 50 min focus block",
+        keywords: "focus timer pomodoro 50 10 deep work",
+        run: () => { location.href = "tracker.html?start=1&mode=pomo50"; },
+      },
+      {
+        group: "Quick Actions",
+        icon: "action",
+        label: "Start 25/5 Pomodoro",
+        subtitle: "Open tracker & start 25 min sprint",
+        keywords: "focus timer pomodoro 25 5 quick sprint",
+        run: () => { location.href = "tracker.html?start=1&mode=pomo25"; },
+      },
+      {
+        group: "Quick Actions",
+        icon: "action",
+        label: "Start Flowtime",
+        subtitle: "Open tracker & start open-ended flow timer",
+        keywords: "focus timer flow flowtime stopwatch",
+        run: () => { location.href = "tracker.html?start=1&mode=flow"; },
+      },
+      {
+        group: "Quick Actions",
+        icon: "action",
+        label: "Open Weekly Review",
+        subtitle: "Sunday Audit & Pivot summary",
+        keywords: "review weekly sunday audit pivot reflection",
+        run: () => {
+          const btn = document.getElementById("btn-weekly-review");
+          if (isTracker && btn) btn.click();
+          else location.href = "tracker.html?open=review";
+        },
+      },
+      {
+        group: "Quick Actions",
+        icon: "action",
+        label: "Cloud Sync Settings",
+        subtitle: "Configure Render + Neon sync & PWA install",
+        keywords: "sync cloud neon render backup settings install",
+        run: () => {
+          const ind = document.getElementById("save-indicator");
+          if (ind) ind.click();
+        },
+      },
+      {
+        group: "Quick Actions",
+        icon: "action",
+        label: "Undo Last Action",
+        subtitle: undoBtn && !undoBtn.disabled ? "Revert most recent change (Ctrl+Z)" : "Nothing to undo on this page",
+        keywords: "undo revert restore ctrl z",
+        run: () => {
+          if (undoBtn && !undoBtn.disabled) undoBtn.click();
+          else showToast("Nothing to undo on this page.");
+        },
+      }
+    );
+
+    // Subjects (Syllabus + Roadmap deduped)
+    const seenSub = new Set();
+    const syl = readSyllabusState();
+    if (syl && Array.isArray(syl.subjects)) {
+      for (const sub of syl.subjects) {
+        if (!sub || typeof sub.name !== "string") continue;
+        const name = sub.name.trim();
+        if (!name) continue;
+        const norm = normalizeTitle(name);
+        if (!seenSub.has(norm)) {
+          seenSub.add(norm);
+          const chCount = Array.isArray(sub.chapters) ? sub.chapters.length : 0;
+          const shortKey = String(sub.id || "");
+          items.push({
+            group: "Subjects",
+            icon: "subject",
+            label: name,
+            subtitle: `${chCount} chapters · Open in Syllabus`,
+            keywords: `${shortKey} ${name} subject syllabus`,
+            run: () => { location.href = `syllabus.html?q=${encodeURIComponent(name)}`; },
+            altRun: () => { location.href = `tracker.html?start=1&subject=${encodeURIComponent(name.replace(/\s*\(.*\)\s*$/, ""))}`; },
+          });
+        }
+      }
+    }
+
+    const planner = readPlannerState();
+    if (planner && Array.isArray(planner.subjects)) {
+      for (const sub of planner.subjects) {
+        if (!sub || typeof sub.name !== "string") continue;
+        const name = sub.name.trim();
+        if (!name) continue;
+        const norm = normalizeTitle(name);
+        if (!seenSub.has(norm)) {
+          seenSub.add(norm);
+          const marks = Number(sub.marks);
+          items.push({
+            group: "Subjects",
+            icon: "subject",
+            label: name,
+            subtitle: `${Number.isFinite(marks) ? `${marks}m · ` : ""}Roadmap subject`,
+            keywords: `${String(sub.id || "")} ${name} roadmap subject`,
+            run: () => { location.href = `syllabus.html?q=${encodeURIComponent(name)}`; },
+            altRun: () => { location.href = `tracker.html?start=1&subject=${encodeURIComponent(name)}`; },
+          });
+        }
+      }
+    }
+
+    // Chapters from Syllabus
+    if (syl && Array.isArray(syl.subjects)) {
+      for (const sub of syl.subjects) {
+        if (!sub || !Array.isArray(sub.chapters)) continue;
+        const subName = String(sub.name || "").trim();
+        const subShort = subName.replace(/\s*\(.*\)\s*$/, "");
+        for (const ch of sub.chapters) {
+          if (!ch || typeof ch.title !== "string") continue;
+          const title = ch.title.trim();
+          if (!title) continue;
+          const marks = [ch.lec ? "Lec" : "", ch.notes ? "Notes" : "", ch.pyq ? "PYQ" : ""].filter(Boolean);
+          const status = marks.length === 3 ? "Done" : marks.length > 0 ? marks.join(" · ") : "Not started";
+          items.push({
+            group: "Chapters",
+            icon: "chapter",
+            label: title,
+            subtitle: `${subShort} · ${status}`,
+            keywords: `${String(sub.id || "")} ${subName} ${title} chapter`,
+            run: () => { location.href = `syllabus.html?q=${encodeURIComponent(title)}`; },
+            altRun: () => {
+              const qp = new URLSearchParams({ start: "1", subject: subShort, chapter: title });
+              location.href = `tracker.html?${qp.toString()}`;
+            },
+          });
+        }
+      }
+    }
+
+    return items;
+  }
+
+  function initCommandPalette() {
+    if (document.getElementById("modal-cmdk")) return;
+
+    // Inject compact ⌘K trigger button in header actions on desktop
+    const headerActions = document.querySelector(".header-actions");
+    let triggerBtn = null;
+    if (headerActions && !headerActions.querySelector(".cmdk-trigger")) {
+      triggerBtn = document.createElement("button");
+      triggerBtn.type = "button";
+      triggerBtn.className = "cmdk-trigger";
+      triggerBtn.setAttribute("aria-label", "Open command palette (Ctrl+K)");
+      triggerBtn.title = "Search & commands (Ctrl+K)";
+      triggerBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg><kbd class="cmdk-kbd">⌘K</kbd>`;
+      const themeBtn = headerActions.querySelector(".theme-toggle-btn");
+      if (themeBtn) headerActions.insertBefore(triggerBtn, themeBtn);
+      else headerActions.prepend(triggerBtn);
+    }
+
+    const dialog = document.createElement("dialog");
+    dialog.id = "modal-cmdk";
+    dialog.className = "cmdk-modal";
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    dialog.setAttribute("aria-label", "Command palette");
+    dialog.innerHTML = `
+      <div class="cmdk-shell">
+        <div class="cmdk-input-row">
+          <svg class="cmdk-search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+          <input id="cmdk-input" class="cmdk-input" type="text" role="combobox" aria-expanded="true" aria-controls="cmdk-listbox" aria-autocomplete="list" autocomplete="off" spellcheck="false" placeholder="Jump to page, subject, chapter, or action...">
+          <kbd class="cmdk-esc">Esc</kbd>
+        </div>
+        <div id="cmdk-listbox" class="cmdk-list" role="listbox" aria-label="Command results"></div>
+        <div class="cmdk-footer">
+          <span><kbd>↑↓</kbd> Navigate</span>
+          <span><kbd>Enter</kbd> Open</span>
+          <span><kbd>Shift+Enter</kbd> Start focus</span>
+          <span><kbd>Esc</kbd> Close</span>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(dialog);
+
+    const input = dialog.querySelector("#cmdk-input");
+    const listEl = dialog.querySelector("#cmdk-listbox");
+
+    let allItems = [];
+    let filtered = [];
+    let activeIdx = 0;
+
+    function filterItems(query) {
+      const q = String(query || "").trim().toLowerCase();
+      if (!q) {
+        const base = allItems.filter((it) => it.group === "Pages" || it.group === "Quick Actions");
+        const subs = allItems.filter((it) => it.group === "Subjects").slice(0, 6);
+        return [...base, ...subs];
+      }
+      const tokens = q.split(/\s+/).filter(Boolean);
+      const matches = [];
+      for (const it of allItems) {
+        const hay = `${it.label} ${it.subtitle} ${it.keywords}`.toLowerCase();
+        if (!tokens.every((tk) => hay.includes(tk))) continue;
+        let score = 0;
+        const lbl = it.label.toLowerCase();
+        if (lbl === q) score += 100;
+        else if (lbl.startsWith(q)) score += 60;
+        else if (lbl.includes(q)) score += 35;
+        if (it.group === "Pages") score += 20;
+        else if (it.group === "Quick Actions") score += 15;
+        else if (it.group === "Subjects") score += 12;
+        matches.push({ it, score });
+      }
+      matches.sort((a, b) => b.score - a.score);
+      return matches.slice(0, 32).map((m) => m.it);
+    }
+
+    function updateActive() {
+      const options = listEl.querySelectorAll(".cmdk-item");
+      options.forEach((opt, i) => {
+        const active = i === activeIdx;
+        opt.classList.toggle("is-active", active);
+        opt.setAttribute("aria-selected", active ? "true" : "false");
+        if (active) {
+          input.setAttribute("aria-activedescendant", opt.id);
+          opt.scrollIntoView({ block: "nearest" });
+        }
+      });
+      if (options.length === 0) input.removeAttribute("aria-activedescendant");
+    }
+
+    function executeItem(item, useAlt = false) {
+      if (!item) return;
+      dialog.close();
+      if (useAlt && typeof item.altRun === "function") {
+        item.altRun();
+      } else if (typeof item.run === "function") {
+        item.run();
+      }
+    }
+
+    function renderList() {
+      if (filtered.length === 0) {
+        listEl.innerHTML = `<div class="cmdk-empty">No matching pages, subjects, chapters, or actions.</div>`;
+        input.removeAttribute("aria-activedescendant");
+        return;
+      }
+      const groups = new Map();
+      filtered.forEach((it, idx) => {
+        if (!groups.has(it.group)) groups.set(it.group, []);
+        groups.get(it.group).push({ it, idx });
+      });
+      const order = ["Pages", "Quick Actions", "Subjects", "Chapters"];
+      const parts = [];
+      let flatIdx = 0;
+      const flatOrder = [];
+      for (const g of order) {
+        const arr = groups.get(g);
+        if (!arr || arr.length === 0) continue;
+        parts.push(`<div class="cmdk-group-label" role="presentation">${escapeHtml(g)}</div>`);
+        for (const entry of arr) {
+          const it = entry.it;
+          flatOrder.push(it);
+          const idx = flatIdx++;
+          const active = idx === activeIdx;
+          const iconSvg = CMDK_ICONS[it.icon] || CMDK_ICONS.page;
+          parts.push(`
+            <div id="cmdk-opt-${idx}" class="cmdk-item${active ? " is-active" : ""}" role="option" aria-selected="${active ? "true" : "false"}" data-idx="${idx}">
+              <span class="cmdk-item-icon">${iconSvg}</span>
+              <span class="cmdk-item-text">
+                <span class="cmdk-item-label">${escapeHtml(it.label)}</span>
+                <span class="cmdk-item-sub">${escapeHtml(it.subtitle || "")}</span>
+              </span>
+              ${it.altRun ? `<span class="cmdk-item-hint">⇧↵ Focus</span>` : ""}
+            </div>
+          `);
+        }
+      }
+      filtered = flatOrder;
+      listEl.innerHTML = parts.join("");
+      updateActive();
+    }
+
+    function openPalette() {
+      allItems = getCommandItems();
+      input.value = "";
+      activeIdx = 0;
+      filtered = filterItems("");
+      renderList();
+      if (!dialog.open) dialog.showModal();
+      setTimeout(() => input.focus(), 0);
+    }
+
+    if (triggerBtn) triggerBtn.addEventListener("click", openPalette);
+
+    input.addEventListener("input", () => {
+      activeIdx = 0;
+      filtered = filterItems(input.value);
+      renderList();
+    });
+
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (filtered.length > 0) {
+          activeIdx = (activeIdx + 1) % filtered.length;
+          updateActive();
+        }
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (filtered.length > 0) {
+          activeIdx = (activeIdx - 1 + filtered.length) % filtered.length;
+          updateActive();
+        }
+      } else if (e.key === "Enter") {
+        if (filtered.length > 0) {
+          e.preventDefault();
+          executeItem(filtered[activeIdx], e.shiftKey);
+        }
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        dialog.close();
+      }
+    });
+
+    listEl.addEventListener("click", (e) => {
+      const opt = e.target.closest(".cmdk-item");
+      if (!opt) return;
+      const idx = Number(opt.dataset.idx);
+      if (Number.isInteger(idx) && filtered[idx]) {
+        executeItem(filtered[idx], e.shiftKey);
+      }
+    });
+
+    listEl.addEventListener("pointermove", (e) => {
+      const opt = e.target.closest(".cmdk-item");
+      if (!opt) return;
+      const idx = Number(opt.dataset.idx);
+      if (Number.isInteger(idx) && idx !== activeIdx) {
+        activeIdx = idx;
+        updateActive();
+      }
+    });
+
+    dialog.addEventListener("click", (e) => {
+      if (e.target === dialog) dialog.close();
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && !e.altKey) {
+        e.preventDefault();
+        if (dialog.open) dialog.close();
+        else openPalette();
+      }
+    });
+  }
+
   // ---- Mobile Bottom Tab Bar & Saturday FacePrep Pill ----
   function initSharedDOM() {
     applyTheme(document.documentElement.dataset.theme || resolveInitialTheme());
@@ -460,7 +868,13 @@
     // Inject Mobile Bottom Tab Bar (<=660px)
     if (!document.querySelector(".mobile-bottom-nav")) {
       const path = (location.pathname || "").toLowerCase();
-      const active = path.includes("tracker") ? "tracker" : path.includes("syllabus") ? "syllabus" : "roadmap";
+      const active = path.includes("tracker")
+        ? "tracker"
+        : path.includes("syllabus")
+          ? "syllabus"
+          : path.includes("mocks")
+            ? "mocks"
+            : "roadmap";
       const nav = document.createElement("nav");
       nav.className = "mobile-bottom-nav";
       nav.setAttribute("aria-label", "Mobile navigation");
@@ -477,9 +891,15 @@
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 11l3 3L22 4"></path><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg>
           <span>Syllabus</span>
         </a>
+        <a href="mocks.html" class="mobile-tab-link${active === "mocks" ? " is-active" : ""}"${active === "mocks" ? ' aria-current="page"' : ""}>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
+          <span>Mocks</span>
+        </a>
       `;
       document.body.appendChild(nav);
     }
+
+    initCommandPalette();
 
     // Subtle Saturday FacePrep reminder pill (only Saturdays 10:00 AM–12:00 PM)
     const now = new Date();
@@ -530,6 +950,8 @@
     readPlannerState,
     readTrackerState,
     readSyllabusState,
+    readMocksState,
+    showToast,
     detectExamPhase,
     computeSubjectProgressForPlannerId,
     computeChapterActivityMap,
