@@ -1,7 +1,10 @@
 package in.avinash.gatehub.config;
 
+import in.avinash.gatehub.service.GoogleAuthService;
+import in.avinash.gatehub.service.GoogleAuthService.SessionUser;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
+import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.beans.factory.annotation.Value;
@@ -14,30 +17,34 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Constant-time X-Sync-Key guard for /api/v1/** with security headers,
- * early payload-size protection, and memory-bounded per-IP rate limiting.
- * Swap point for Google Sign-In later: replace header check with verified Google ID token
- * JWT validation and bind request attribute "ownerId" to the verified Google `sub` claim.
+ * Auth + security filter for /api/v1/** with:
+ * 1. Verified Google Sign-In HttpOnly session cookie (`gate_session`) or `Authorization: Bearer <jwt>`
+ * 2. Graceful legacy `X-Sync-Key` constant-time fallback while SYNC_ACCESS_KEY is configured
+ * 3. Bounded per-IP rate limiting, auth-failure lockout, 256 KB payload guard, and security headers.
  */
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE + 10)
 public class SyncAuthFilter extends OncePerRequestFilter {
 
     public static final String OWNER_ATTR = "ownerId";
+    public static final String USER_ATTR = "sessionUser";
+    public static final String AUTH_METHOD_ATTR = "authMethod";
     public static final long MAX_PAYLOAD_BYTES = 262_144L; // 256 KB
 
     private static final int MAX_KEY_LENGTH = 256;
     private static final int MAX_TRACKED_IPS = 1024;
-    private static final long API_WINDOW_MS = 60_000L;      // 1 min
+    private static final long API_WINDOW_MS = 60_000L;        // 1 min
     private static final int API_MAX_REQUESTS = 120;
     private static final long AUTH_FAIL_WINDOW_MS = 900_000L; // 15 min
     private static final int AUTH_MAX_FAILURES = 20;
 
     private final ConcurrentHashMap<String, WindowCounter> apiCounters = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, WindowCounter> authFailCounters = new ConcurrentHashMap<>();
+    private final GoogleAuthService googleAuthService;
 
     @Value("${app.sync.access-key:}")
     private String expectedKey;
@@ -45,13 +52,40 @@ public class SyncAuthFilter extends OncePerRequestFilter {
     @Value("${app.sync.default-owner:avinash}")
     private String defaultOwner;
 
+    @Value("${app.auth.session-cookie-name:gate_session}")
+    private String sessionCookieName;
+
+    public SyncAuthFilter(GoogleAuthService googleAuthService) {
+        this.googleAuthService = googleAuthService;
+    }
+
+    public boolean isLegacyKeyEnabled() {
+        return expectedKey != null && !expectedKey.isBlank();
+    }
+
+    public boolean isValidLegacyKey(String provided) {
+        if (!isLegacyKeyEnabled() || provided == null || provided.length() > MAX_KEY_LENGTH) {
+            return false;
+        }
+        return constantTimeEquals(expectedKey, provided);
+    }
+
+    public String getDefaultOwner() {
+        return defaultOwner;
+    }
+
+    public void recordAuthFailure(HttpServletRequest req) {
+        recordEvent(authFailCounters, extractClientIp(req), System.currentTimeMillis(), AUTH_FAIL_WINDOW_MS);
+    }
+
     @Override
     protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
             throws ServletException, IOException {
         applySecurityHeaders(res);
 
         String path = req.getRequestURI();
-        if ("OPTIONS".equalsIgnoreCase(req.getMethod()) || !path.startsWith("/api/v1/")) {
+        String method = req.getMethod();
+        if ("OPTIONS".equalsIgnoreCase(method) || !path.startsWith("/api/v1/")) {
             chain.doFilter(req, res);
             return;
         }
@@ -71,26 +105,78 @@ public class SyncAuthFilter extends OncePerRequestFilter {
             return;
         }
 
-        if ("PUT".equalsIgnoreCase(req.getMethod()) && req.getContentLengthLong() > MAX_PAYLOAD_BYTES) {
+        if (("PUT".equalsIgnoreCase(method) || "POST".equalsIgnoreCase(method))
+                && req.getContentLengthLong() > MAX_PAYLOAD_BYTES) {
             writeJsonError(res, HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE, "Payload exceeds 256 KB limit");
             return;
         }
 
-        if (expectedKey == null || expectedKey.isBlank()) {
+        // Auth endpoints exempt from session/key requirement (still rate-limited & size-capped above)
+        if ("/api/v1/auth/google".equals(path) || "/api/v1/auth/logout".equals(path)) {
+            chain.doFilter(req, res);
+            return;
+        }
+
+        // 1. Check Google HttpOnly session cookie or Authorization: Bearer <sessionJwt>
+        String sessionToken = extractSessionToken(req);
+        if (sessionToken != null) {
+            Optional<SessionUser> userOpt = googleAuthService.verifySessionToken(sessionToken);
+            if (userOpt.isPresent()) {
+                SessionUser user = userOpt.get();
+                authFailCounters.remove(clientIp);
+                req.setAttribute(OWNER_ATTR, user.ownerId());
+                req.setAttribute(USER_ATTR, user);
+                req.setAttribute(AUTH_METHOD_ATTR, "google");
+                chain.doFilter(req, res);
+                return;
+            }
+        }
+
+        // 2. Fallback: Legacy constant-time X-Sync-Key header
+        String providedKey = req.getHeader("X-Sync-Key");
+        if (providedKey != null && !providedKey.isBlank()) {
+            if (isValidLegacyKey(providedKey)) {
+                authFailCounters.remove(clientIp);
+                req.setAttribute(OWNER_ATTR, defaultOwner);
+                req.setAttribute(AUTH_METHOD_ATTR, "legacy");
+                chain.doFilter(req, res);
+                return;
+            }
+            recordEvent(authFailCounters, clientIp, now, AUTH_FAIL_WINDOW_MS);
+            writeJsonError(res, HttpServletResponse.SC_UNAUTHORIZED, "Invalid or missing sync credentials");
+            return;
+        }
+
+        if (!isLegacyKeyEnabled() && !googleAuthService.isGoogleSignInEnabled()) {
             writeJsonError(res, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "Sync service unavailable");
             return;
         }
 
-        String provided = req.getHeader("X-Sync-Key");
-        if (provided == null || provided.length() > MAX_KEY_LENGTH || !constantTimeEquals(expectedKey, provided)) {
+        // Only count as auth failure if caller attempted a credential header/cookie
+        if (sessionToken != null || req.getHeader("Authorization") != null) {
             recordEvent(authFailCounters, clientIp, now, AUTH_FAIL_WINDOW_MS);
-            writeJsonError(res, HttpServletResponse.SC_UNAUTHORIZED, "Invalid or missing sync key");
-            return;
         }
+        writeJsonError(res, HttpServletResponse.SC_UNAUTHORIZED, "Authentication required");
+    }
 
-        authFailCounters.remove(clientIp);
-        req.setAttribute(OWNER_ATTR, defaultOwner);
-        chain.doFilter(req, res);
+    private String extractSessionToken(HttpServletRequest req) {
+        Cookie[] cookies = req.getCookies();
+        if (cookies != null) {
+            for (Cookie c : cookies) {
+                if (sessionCookieName.equals(c.getName()) && c.getValue() != null && !c.getValue().isBlank()) {
+                    return c.getValue().trim();
+                }
+            }
+        }
+        String authHeader = req.getHeader("Authorization");
+        if (authHeader != null && authHeader.length() > 7
+                && authHeader.regionMatches(true, 0, "Bearer ", 0, 7)) {
+            String token = authHeader.substring(7).trim();
+            if (!token.isEmpty()) {
+                return token;
+            }
+        }
+        return null;
     }
 
     private void applySecurityHeaders(HttpServletResponse res) {

@@ -1,5 +1,5 @@
-/* GATE 2028 Hub Service Worker — Offline-First App Shell */
-const CACHE_NAME = "gate-2028-hub-v4";
+/* GATE 2028 Hub Service Worker — Offline-First App Shell + Web Push Reminders */
+const CACHE_NAME = "gate-2028-hub-v5";
 const CORE_ASSETS = [
   "./",
   "./index.html",
@@ -22,6 +22,18 @@ const CORE_ASSETS = [
   "./icons/icon-512.png",
   "./icons/icon-maskable-512.png",
 ];
+
+function resolveSafeAppUrl(rawUrl) {
+  try {
+    const resolved = new URL(typeof rawUrl === "string" && rawUrl.trim() ? rawUrl.trim() : "./tracker.html", self.location.origin);
+    if (resolved.origin === self.location.origin && (resolved.protocol === "https:" || resolved.protocol === "http:")) {
+      return resolved.href;
+    }
+  } catch {
+    // fall through to default
+  }
+  return new URL("./tracker.html", self.location.origin).href;
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -76,4 +88,59 @@ self.addEventListener("fetch", (event) => {
       })
     );
   }
+});
+
+self.addEventListener("push", (event) => {
+  let data = {};
+  if (event.data) {
+    try {
+      const parsed = event.data.json();
+      if (parsed && typeof parsed === "object") data = parsed;
+    } catch {
+      data = { body: event.data.text() };
+    }
+  }
+  const title = typeof data.title === "string" && data.title.trim()
+    ? data.title.trim().slice(0, 120)
+    : "GATE 2028 Hub";
+  const body = typeof data.body === "string" && data.body.trim()
+    ? data.body.trim().slice(0, 260)
+    : "Time for a quick study check-in.";
+  const tag = typeof data.tag === "string" && data.tag.trim()
+    ? data.tag.trim().slice(0, 64)
+    : "gate-2028-hub";
+  const safeUrl = resolveSafeAppUrl(data.url);
+
+  event.waitUntil(
+    self.registration.showNotification(title, {
+      body,
+      icon: "./icons/icon-192.png",
+      badge: "./icons/icon-192.png",
+      tag,
+      renotify: true,
+      data: { url: safeUrl },
+    })
+  );
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const targetUrl = resolveSafeAppUrl(event.notification && event.notification.data && event.notification.data.url);
+
+  event.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((windowClients) => {
+      for (const client of windowClients) {
+        if (client.url.startsWith(self.location.origin) && "focus" in client) {
+          if ("navigate" in client && client.url !== targetUrl) {
+            return client.navigate(targetUrl).then(() => client.focus()).catch(() => client.focus());
+          }
+          return client.focus();
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
+      }
+      return undefined;
+    })
+  );
 });

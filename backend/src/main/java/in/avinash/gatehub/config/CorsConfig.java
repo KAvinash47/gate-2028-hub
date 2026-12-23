@@ -15,6 +15,7 @@ import java.util.List;
 /**
  * Registers CorsFilter at HIGHEST_PRECEDENCE so OPTIONS preflight as well as
  * auth/rate-limit rejections (401/429/503) always include CORS headers.
+ * With allowCredentials(true), wildcard origins ("*") are strictly stripped.
  */
 @Configuration
 public class CorsConfig {
@@ -26,15 +27,15 @@ public class CorsConfig {
     public FilterRegistrationBean<CorsFilter> corsFilterRegistration() {
         List<String> origins = Arrays.stream(allowedOrigins.split(","))
                 .map(String::trim)
-                .filter(s -> !s.isEmpty())
+                .filter(s -> !s.isEmpty() && !"*".equals(s))
                 .toList();
 
         CorsConfiguration config = new CorsConfiguration();
         config.setAllowedOrigins(origins);
-        config.setAllowedMethods(List.of("GET", "PUT", "OPTIONS"));
+        config.setAllowedMethods(List.of("GET", "PUT", "POST", "DELETE", "OPTIONS"));
         config.setAllowedHeaders(List.of("Content-Type", "X-Sync-Key", "Authorization", "If-Match"));
         config.setExposedHeaders(List.of("ETag", "Retry-After"));
-        config.setAllowCredentials(false);
+        config.setAllowCredentials(true);
         config.setMaxAge(3600L);
 
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();

@@ -44,9 +44,17 @@ spring:
 
 app:
   sync:
-    # Temporary single-owner key until Google Sign-In OAuth2/JWT is wired in.
-    # Set a strong random string via SYNC_ACCESS_KEY env var in production.
+    # Graceful fallback single-owner key alongside Google Sign-In OAuth2/JWT.
     access-key: ${SYNC_ACCESS_KEY:}
     default-owner: ${DEFAULT_OWNER_ID:avinash}
   cors:
     allowed-origins: ${ALLOWED_ORIGINS:http://localhost:8088,http://127.0.0.1:8088}
+  auth:
+    google-client-id: ${GOOGLE_CLIENT_ID:}
+    session-secret: ${SESSION_JWT_SECRET:}
+    session-cookie-name: gate_session
+    session-ttl-seconds: 2592000
+  push:
+    vapid-public-key: ${VAPID_PUBLIC_KEY:}
+    vapid-private-key: ${VAPID_PRIVATE_KEY:}
+    vapid-subject: ${VAPID_SUBJECT:mailto:k.avinash000001@gmail.com}
