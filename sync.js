@@ -21,10 +21,29 @@
   const MAX_KEEPALIVE_BYTES = 60000;
   const GIS_SCRIPT_URL = "https://accounts.google.com/gsi/client";
 
+  // PC Local Hybrid Backup (loopback daemon — never receives auth keys or session tokens)
+  const LOCAL_BACKUP_BASE = "http://127.0.0.1:8787";
+  const LOCAL_BACKUP_CFG_KEY = "gate_2028_local_backup_enabled_v1";
+  const LOCAL_BACKUP_TIMEOUT_MS = 2500;
+  const LOCAL_BACKUP_DEBOUNCE_MS = 1500;
+  const LOCAL_BACKUP_COOLDOWN_MS = 60000;
+  const BACKUP_FORMAT = "gate-2028-hub-backup-v1";
+
   let pushTimers = {};
   let retryTimers = {};
   let pendingPayloads = {};
   let retryCounts = {};
+  let localBackupTimers = {};
+  let localBackupOfflineUntil = 0;
+  let localBackupStatus = {
+    online: false,
+    checked: false,
+    lastBackupAt: null,
+    totalSnapshots: 0,
+    integrity: "unknown",
+  };
+  let lastPreRestoreBackup = null;
+  let pendingRestoreBundle = null;
   let authFailed = false;
   let deferredInstallPrompt = null;
   let onRemoteHandlers = {};
@@ -413,9 +432,210 @@
     }
   }
 
+  function isLocalBackupEnabled() {
+    try {
+      const raw = localStorage.getItem(LOCAL_BACKUP_CFG_KEY);
+      if (raw === null) return true; // default ON (silent best-effort)
+      return raw !== "0" && raw !== "false";
+    } catch {
+      return true;
+    }
+  }
+
+  function setLocalBackupEnabled(enabled) {
+    try {
+      localStorage.setItem(LOCAL_BACKUP_CFG_KEY, enabled ? "1" : "0");
+    } catch {
+      // ignore
+    }
+  }
+
+  function hasForbiddenKeyRecursive(value, depth = 0) {
+    if (depth > 64) return true;
+    if (!value || typeof value !== "object") return false;
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (hasForbiddenKeyRecursive(item, depth + 1)) return true;
+      }
+      return false;
+    }
+    for (const k of Object.keys(value)) {
+      if (FORBIDDEN_KEYS.has(k)) return true;
+      if (hasForbiddenKeyRecursive(value[k], depth + 1)) return true;
+    }
+    return false;
+  }
+
+  function canonicalJsonString(value) {
+    if (value === null || typeof value !== "object") return JSON.stringify(value);
+    if (Array.isArray(value)) return `[${value.map((v) => canonicalJsonString(v)).join(",")}]`;
+    const keys = Object.keys(value).filter((k) => !FORBIDDEN_KEYS.has(k)).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJsonString(value[k])}`).join(",")}}`;
+  }
+
+  async function sha256Hex(text) {
+    try {
+      if (!window.crypto || !window.crypto.subtle) return "";
+      const bytes = new TextEncoder().encode(text);
+      const buf = await window.crypto.subtle.digest("SHA-256", bytes);
+      return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+    } catch {
+      return "";
+    }
+  }
+
+  function collectLocalBundleData() {
+    const data = {};
+    for (const [appKey, storageKey] of Object.entries(KEY_MAP)) {
+      try {
+        const raw = localStorage.getItem(storageKey);
+        if (!raw) continue;
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && !hasForbiddenKeyRecursive(parsed)) {
+          data[appKey] = parsed;
+        }
+      } catch {
+        // skip unreadable entry
+      }
+    }
+    return data;
+  }
+
+  function summarizeAppKey(appKey, obj) {
+    if (!obj || typeof obj !== "object") return "0 items";
+    if (appKey === "planner") {
+      const months = obj.assignments && typeof obj.assignments === "object" ? Object.keys(obj.assignments).length : 0;
+      const done = Array.isArray(obj.completed) ? obj.completed.length : 0;
+      return `${months} months · ${done} done`;
+    }
+    if (appKey === "tracker") {
+      const logs = Array.isArray(obj.logs) ? obj.logs.length : (obj.logs && typeof obj.logs === "object" ? Object.keys(obj.logs).length : 0);
+      const days = obj.days && typeof obj.days === "object" ? Object.keys(obj.days).length : 0;
+      const backlog = Array.isArray(obj.backlog) ? obj.backlog.length : 0;
+      return `${days} days · ${logs} logs · ${backlog} backlog`;
+    }
+    if (appKey === "syllabus") {
+      const subsObj = obj.subjects && typeof obj.subjects === "object" ? obj.subjects : obj;
+      const subCount = Object.keys(subsObj).length;
+      let chCount = 0;
+      for (const v of Object.values(subsObj)) {
+        if (Array.isArray(v)) chCount += v.length;
+        else if (v && typeof v === "object" && Array.isArray(v.chapters)) chCount += v.chapters.length;
+      }
+      return `${subCount} subjects · ${chCount} chapters`;
+    }
+    if (appKey === "mocks") {
+      const list = Array.isArray(obj.mocks) ? obj.mocks : (Array.isArray(obj.entries) ? obj.entries : []);
+      return `${list.length} mock tests`;
+    }
+    return "object";
+  }
+
+  function formatShortTime(isoStr) {
+    if (!isoStr) return "none yet";
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return "saved";
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+
+  async function probeLocalBackupHealth() {
+    try {
+      const res = await fetchWithTimeout(
+        `${LOCAL_BACKUP_BASE}/api/backup/health`,
+        { method: "GET", credentials: "omit", cache: "no-store" },
+        LOCAL_BACKUP_TIMEOUT_MS
+      );
+      if (!res.ok) {
+        localBackupStatus = { ...localBackupStatus, online: false, checked: true };
+        return localBackupStatus;
+      }
+      const data = await res.json();
+      localBackupOfflineUntil = 0;
+      localBackupStatus = {
+        online: Boolean(data.ok),
+        checked: true,
+        lastBackupAt: data.lastBackupAt || null,
+        totalSnapshots: Number(data.totalSnapshots) || 0,
+        integrity: typeof data.integrity === "string" ? data.integrity : "ok",
+      };
+      return localBackupStatus;
+    } catch {
+      localBackupStatus = { ...localBackupStatus, online: false, checked: true };
+      return localBackupStatus;
+    }
+  }
+
+  async function pushLocalBackupSnapshot(appKey, payload, source = "browser", force = false) {
+    if (!KEY_MAP[appKey] && appKey !== "bundle") return { ok: false, offline: true };
+    if (!force && (!isLocalBackupEnabled() || Date.now() < localBackupOfflineUntil)) {
+      return { ok: false, skipped: true };
+    }
+    try {
+      // Strictly omit credentials and NEVER send SYNC_ACCESS_KEY or sessionToken to localhost
+      const res = await fetchWithTimeout(
+        `${LOCAL_BACKUP_BASE}/api/backup/snapshot`,
+        {
+          method: "POST",
+          credentials: "omit",
+          cache: "no-store",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            appKey,
+            payload,
+            source,
+            clientUpdatedAtMs: Date.now(),
+          }),
+        },
+        LOCAL_BACKUP_TIMEOUT_MS
+      );
+      if (!res.ok) {
+        return { ok: false, status: res.status };
+      }
+      const data = await res.json();
+      localBackupOfflineUntil = 0;
+      localBackupStatus = {
+        online: true,
+        checked: true,
+        lastBackupAt: data.savedAt || new Date().toISOString(),
+        totalSnapshots: Number(data.totalSnapshots) || localBackupStatus.totalSnapshots,
+        integrity: data.integrityOk === false ? "error" : "ok",
+      };
+      return data;
+    } catch {
+      localBackupOfflineUntil = Date.now() + LOCAL_BACKUP_COOLDOWN_MS;
+      localBackupStatus = { ...localBackupStatus, online: false, checked: true };
+      return { ok: false, offline: true };
+    }
+  }
+
+  function scheduleLocalBackup(appKey, payload) {
+    if (!isLocalBackupEnabled() || !KEY_MAP[appKey]) return;
+    if (Date.now() < localBackupOfflineUntil) return;
+    clearTimeout(localBackupTimers[appKey]);
+    localBackupTimers[appKey] = setTimeout(() => {
+      pushLocalBackupSnapshot(appKey, payload, "browser", false);
+    }, LOCAL_BACKUP_DEBOUNCE_MS);
+  }
+
+  async function buildVerifiedBundleObject() {
+    const data = collectLocalBundleData();
+    const canonical = canonicalJsonString(data);
+    const sha256 = await sha256Hex(canonical);
+    return {
+      format: BACKUP_FORMAT,
+      exportedAt: new Date().toISOString(),
+      source: "browser",
+      origin: location.origin,
+      sha256,
+      appVersions: { ...syncVersions },
+      data,
+    };
+  }
+
   function push(appKey, payload) {
     setLocalTs(appKey, Date.now());
     pendingPayloads[appKey] = payload;
+    scheduleLocalBackup(appKey, payload);
     if (!config.enabled || !isValidApiBase(config.apiBase)) {
       setStatus("Saved locally", "muted");
       return;
@@ -683,14 +903,45 @@
       #save-indicator[data-sync-tone="ok"] { color: var(--done-ink, #1a663d); }
       #save-indicator[data-sync-tone="warn"] { color: var(--warn-ink, #a12c1d); }
       #save-indicator[data-sync-tone="busy"] { color: var(--tier2-ink, #27537c); }
+      #modal-cloud-sync {
+        width: min(820px, calc(100% - 28px));
+        max-height: 92vh;
+      }
+      #modal-cloud-sync .modal-inner {
+        padding: 15px 18px;
+        gap: 9px;
+        max-height: 92vh;
+        overflow-y: auto;
+      }
+      #modal-cloud-sync .modal-desc {
+        font-size: 0.8rem;
+        line-height: 1.38;
+        margin: 0;
+      }
+      .sync-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 9px;
+        align-items: stretch;
+      }
+      .sync-top-controls {
+        display: grid;
+        grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.3fr);
+        gap: 9px;
+        align-items: end;
+      }
       .sync-section {
         display: flex;
         flex-direction: column;
-        gap: 8px;
-        padding: 11px 12px;
+        gap: 6px;
+        padding: 9px 11px;
         border-radius: 8px;
         background: var(--bg-paper, #f6f4ef);
         border: 1px solid var(--line-hairline, #e2ddd2);
+        min-width: 0;
+      }
+      .sync-section-wide {
+        grid-column: 1 / -1;
       }
       .sync-section-head {
         display: flex;
@@ -700,13 +951,13 @@
       }
       .sync-section-title {
         margin: 0;
-        font-size: 0.8rem;
+        font-size: 0.78rem;
         font-weight: 700;
         letter-spacing: 0.02em;
         color: var(--ink-primary, #1f1e1b);
       }
       .sync-pill {
-        font-size: 0.68rem;
+        font-size: 0.67rem;
         font-weight: 700;
         padding: 2px 7px;
         border-radius: 999px;
@@ -724,22 +975,60 @@
       }
       .sync-hint {
         margin: 0;
-        font-size: 0.76rem;
-        line-height: 1.45;
+        font-size: 0.73rem;
+        line-height: 1.36;
         color: var(--ink-secondary, #5c5952);
+      }
+      .sync-btn-sm {
+        height: 31px;
+        padding: 0 10px;
+        font-size: 0.77rem;
+      }
+      .sync-restore-preview {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 8px 10px;
+        border-radius: 6px;
+        background: var(--bg-surface, #fff);
+        border: 1px solid var(--signal-border, #e8a596);
+        font-size: 0.76rem;
+      }
+      .sync-restore-list {
+        margin: 0;
+        padding-left: 16px;
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 2px 12px;
+        color: var(--ink-primary, #1f1e1b);
+      }
+      .sync-foot-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        padding-top: 4px;
+        border-top: 1px solid var(--line-hairline, #e2ddd2);
+      }
+      .sync-foot-group {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        flex-wrap: wrap;
       }
       .sync-profile {
         display: flex;
         align-items: center;
         gap: 10px;
-        padding: 8px 10px;
+        padding: 7px 9px;
         border-radius: 6px;
         background: var(--bg-surface, #fff);
         border: 1px solid var(--line-hairline, #e2ddd2);
       }
       .sync-avatar {
-        width: 34px;
-        height: 34px;
+        width: 32px;
+        height: 32px;
         border-radius: 999px;
         object-fit: cover;
         flex-shrink: 0;
@@ -753,7 +1042,7 @@
         gap: 1px;
       }
       .sync-profile-name {
-        font-size: 0.84rem;
+        font-size: 0.82rem;
         font-weight: 700;
         color: var(--ink-primary, #1f1e1b);
         overflow: hidden;
@@ -761,7 +1050,7 @@
         white-space: nowrap;
       }
       .sync-profile-email {
-        font-size: 0.74rem;
+        font-size: 0.72rem;
         color: var(--ink-secondary, #5c5952);
         overflow: hidden;
         text-overflow: ellipsis;
@@ -770,46 +1059,52 @@
       .sync-row {
         display: flex;
         align-items: center;
-        gap: 8px;
+        gap: 7px;
         flex-wrap: wrap;
       }
       .sync-push-grid {
         display: grid;
         grid-template-columns: minmax(0, 1fr) auto;
-        gap: 8px;
+        gap: 7px;
         align-items: center;
       }
       .sync-gis-slot {
-        min-height: 40px;
+        min-height: 38px;
         display: flex;
         align-items: center;
       }
       .sync-error {
         margin: 0;
-        padding: 8px 10px;
+        padding: 7px 10px;
         border-radius: 6px;
-        font-size: 0.8rem;
+        font-size: 0.78rem;
         background: var(--warn-bg, #fceae7);
         color: var(--warn-ink, #a12c1d);
       }
       .sync-ok {
         margin: 0;
-        padding: 8px 10px;
+        padding: 7px 10px;
         border-radius: 6px;
-        font-size: 0.8rem;
+        font-size: 0.78rem;
         background: var(--done-bg, #e6f4ec);
         color: var(--done-ink, #1a663d);
       }
-      #modal-cloud-sync .modal-inner {
-        max-height: 88vh;
-        overflow-y: auto;
-      }
       .sync-hour-select {
-        height: 32px;
-        padding: 0 8px;
-        font-size: 0.8rem;
+        height: 30px;
+        padding: 0 7px;
+        font-size: 0.78rem;
         width: auto;
-        min-width: 112px;
+        min-width: 104px;
+      }
+      @media (max-width: 720px) {
+        #modal-cloud-sync {
+          width: calc(100% - 16px);
+        }
+        .sync-grid,
+        .sync-top-controls,
+        .sync-restore-list {
+          grid-template-columns: minmax(0, 1fr);
+        }
       }
       @media (max-width: 480px) {
         .sync-push-grid {
@@ -831,97 +1126,133 @@
     dialog.innerHTML = `
       <form id="form-cloud-sync" class="modal-inner" method="dialog">
         <div class="modal-head">
-          <h3 id="modal-sync-title" class="modal-title">Cloud sync, sign-in &amp; reminders</h3>
+          <h3 id="modal-sync-title" class="modal-title">Cloud sync, sign-in, reminders &amp; PC backup</h3>
           <button class="icon-btn" type="button" id="btn-sync-close" aria-label="Close">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
           </button>
         </div>
-        <p class="modal-desc">Connect your Render + Neon Spring Boot backend to sync Roadmap, Tracker, Syllabus, and Mocks across devices. Leave off for local-only mode.</p>
+        <p class="modal-desc">Hybrid Neon Postgres sync + PC local backup (127.0.0.1:8787). Auth keys are never sent to the local backup server.</p>
 
-        <label class="toggle-row" style="display:flex;align-items:center;gap:8px;padding:9px 11px;border-radius:6px;background:var(--bg-paper);border:1px solid var(--line-hairline);font-size:0.85rem;cursor:pointer;">
-          <input id="sync-enabled" type="checkbox">
-          <span><strong>Enable cloud sync</strong> (PostgreSQL on Neon via Render)</span>
-        </label>
+        <div class="sync-top-controls">
+          <label class="toggle-row" style="display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:6px;background:var(--bg-paper);border:1px solid var(--line-hairline);font-size:0.82rem;cursor:pointer;min-height:38px;">
+            <input id="sync-enabled" type="checkbox">
+            <span><strong>Enable cloud sync</strong> (Neon)</span>
+          </label>
+          <label class="field" style="margin:0;">
+            <span class="field-label" style="font-size:0.74rem;">Backend API URL (HTTPS for remote)</span>
+            <input id="sync-api-base" class="input" type="url" style="height:34px;font-size:0.82rem;" placeholder="https://gate-2028-hub-api.onrender.com">
+          </label>
+        </div>
 
-        <label class="field">
-          <span class="field-label">Backend API URL (HTTPS required for remote servers)</span>
-          <input id="sync-api-base" class="input" type="url" placeholder="https://gate-2028-hub-api.onrender.com">
-        </label>
-
-        <!-- Section 1: Google Sign-In -->
-        <section class="sync-section" aria-label="Google Sign-In">
-          <div class="sync-section-head">
-            <h4 class="sync-section-title">Google Sign-In (HttpOnly Session)</h4>
-            <span id="sync-google-badge" class="sync-pill">Setup needed</span>
-          </div>
-          <div id="sync-google-signed-out">
-            <div id="sync-gis-btn" class="sync-gis-slot" hidden></div>
-            <p id="sync-google-note" class="sync-hint">Add GOOGLE_CLIENT_ID in Render to enable Google Sign-In.</p>
-          </div>
-          <div id="sync-google-signed-in" hidden>
-            <div class="sync-profile">
-              <img id="sync-google-avatar" class="sync-avatar" alt="" hidden>
-              <div class="sync-profile-meta">
-                <span id="sync-google-name" class="sync-profile-name"></span>
-                <span id="sync-google-email" class="sync-profile-email"></span>
+        <div class="sync-grid">
+          <!-- Section 1: Google Sign-In -->
+          <section class="sync-section" aria-label="Google Sign-In">
+            <div class="sync-section-head">
+              <h4 class="sync-section-title">Google Sign-In (HttpOnly Session)</h4>
+              <span id="sync-google-badge" class="sync-pill">Setup needed</span>
+            </div>
+            <div id="sync-google-signed-out">
+              <div id="sync-gis-btn" class="sync-gis-slot" hidden></div>
+              <p id="sync-google-note" class="sync-hint">Add GOOGLE_CLIENT_ID in Render to enable Google Sign-In.</p>
+            </div>
+            <div id="sync-google-signed-in" hidden>
+              <div class="sync-profile">
+                <img id="sync-google-avatar" class="sync-avatar" alt="" hidden>
+                <div class="sync-profile-meta">
+                  <span id="sync-google-name" class="sync-profile-name"></span>
+                  <span id="sync-google-email" class="sync-profile-email"></span>
+                </div>
+              </div>
+              <div class="sync-row" style="margin-top:6px;">
+                <button id="btn-google-migrate" class="btn btn-secondary sync-btn-sm" type="button">Migrate legacy data</button>
+                <button id="btn-google-signout" class="btn btn-ghost sync-btn-sm" type="button">Sign out</button>
               </div>
             </div>
-            <div class="sync-row">
-              <button id="btn-google-migrate" class="btn btn-secondary" type="button">Migrate legacy key data</button>
-              <button id="btn-google-signout" class="btn btn-ghost" type="button">Sign out</button>
+          </section>
+
+          <!-- Section 2: Legacy Sync Key Fallback -->
+          <section class="sync-section" aria-label="Legacy Sync Key">
+            <div class="sync-section-head">
+              <h4 class="sync-section-title">Legacy Sync Key (X-Sync-Key)</h4>
+              <span id="sync-legacy-badge" class="sync-pill">Fallback ready</span>
             </div>
-          </div>
-        </section>
-
-        <!-- Section 2: Legacy Sync Key Fallback -->
-        <section class="sync-section" aria-label="Legacy Sync Key">
-          <div class="sync-section-head">
-            <h4 class="sync-section-title">Legacy Sync Key (X-Sync-Key fallback)</h4>
-            <span id="sync-legacy-badge" class="sync-pill">Fallback ready</span>
-          </div>
-          <label class="field" style="margin:0;">
-            <span class="field-label">Sync Access Key (also used to migrate old data after Google Sign-In)</span>
-            <input id="sync-access-key" class="input" type="password" autocomplete="off" placeholder="Your server SYNC_ACCESS_KEY">
-          </label>
-        </section>
-
-        <!-- Section 3: Web Push Reminders -->
-        <section class="sync-section" aria-label="Push Reminders">
-          <div class="sync-section-head">
-            <h4 class="sync-section-title">Push Reminders (VAPID Web Push)</h4>
-            <span id="sync-push-badge" class="sync-pill">Off</span>
-          </div>
-          <label class="toggle-row" style="display:flex;align-items:center;gap:8px;font-size:0.83rem;cursor:pointer;">
-            <input id="push-enabled-toggle" type="checkbox">
-            <span><strong>Enable Reminders</strong> on this device</span>
-          </label>
-          <div class="sync-push-grid">
-            <label style="display:flex;align-items:center;gap:8px;font-size:0.81rem;cursor:pointer;">
-              <input id="push-faceprep-toggle" type="checkbox" checked>
-              <span>Saturday FacePrep 10 AM alert</span>
+            <label class="field" style="margin:0;">
+              <span class="field-label" style="font-size:0.74rem;">Sync Access Key (also for legacy migration)</span>
+              <input id="sync-access-key" class="input" type="password" autocomplete="off" style="height:34px;font-size:0.82rem;" placeholder="Your server SYNC_ACCESS_KEY">
             </label>
-            <select id="push-reminder-hour" class="input sync-hour-select" aria-label="Daily reminder hour (IST)">
-              ${hourOptions}
-            </select>
-          </div>
-          <div class="sync-row">
-            <button id="btn-push-test" class="btn btn-secondary" type="button">Send Test</button>
-            <span id="sync-push-meta" class="sync-hint"></span>
-          </div>
-          <p class="sync-hint">iPhone/iPad (iOS 16.4+): tap Share → <strong>Add to Home Screen</strong> first, then open from your Home Screen to enable Push reminders.</p>
-          <p class="sync-hint">Note: Render Free may sleep after 15 min idle — scheduled reminders fire once the server wakes.</p>
-        </section>
+          </section>
+
+          <!-- Section 3: Web Push Reminders -->
+          <section class="sync-section sync-section-wide" aria-label="Push Reminders">
+            <div class="sync-section-head">
+              <h4 class="sync-section-title">Push Reminders (VAPID Web Push)</h4>
+              <span id="sync-push-badge" class="sync-pill">Off</span>
+            </div>
+            <div class="sync-push-grid">
+              <div class="sync-row" style="gap:14px;">
+                <label style="display:flex;align-items:center;gap:6px;font-size:0.8rem;cursor:pointer;">
+                  <input id="push-enabled-toggle" type="checkbox">
+                  <span><strong>Enable Reminders</strong></span>
+                </label>
+                <label style="display:flex;align-items:center;gap:6px;font-size:0.79rem;cursor:pointer;">
+                  <input id="push-faceprep-toggle" type="checkbox" checked>
+                  <span>Sat FacePrep 10 AM</span>
+                </label>
+              </div>
+              <div class="sync-row">
+                <select id="push-reminder-hour" class="input sync-hour-select" aria-label="Daily reminder hour (IST)">
+                  ${hourOptions}
+                </select>
+                <button id="btn-push-test" class="btn btn-secondary sync-btn-sm" type="button">Send Test</button>
+              </div>
+            </div>
+            <p class="sync-hint"><span id="sync-push-meta"></span> iOS 16.4+: Share → <strong>Add to Home Screen</strong> first. Render Free sleeps after 15 min idle.</p>
+          </section>
+
+          <!-- Section 4: PC Local Backup (Hybrid) -->
+          <section class="sync-section sync-section-wide" aria-label="PC Local Backup">
+            <div class="sync-section-head">
+              <h4 class="sync-section-title">PC Local Backup (Hybrid · 127.0.0.1:8787)</h4>
+              <span id="sync-local-badge" class="sync-pill">PC backup offline</span>
+            </div>
+            <div class="sync-push-grid">
+              <label style="display:flex;align-items:center;gap:7px;font-size:0.8rem;cursor:pointer;">
+                <input id="local-backup-enabled" type="checkbox" checked>
+                <span><strong>Auto-backup to my PC</strong> (silent best-effort; never blocks cloud sync)</span>
+              </label>
+              <span id="sync-local-meta" class="sync-hint">Checking local backup daemon...</span>
+            </div>
+            <div class="sync-row">
+              <button id="btn-local-backup-all" class="btn btn-secondary sync-btn-sm" type="button">Backup All (PC)</button>
+              <button id="btn-full-backup-download" class="btn btn-secondary sync-btn-sm" type="button">Download Full Backup (.json)</button>
+              <button id="btn-full-backup-restore" class="btn btn-secondary sync-btn-sm" type="button">Restore Full Backup (.json)</button>
+              <button id="btn-restore-undo" class="btn btn-ghost sync-btn-sm" type="button" hidden>Undo Last Restore</button>
+              <input id="input-full-backup-file" type="file" accept=".json,application/json" hidden>
+            </div>
+            <div id="sync-restore-preview" class="sync-restore-preview" hidden>
+              <strong id="sync-restore-heading">Preview backup before restoring</strong>
+              <ul id="sync-restore-list" class="sync-restore-list"></ul>
+              <p id="sync-restore-checksum" class="sync-hint"></p>
+              <div class="sync-row">
+                <button id="btn-restore-confirm" class="btn btn-primary sync-btn-sm" type="button">Confirm Restore</button>
+                <button id="btn-restore-cancel" class="btn btn-ghost sync-btn-sm" type="button">Cancel</button>
+              </div>
+            </div>
+          </section>
+        </div>
 
         <p id="sync-form-error" class="sync-error" role="alert" hidden></p>
         <p id="sync-form-ok" class="sync-ok" role="status" hidden></p>
 
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <button id="btn-pwa-install" class="btn btn-secondary" type="button" hidden>Install on device</button>
-          <button id="btn-sync-now" class="btn btn-ghost" type="button">Sync now</button>
-        </div>
-        <div class="modal-foot">
-          <button class="btn btn-ghost" type="button" id="btn-sync-cancel">Cancel</button>
-          <button class="btn btn-primary" type="submit">Save sync settings</button>
+        <div class="sync-foot-bar">
+          <div class="sync-foot-group">
+            <button id="btn-pwa-install" class="btn btn-secondary sync-btn-sm" type="button" hidden>Install on device</button>
+            <button id="btn-sync-now" class="btn btn-ghost sync-btn-sm" type="button">Sync now</button>
+          </div>
+          <div class="sync-foot-group">
+            <button class="btn btn-ghost sync-btn-sm" type="button" id="btn-sync-cancel">Cancel</button>
+            <button class="btn btn-primary sync-btn-sm" type="submit">Save sync settings</button>
+          </div>
         </div>
       </form>
     `;
@@ -955,6 +1286,44 @@
     const pushHourSelect = dialog.querySelector("#push-reminder-hour");
     const pushMetaEl = dialog.querySelector("#sync-push-meta");
     const btnPushTest = dialog.querySelector("#btn-push-test");
+
+    // PC Local Backup elements
+    const localBadge = dialog.querySelector("#sync-local-badge");
+    const localEnabledToggle = dialog.querySelector("#local-backup-enabled");
+    const localMetaEl = dialog.querySelector("#sync-local-meta");
+    const btnLocalBackupAll = dialog.querySelector("#btn-local-backup-all");
+    const btnDownloadFull = dialog.querySelector("#btn-full-backup-download");
+    const btnRestoreFull = dialog.querySelector("#btn-full-backup-restore");
+    const btnRestoreUndo = dialog.querySelector("#btn-restore-undo");
+    const inputRestoreFile = dialog.querySelector("#input-full-backup-file");
+    const restorePreviewEl = dialog.querySelector("#sync-restore-preview");
+    const restoreHeadingEl = dialog.querySelector("#sync-restore-heading");
+    const restoreListEl = dialog.querySelector("#sync-restore-list");
+    const restoreChecksumEl = dialog.querySelector("#sync-restore-checksum");
+    const btnRestoreConfirm = dialog.querySelector("#btn-restore-confirm");
+    const btnRestoreCancel = dialog.querySelector("#btn-restore-cancel");
+
+    function renderLocalBackupSection() {
+      localEnabledToggle.checked = isLocalBackupEnabled();
+      btnRestoreUndo.hidden = !lastPreRestoreBackup;
+      if (!localBackupStatus.checked) {
+        localBadge.textContent = "Checking...";
+        localBadge.className = "sync-pill";
+        localMetaEl.textContent = "Checking 127.0.0.1:8787...";
+        return;
+      }
+      if (localBackupStatus.online) {
+        localBadge.textContent = localBackupStatus.integrity === "ok" ? "PC connected" : "Integrity alert";
+        localBadge.className = localBackupStatus.integrity === "ok" ? "sync-pill is-ok" : "sync-pill is-warn";
+        localMetaEl.textContent = localBackupStatus.totalSnapshots > 0
+          ? `${localBackupStatus.totalSnapshots} snapshots · last ${formatShortTime(localBackupStatus.lastBackupAt)}`
+          : "0 snapshots yet · ready";
+      } else {
+        localBadge.textContent = "PC backup offline";
+        localBadge.className = "sync-pill";
+        localMetaEl.textContent = "Run local-backup/start_backup.cmd on your PC to enable auto-backup.";
+      }
+    }
 
     function renderGoogleSection() {
       if (publicConfig.loaded) {
@@ -1118,6 +1487,7 @@
 
     async function refreshModalRemoteState() {
       const base = dialog.querySelector("#sync-api-base").value.trim().replace(/\/+$/, "") || config.apiBase;
+      probeLocalBackupHealth().then(() => renderLocalBackupSection());
       if (!base || !isValidApiBase(base)) {
         renderGoogleSection();
         renderPushSection();
@@ -1132,7 +1502,7 @@
 
     const indicator = document.getElementById("save-indicator");
     if (indicator) {
-      indicator.title = "Click to configure cloud sync, Google Sign-In, reminders, or install app";
+      indicator.title = "Click to configure cloud sync, Google Sign-In, reminders, or PC backup";
       indicator.setAttribute("role", "button");
       indicator.tabIndex = 0;
       const openModal = () => {
@@ -1140,10 +1510,13 @@
         document.getElementById("sync-api-base").value = config.apiBase;
         document.getElementById("sync-access-key").value = config.accessKey;
         document.getElementById("btn-pwa-install").hidden = !deferredInstallPrompt;
+        pendingRestoreBundle = null;
+        restorePreviewEl.hidden = true;
         showErr("");
         showOk("");
         renderGoogleSection();
         renderPushSection();
+        renderLocalBackupSection();
         dialog.showModal();
         refreshModalRemoteState();
       };
@@ -1336,6 +1709,173 @@
       } catch {
         showErr("Network error sending test push.");
       }
+    });
+
+    localEnabledToggle.addEventListener("change", () => {
+      setLocalBackupEnabled(localEnabledToggle.checked);
+      if (localEnabledToggle.checked) {
+        localBackupOfflineUntil = 0;
+        probeLocalBackupHealth().then(() => renderLocalBackupSection());
+        showOk("PC auto-backup enabled (silent best-effort when daemon is running).");
+      } else {
+        showOk("PC auto-backup paused.");
+      }
+    });
+
+    btnLocalBackupAll.addEventListener("click", async () => {
+      const bundle = await buildVerifiedBundleObject();
+      if (!Object.keys(bundle.data).length) {
+        showErr("No local study data found to back up yet.");
+        return;
+      }
+      const res = await pushLocalBackupSnapshot("bundle", bundle, "manual", true);
+      renderLocalBackupSection();
+      if (res && res.ok) {
+        const shortSha = typeof res.sha256 === "string" ? res.sha256.slice(0, 10) : "verified";
+        showOk(`Backed up all ${Object.keys(bundle.data).length} modules to PC (SHA-256 ${shortSha}…).`);
+      } else if (res && res.offline) {
+        showErr("PC backup server offline on 127.0.0.1:8787. Start local-backup/start_backup.cmd or use Download Full Backup (.json).");
+      } else {
+        showErr(`PC backup failed${res && res.status ? ` (HTTP ${res.status})` : ""}.`);
+      }
+    });
+
+    btnDownloadFull.addEventListener("click", async () => {
+      const bundle = await buildVerifiedBundleObject();
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `gate-2028-full-backup-${dateStr}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const shortSha = bundle.sha256 ? bundle.sha256.slice(0, 10) : "ready";
+      showOk(`Downloaded full backup (${Object.keys(bundle.data).length} modules · SHA-256 ${shortSha}…).`);
+    });
+
+    btnRestoreFull.addEventListener("click", () => {
+      inputRestoreFile.value = "";
+      inputRestoreFile.click();
+    });
+
+    inputRestoreFile.addEventListener("change", async () => {
+      const file = inputRestoreFile.files && inputRestoreFile.files[0];
+      if (!file) return;
+      if (file.size > 4 * 1024 * 1024) {
+        showErr("Backup file is too large (> 4 MB).");
+        return;
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(await file.text());
+      } catch {
+        showErr("Selected file is not valid JSON.");
+        return;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        showErr("Backup file must contain a JSON object.");
+        return;
+      }
+      if (hasForbiddenKeyRecursive(parsed)) {
+        showErr("Rejected unsafe JSON keys (__proto__, constructor, or prototype).");
+        return;
+      }
+
+      const rawData = (parsed.data && typeof parsed.data === "object" && !Array.isArray(parsed.data))
+        ? parsed.data
+        : parsed;
+      const cleanData = {};
+      for (const ak of Object.keys(KEY_MAP)) {
+        if (rawData[ak] && typeof rawData[ak] === "object" && !Array.isArray(rawData[ak])) {
+          cleanData[ak] = rawData[ak];
+        }
+      }
+      if (!Object.keys(cleanData).length) {
+        showErr("No recognized GATE 2028 keys (planner, tracker, syllabus, mocks) found in file.");
+        return;
+      }
+
+      let checksumMsg = "No embedded SHA-256 checksum in file.";
+      let checksumOk = true;
+      if (typeof parsed.sha256 === "string" && /^[0-9a-f]{64}$/.test(parsed.sha256)) {
+        const computed = await sha256Hex(canonicalJsonString(cleanData));
+        if (computed && computed === parsed.sha256) {
+          checksumMsg = `SHA-256 verified (${parsed.sha256.slice(0, 12)}…)`;
+        } else if (computed) {
+          checksumOk = false;
+          checksumMsg = "WARNING: SHA-256 checksum mismatch! File may be edited or corrupted.";
+        }
+      }
+
+      pendingRestoreBundle = { data: cleanData, checksumOk, filename: file.name };
+      restoreHeadingEl.textContent = `Preview restore: ${file.name}`;
+      restoreListEl.textContent = "";
+      for (const ak of Object.keys(cleanData)) {
+        const li = document.createElement("li");
+        li.textContent = `${ak}: ${summarizeAppKey(ak, cleanData[ak])}`;
+        restoreListEl.appendChild(li);
+      }
+      restoreChecksumEl.textContent = checksumMsg;
+      restoreChecksumEl.style.color = checksumOk ? "var(--done-ink, #1a663d)" : "var(--warn-ink, #a12c1d)";
+      restorePreviewEl.hidden = false;
+      showErr("");
+      showOk("");
+    });
+
+    btnRestoreCancel.addEventListener("click", () => {
+      pendingRestoreBundle = null;
+      restorePreviewEl.hidden = true;
+    });
+
+    btnRestoreConfirm.addEventListener("click", () => {
+      if (!pendingRestoreBundle || !pendingRestoreBundle.data) return;
+      const snapshot = {};
+      for (const [ak, storageKey] of Object.entries(KEY_MAP)) {
+        const prev = localStorage.getItem(storageKey);
+        if (prev !== null) {
+          snapshot[ak] = prev;
+          try { localStorage.setItem(`${storageKey}_pre_restore_bak`, prev); } catch {}
+        }
+      }
+      lastPreRestoreBackup = snapshot;
+
+      const appliedKeys = [];
+      const nowMs = Date.now();
+      for (const [ak, obj] of Object.entries(pendingRestoreBundle.data)) {
+        if (!KEY_MAP[ak] || hasForbiddenKeyRecursive(obj)) continue;
+        const ser = JSON.stringify(obj);
+        localStorage.setItem(KEY_MAP[ak], ser);
+        try { localStorage.setItem(`${KEY_MAP[ak]}_bak`, ser); } catch {}
+        setLocalTs(ak, nowMs);
+        appliedKeys.push(ak);
+        if (typeof onRemoteHandlers[ak] === "function") {
+          onRemoteHandlers[ak](obj);
+        }
+      }
+      pendingRestoreBundle = null;
+      restorePreviewEl.hidden = true;
+      btnRestoreUndo.hidden = false;
+      showOk(`Restored ${appliedKeys.join(", ")}. Previous data saved for Undo.`);
+      notifyUser(`Restored ${appliedKeys.length} modules from backup`);
+    });
+
+    btnRestoreUndo.addEventListener("click", () => {
+      if (!lastPreRestoreBackup) return;
+      const nowMs = Date.now();
+      for (const [ak, raw] of Object.entries(lastPreRestoreBackup)) {
+        if (!KEY_MAP[ak]) continue;
+        localStorage.setItem(KEY_MAP[ak], raw);
+        setLocalTs(ak, nowMs);
+        if (typeof onRemoteHandlers[ak] === "function") {
+          try { onRemoteHandlers[ak](JSON.parse(raw)); } catch {}
+        }
+      }
+      lastPreRestoreBackup = null;
+      btnRestoreUndo.hidden = true;
+      showOk("Undid last restore and recovered previous local state.");
     });
 
     dialog.querySelector("#btn-sync-close").addEventListener("click", () => dialog.close());

@@ -1,5 +1,12 @@
 .env
 *.bak
+backups/
+data/
+*.sqlite*
+*.db
+cloud_config.json
+__pycache__/
+*.pyc
 backend/target/
 .DS_Store
 Thumbs.db

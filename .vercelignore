@@ -1,4 +1,12 @@
 backend/
+local-backup/
+backups/
+data/
+*.sqlite*
+*.db
+cloud_config.json
+__pycache__/
+*.pyc
 docker-compose.yml
 Caddyfile
 render.yaml
