@@ -820,9 +820,29 @@
     gap: 10px;
   }
 
+  .brand-group {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .brand-group > div {
+    min-width: 0;
+    overflow: hidden;
+  }
+
   .header-actions {
+    flex-shrink: 0;
+    min-width: 0;
     flex-wrap: nowrap;
     gap: 5px;
+  }
+
+  .save-indicator {
+    white-space: nowrap;
+    flex-shrink: 0;
+    max-width: none;
+    line-height: 1.2;
   }
 
   .page-switch {
@@ -837,6 +857,7 @@
   .header-actions .btn {
     padding: 0 9px;
     font-size: 0.82rem;
+    white-space: nowrap;
   }
 
   .app-subtitle {
@@ -847,6 +868,77 @@
 
   .app-title {
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+/* Remove secondary Undo/Export/Import clutter from top bar (Ctrl+Z + Toast + Cloud Sync Backup handle these) */
+.header-actions #btn-undo,
+.header-actions #btn-export,
+.header-actions label.file-btn {
+  display: none !important;
+}
+
+/* Compact icon-only Goals button on laptops to give full breathing room to title & countdown */
+@media (min-width: 661px) and (max-width: 1480px) {
+  .header-actions #btn-settings {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    justify-content: center;
+    gap: 0;
+  }
+
+  .header-actions #btn-settings > span {
+    display: none;
+  }
+}
+
+@media (min-width: 661px) and (max-width: 1260px) {
+  .header-inner {
+    gap: 8px;
+  }
+
+  .app-subtitle {
+    display: none;
+  }
+
+  .app-title {
+    font-size: 0.96rem;
+  }
+
+  .save-indicator {
+    font-size: 0.72rem;
+  }
+
+  .page-link {
+    padding: 4px 8px;
+    font-size: 0.78rem;
+  }
+}
+
+@media (min-width: 661px) and (max-width: 1080px) {
+  .header-inner {
+    flex-wrap: wrap;
+    row-gap: 8px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+
+  .brand-group {
+    flex: 1 1 auto;
+  }
+
+  .page-switch {
+    order: 3;
+  }
+
+  .header-actions {
+    order: 4;
+    margin-left: auto;
+    flex-wrap: wrap;
+    justify-content: flex-end;
   }
 }
 
@@ -1115,9 +1207,21 @@
     flex-wrap: nowrap;
   }
 
+  .brand-group {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .brand-group > div {
+    min-width: 0;
+    overflow: hidden;
+  }
+
   .brand-mark {
     width: 30px;
     height: 30px;
+    flex-shrink: 0;
   }
 
   .app-title {
@@ -1125,6 +1229,27 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .nba-card {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 12px 14px;
+  }
+
+  .nba-card > div:first-child {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .nba-card > div:last-child {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    width: 100%;
   }
 
   .app-subtitle {
@@ -1290,7 +1415,7 @@
   }
 }
 
-@media (max-width: 1180px) {
+@media (max-width: 1380px) {
   .countdown-pill .cd-sec {
     display: none;
   }
