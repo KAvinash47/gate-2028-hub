@@ -47,7 +47,14 @@ Create an **untracked** file **outside the git repo** at:
 }
 ```
 
-Never commit `cloud_config.json` or put your key inside the repository. Run a one-time pull anytime:
+Never commit `cloud_config.json` or put your key inside the repository. Use the interactive wizard (hidden key prompt, user-only ACL) or remove it anytime:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\local-backup\setup_cloud_pull.ps1
+powershell -ExecutionPolicy Bypass -File .\local-backup\setup_cloud_pull.ps1 -Remove
+```
+
+Run a one-time pull anytime:
 
 ```powershell
 python .\local-backup\backup_server.py --pull-cloud

@@ -31,21 +31,27 @@
   ],
   "shortcuts": [
     {
-      "name": "Daily Tracker",
-      "short_name": "Tracker",
-      "url": "./tracker.html",
+      "name": "Start Timer",
+      "short_name": "Timer",
+      "url": "./tracker.html?action=focus",
       "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192" }]
     },
     {
-      "name": "Syllabus",
-      "short_name": "Syllabus",
-      "url": "./syllabus.html",
+      "name": "Add Mock FLT",
+      "short_name": "Add Mock",
+      "url": "./mocks.html?action=new",
       "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192" }]
     },
     {
-      "name": "Mock FLTs",
-      "short_name": "Mocks",
-      "url": "./mocks.html",
+      "name": "Formula Vault",
+      "short_name": "Formulas",
+      "url": "./syllabus.html?vault=1",
+      "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "Marks ROI",
+      "short_name": "ROI",
+      "url": "./tracker.html#roi-card",
       "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192" }]
     }
   ]

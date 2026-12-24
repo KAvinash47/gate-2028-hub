@@ -28,6 +28,15 @@
   const LOCAL_BACKUP_DEBOUNCE_MS = 1500;
   const LOCAL_BACKUP_COOLDOWN_MS = 60000;
   const BACKUP_FORMAT = "gate-2028-hub-backup-v1";
+  const LAST_BACKUP_OK_KEY = "gate_2028_last_backup_ok_ms";
+  const BACKUP_STALE_MS = 3 * 86400000;
+  const APP_LABELS = {
+    planner: "Roadmap",
+    tracker: "Tracker",
+    syllabus: "Syllabus",
+    mocks: "Mocks",
+  };
+  const HISTORY_FILTERS = ["all", "bundle", "planner", "tracker", "syllabus", "mocks"];
 
   let pushTimers = {};
   let retryTimers = {};
@@ -44,6 +53,15 @@
   };
   let lastPreRestoreBackup = null;
   let pendingRestoreBundle = null;
+  let historyFilter = "all";
+  let historyLoadedOnce = false;
+  let activeConflict = null;
+  let conflictQueue = [];
+  let openConflictResolver = null;
+  let refreshFreshnessUI = null;
+  let swUserApprovedReload = false;
+  let swReloading = false;
+  let swUpdateToastVisible = false;
   let authFailed = false;
   let deferredInstallPrompt = null;
   let onRemoteHandlers = {};
@@ -209,6 +227,7 @@
   }
 
   function notifyUser(message) {
+    if (swUpdateToastVisible) return;
     if (window.GateShared && typeof window.GateShared.showToast === "function") {
       window.GateShared.showToast(message);
       return;
@@ -219,6 +238,179 @@
     toast.textContent = message;
     toast.hidden = false;
     setTimeout(() => { toast.hidden = true; }, 3400);
+  }
+
+  function showUpdateToast(waitingWorker) {
+    if (!waitingWorker || swUpdateToastVisible) return;
+    const toast = document.getElementById("toast");
+    if (!toast) return;
+    swUpdateToastVisible = true;
+    toast.textContent = "";
+    toast.classList.add("has-action");
+
+    const msg = document.createElement("span");
+    msg.textContent = "New version available";
+    const reloadBtn = document.createElement("button");
+    reloadBtn.type = "button";
+    reloadBtn.className = "toast-action-btn";
+    reloadBtn.id = "btn-sw-reload";
+    reloadBtn.textContent = "Reload";
+    reloadBtn.addEventListener("click", () => {
+      swUserApprovedReload = true;
+      reloadBtn.disabled = true;
+      reloadBtn.textContent = "Updating...";
+      try {
+        waitingWorker.postMessage({ type: "SKIP_WAITING" });
+      } catch {
+        swUpdateToastVisible = false;
+        toast.hidden = true;
+      }
+    });
+
+    const laterBtn = document.createElement("button");
+    laterBtn.type = "button";
+    laterBtn.className = "toast-action-btn";
+    laterBtn.id = "btn-sw-later";
+    laterBtn.textContent = "Later";
+    laterBtn.addEventListener("click", () => {
+      swUpdateToastVisible = false;
+      toast.hidden = true;
+      toast.classList.remove("has-action");
+    });
+
+    toast.appendChild(msg);
+    toast.appendChild(reloadBtn);
+    toast.appendChild(laterBtn);
+    toast.hidden = false;
+  }
+
+  function escHtml(val) {
+    if (window.GateShared && typeof window.GateShared.escapeHtml === "function") {
+      return window.GateShared.escapeHtml(val);
+    }
+    return String(val ?? "").replace(/[&<>"']/g, (ch) => ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;",
+    }[ch]));
+  }
+
+  function formatBytes(n) {
+    const num = Number(n) || 0;
+    if (num < 1024) return `${num} B`;
+    return `${(num / 1024).toFixed(1)} KB`;
+  }
+
+  function formatDateTimeShort(val) {
+    if (!val) return "No timestamp";
+    const d = typeof val === "number" ? new Date(val) : new Date(val);
+    if (Number.isNaN(d.getTime()) || d.getTime() <= 0) return "No timestamp";
+    return d.toLocaleString([], {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }
+
+  function getLastBackupOkMs() {
+    try {
+      const n = Number(localStorage.getItem(LAST_BACKUP_OK_KEY) || 0);
+      return Number.isFinite(n) && n > 0 ? n : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  function recordBackupSuccess(tsMs = Date.now()) {
+    try {
+      const n = Number(tsMs);
+      if (Number.isFinite(n) && n > 0) {
+        localStorage.setItem(LAST_BACKUP_OK_KEY, String(Math.floor(n)));
+      }
+    } catch {
+      // ignore quota errors
+    }
+    if (typeof refreshFreshnessUI === "function") {
+      refreshFreshnessUI();
+    }
+  }
+
+  function hasAnyUserStudyData() {
+    try {
+      const pRaw = localStorage.getItem(KEY_MAP.planner);
+      if (pRaw) {
+        const p = JSON.parse(pRaw);
+        if (p && typeof p === "object") {
+          if (Array.isArray(p.months) && p.months.some((m) => m && Array.isArray(m.slots) && m.slots.some(Boolean))) return true;
+          if (Array.isArray(p.subjects) && p.subjects.some((s) => s && s.done)) return true;
+          if (p.assignments && typeof p.assignments === "object" && Object.keys(p.assignments).length > 0) return true;
+        }
+      }
+      const tRaw = localStorage.getItem(KEY_MAP.tracker);
+      if (tRaw) {
+        const t = JSON.parse(tRaw);
+        if (t && typeof t === "object") {
+          if (t.logs && typeof t.logs === "object" && Object.keys(t.logs).length > 0) return true;
+          if (t.days && typeof t.days === "object" && Object.keys(t.days).length > 0) return true;
+        }
+      }
+      const sRaw = localStorage.getItem(KEY_MAP.syllabus);
+      if (sRaw) {
+        const s = JSON.parse(sRaw);
+        if (s && Array.isArray(s.subjects)) {
+          for (const sub of s.subjects) {
+            if (!sub || !Array.isArray(sub.chapters)) continue;
+            if (sub.chapters.some((c) => c && (c.lec || c.notes || c.pyq || (Array.isArray(c.formulaNotes) && c.formulaNotes.length > 0)))) {
+              return true;
+            }
+          }
+        }
+      }
+      const mRaw = localStorage.getItem(KEY_MAP.mocks);
+      if (mRaw) {
+        const m = JSON.parse(mRaw);
+        if (m && Array.isArray(m.mocks) && m.mocks.length > 0) return true;
+      }
+    } catch {
+      // ignore parse errors
+    }
+    return false;
+  }
+
+  function getBackupFreshnessState() {
+    if (!hasAnyUserStudyData()) return { stale: false, label: "", title: "" };
+    const lastMs = getLastBackupOkMs();
+    if (!lastMs) return { stale: false, label: "", title: "" };
+    const now = new Date();
+    const lastDate = new Date(lastMs);
+    if (lastDate.toDateString() === now.toDateString()) {
+      return { stale: false, label: "", title: "" };
+    }
+    const ageMs = now.getTime() - lastMs;
+    if (ageMs <= BACKUP_STALE_MS) {
+      return { stale: false, label: "", title: "" };
+    }
+    const days = Math.floor(ageMs / 86400000);
+    return {
+      stale: true,
+      label: `Backup ${days}d ago`,
+      title: `Last verified backup was ${days} days ago (${formatDateTimeShort(lastMs)}). Download or run PC backup.`,
+    };
+  }
+
+  function downloadJsonFile(filename, dataObj) {
+    const blob = new Blob([JSON.stringify(dataObj, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   function getLocalTs(appKey) {
@@ -312,42 +504,48 @@
     const remoteTs = conflict ? Number(conflict.updatedAtMs) || 0 : 0;
     const storageKey = KEY_MAP[appKey];
 
+    // Always save local conflict backup FIRST — never lose a byte
+    let localCopy = payload;
     try {
       const prevLocal = localStorage.getItem(storageKey);
-      if (prevLocal) localStorage.setItem(`${storageKey}_conflict_bak`, prevLocal);
-      else if (payload && typeof payload === "object") {
+      if (prevLocal) {
+        localStorage.setItem(`${storageKey}_conflict_bak`, prevLocal);
+        if (!localCopy || typeof localCopy !== "object") {
+          localCopy = JSON.parse(prevLocal);
+        }
+      } else if (payload && typeof payload === "object") {
         localStorage.setItem(`${storageKey}_conflict_bak`, JSON.stringify(payload));
       }
     } catch {
       // ignore backup quota errors
     }
 
-    if (
+    const hasRemotePayload = Boolean(
       conflict &&
       conflict.payload &&
       typeof conflict.payload === "object" &&
       !Array.isArray(conflict.payload) &&
-      remoteTs >= localTs
-    ) {
-      const ser = JSON.stringify(conflict.payload);
-      localStorage.setItem(storageKey, ser);
-      localStorage.setItem(`${storageKey}_bak`, ser);
-      setLocalTs(appKey, remoteTs || Date.now());
-      delete pendingPayloads[appKey];
+      !hasForbiddenKeyRecursive(conflict.payload)
+    );
+
+    if (!hasRemotePayload || typeof openConflictResolver !== "function") {
       clearRetry(appKey);
-      if (typeof onRemoteHandlers[appKey] === "function") {
-        onRemoteHandlers[appKey](conflict.payload);
-      }
-      setStatus("Cloud synced", "ok");
-      notifyUser("Synced newer version from another device");
-      return true;
+      setStatus("Sync conflict — backup saved locally", "warn");
+      return false;
     }
 
-    if (!conflictRetried && remoteVer !== null) {
-      return pushNow(appKey, payload, true);
-    }
-
-    setStatus("Sync conflict — backup saved locally", "warn");
+    // Stop automatic retries until user explicitly chooses Keep Local or Keep Cloud
+    clearRetry(appKey);
+    setStatus("Sync conflict — review versions", "warn");
+    openConflictResolver({
+      appKey,
+      localPayload: localCopy && typeof localCopy === "object" ? localCopy : {},
+      localTs: Number(localTs) || getLocalTs(appKey) || Date.now(),
+      remotePayload: conflict.payload,
+      remoteTs,
+      remoteVer,
+      conflictRetried: Boolean(conflictRetried),
+    });
     return false;
   }
 
@@ -419,6 +617,7 @@
         await pullAndReconcile(appKey, false);
         return true;
       }
+      recordBackupSuccess();
       setStatus("Cloud synced", "ok");
       return true;
     } catch {
@@ -473,6 +672,60 @@
     return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJsonString(value[k])}`).join(",")}}`;
   }
 
+  function extractRawJsonField(rawText, fieldName) {
+    if (typeof rawText !== "string") return "";
+    const needle = `"${fieldName}"`;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    for (let i = 0; i < rawText.length; i++) {
+      const ch = rawText[i];
+      if (inStr) {
+        if (esc) { esc = false; continue; }
+        if (ch === "\\") { esc = true; continue; }
+        if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') {
+        if (depth === 1 && rawText.startsWith(needle, i)) {
+          let j = i + needle.length;
+          while (j < rawText.length && /\s/.test(rawText[j])) j++;
+          if (rawText[j] === ":") {
+            j++;
+            while (j < rawText.length && /\s/.test(rawText[j])) j++;
+            if (rawText[j] === "{") {
+              const start = j;
+              let d = 0;
+              let s = false;
+              let e = false;
+              for (; j < rawText.length; j++) {
+                const c = rawText[j];
+                if (s) {
+                  if (e) { e = false; continue; }
+                  if (c === "\\") { e = true; continue; }
+                  if (c === '"') s = false;
+                  continue;
+                }
+                if (c === '"') { s = true; continue; }
+                if (c === "{") d++;
+                else if (c === "}") {
+                  d--;
+                  if (d === 0) return rawText.slice(start, j + 1);
+                }
+              }
+            }
+            return "";
+          }
+        }
+        inStr = true;
+        continue;
+      }
+      if (ch === "{" || ch === "[") depth++;
+      else if (ch === "}" || ch === "]") depth--;
+    }
+    return "";
+  }
+
   async function sha256Hex(text) {
     try {
       if (!window.crypto || !window.crypto.subtle) return "";
@@ -504,17 +757,51 @@
   function summarizeAppKey(appKey, obj) {
     if (!obj || typeof obj !== "object") return "0 items";
     if (appKey === "planner") {
+      if (Array.isArray(obj.months)) {
+        const filled = obj.months.filter((m) => m && Array.isArray(m.slots) && m.slots.some(Boolean)).length;
+        const done = Array.isArray(obj.subjects) ? obj.subjects.filter((s) => s && s.done).length : 0;
+        return `${filled}/${obj.months.length} months filled · ${done} done`;
+      }
       const months = obj.assignments && typeof obj.assignments === "object" ? Object.keys(obj.assignments).length : 0;
       const done = Array.isArray(obj.completed) ? obj.completed.length : 0;
       return `${months} months · ${done} done`;
     }
     if (appKey === "tracker") {
-      const logs = Array.isArray(obj.logs) ? obj.logs.length : (obj.logs && typeof obj.logs === "object" ? Object.keys(obj.logs).length : 0);
+      if (obj.logs && typeof obj.logs === "object" && !Array.isArray(obj.logs)) {
+        let studyDays = 0;
+        let totalHrs = 0;
+        for (const entry of Object.values(obj.logs)) {
+          if (!entry || typeof entry !== "object") continue;
+          const sessHrs = Array.isArray(entry.sessions)
+            ? entry.sessions.reduce((a, s) => a + (Number(s && s.hours) || 0), 0)
+            : 0;
+          const manHrs = Number(entry.manualHours) || 0;
+          if (sessHrs > 0 || manHrs > 0 || entry.exempt) studyDays++;
+          totalHrs += sessHrs + manHrs;
+        }
+        return `${studyDays} study days · ${totalHrs.toFixed(1).replace(/\.0$/, "")}h logged`;
+      }
       const days = obj.days && typeof obj.days === "object" ? Object.keys(obj.days).length : 0;
+      const logs = Array.isArray(obj.logs) ? obj.logs.length : 0;
       const backlog = Array.isArray(obj.backlog) ? obj.backlog.length : 0;
       return `${days} days · ${logs} logs · ${backlog} backlog`;
     }
     if (appKey === "syllabus") {
+      if (Array.isArray(obj.subjects)) {
+        let chTotal = 0;
+        let chDone = 0;
+        let chStarted = 0;
+        for (const sub of obj.subjects) {
+          if (!sub || !Array.isArray(sub.chapters)) continue;
+          chTotal += sub.chapters.length;
+          for (const ch of sub.chapters) {
+            if (!ch || typeof ch !== "object") continue;
+            if (ch.lec && ch.notes && ch.pyq) chDone++;
+            if (ch.lec || ch.notes || ch.pyq) chStarted++;
+          }
+        }
+        return `${obj.subjects.length} subjects · ${chDone}/${chTotal} done (${chStarted} started)`;
+      }
       const subsObj = obj.subjects && typeof obj.subjects === "object" ? obj.subjects : obj;
       const subCount = Object.keys(subsObj).length;
       let chCount = 0;
@@ -526,7 +813,11 @@
     }
     if (appKey === "mocks") {
       const list = Array.isArray(obj.mocks) ? obj.mocks : (Array.isArray(obj.entries) ? obj.entries : []);
-      return `${list.length} mock tests`;
+      if (list.length > 0) {
+        const best = Math.max(...list.map((m) => Number(m && m.score) || 0));
+        return `${list.length} mock tests · best ${best.toFixed(1)}`;
+      }
+      return "0 mock tests";
     }
     return "object";
   }
@@ -600,6 +891,7 @@
         totalSnapshots: Number(data.totalSnapshots) || localBackupStatus.totalSnapshots,
         integrity: data.integrityOk === false ? "error" : "ok",
       };
+      if (data.ok) recordBackupSuccess();
       return data;
     } catch {
       localBackupOfflineUntil = Date.now() + LOCAL_BACKUP_COOLDOWN_MS;
@@ -1238,6 +1530,23 @@
                 <button id="btn-restore-cancel" class="btn btn-ghost sync-btn-sm" type="button">Cancel</button>
               </div>
             </div>
+            <details id="sync-history-details" class="sync-history-details">
+              <summary class="sync-history-summary">
+                <span class="sync-history-summary-left">Browse PC Snapshot History</span>
+                <span id="sync-history-count" class="sync-history-count"></span>
+              </summary>
+              <div class="sync-history-body">
+                <div class="sync-history-bar">
+                  <div id="sync-history-filters" class="sync-filter-pills" role="group" aria-label="Filter snapshots by app">
+                    ${HISTORY_FILTERS.map((k) => `<button type="button" class="sync-filter-pill${k === "all" ? " is-active" : ""}" data-history-filter="${k}" aria-pressed="${k === "all" ? "true" : "false"}">${k === "all" ? "All" : k}</button>`).join("")}
+                  </div>
+                  <button id="btn-history-refresh" class="btn btn-ghost sync-btn-sm" type="button">Refresh</button>
+                </div>
+                <div id="sync-history-list" class="sync-history-list" aria-live="polite">
+                  <div class="sync-history-empty">Expand to load snapshots from 127.0.0.1:8787.</div>
+                </div>
+              </div>
+            </details>
           </section>
         </div>
 
@@ -1248,6 +1557,7 @@
           <div class="sync-foot-group">
             <button id="btn-pwa-install" class="btn btn-secondary sync-btn-sm" type="button" hidden>Install on device</button>
             <button id="btn-sync-now" class="btn btn-ghost sync-btn-sm" type="button">Sync now</button>
+            <span id="sync-freshness-badge" class="sync-pill is-amber" hidden></span>
           </div>
           <div class="sync-foot-group">
             <button class="btn btn-ghost sync-btn-sm" type="button" id="btn-sync-cancel">Cancel</button>
@@ -1257,6 +1567,51 @@
       </form>
     `;
     document.body.appendChild(dialog);
+
+    // Visual 409 Conflict Resolver Modal (single shared instance)
+    const conflictDialog = document.createElement("dialog");
+    conflictDialog.id = "modal-sync-conflict";
+    conflictDialog.className = "modal";
+    conflictDialog.setAttribute("aria-labelledby", "modal-conflict-title");
+    conflictDialog.innerHTML = `
+      <div class="modal-inner">
+        <div class="modal-head">
+          <h3 id="modal-conflict-title" class="modal-title">Sync conflict detected</h3>
+          <button class="icon-btn" type="button" id="btn-conflict-close" aria-label="Close">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+          </button>
+        </div>
+        <p class="modal-desc">Your <strong id="conflict-app-label">data</strong> changed on both this device and the cloud. A safety backup of your local copy was saved automatically before showing this dialog.</p>
+        <div class="conflict-grid">
+          <div class="conflict-card is-local">
+            <div class="conflict-card-head">
+              <span class="conflict-card-title">Local version</span>
+              <span class="sync-pill is-amber">This device</span>
+            </div>
+            <p id="conflict-local-summary" class="conflict-summary"></p>
+            <p id="conflict-local-time" class="conflict-time"></p>
+          </div>
+          <div class="conflict-card is-cloud">
+            <div class="conflict-card-head">
+              <span class="conflict-card-title">Cloud version</span>
+              <span id="conflict-cloud-ver" class="sync-pill">Server</span>
+            </div>
+            <p id="conflict-cloud-summary" class="conflict-summary"></p>
+            <p id="conflict-cloud-time" class="conflict-time"></p>
+          </div>
+        </div>
+        <p id="conflict-feedback" class="sync-ok" role="status" hidden></p>
+        <div class="conflict-actions">
+          <div class="conflict-primary-row">
+            <button id="btn-conflict-keep-local" class="btn btn-primary" type="button">Keep Local (overwrite cloud)</button>
+            <button id="btn-conflict-keep-cloud" class="btn btn-secondary" type="button">Keep Cloud (use server)</button>
+          </div>
+          <button id="btn-conflict-download" class="btn btn-ghost" type="button">Download Local Backup First (.json)</button>
+        </div>
+        <p class="conflict-note">Closing without choosing keeps your local version safely and pauses auto-retry.</p>
+      </div>
+    `;
+    document.body.appendChild(conflictDialog);
 
     const errEl = dialog.querySelector("#sync-form-error");
     const okEl = dialog.querySelector("#sync-form-ok");
@@ -1302,6 +1657,385 @@
     const restoreChecksumEl = dialog.querySelector("#sync-restore-checksum");
     const btnRestoreConfirm = dialog.querySelector("#btn-restore-confirm");
     const btnRestoreCancel = dialog.querySelector("#btn-restore-cancel");
+    const freshnessBadge = dialog.querySelector("#sync-freshness-badge");
+    const historyDetails = dialog.querySelector("#sync-history-details");
+    const historyCountEl = dialog.querySelector("#sync-history-count");
+    const historyListEl = dialog.querySelector("#sync-history-list");
+    const historyFiltersEl = dialog.querySelector("#sync-history-filters");
+    const btnHistoryRefresh = dialog.querySelector("#btn-history-refresh");
+
+    // Conflict modal elements
+    const conflictAppLabel = conflictDialog.querySelector("#conflict-app-label");
+    const conflictLocalSummary = conflictDialog.querySelector("#conflict-local-summary");
+    const conflictLocalTime = conflictDialog.querySelector("#conflict-local-time");
+    const conflictCloudVer = conflictDialog.querySelector("#conflict-cloud-ver");
+    const conflictCloudSummary = conflictDialog.querySelector("#conflict-cloud-summary");
+    const conflictCloudTime = conflictDialog.querySelector("#conflict-cloud-time");
+    const conflictFeedback = conflictDialog.querySelector("#conflict-feedback");
+    const btnConflictKeepLocal = conflictDialog.querySelector("#btn-conflict-keep-local");
+    const btnConflictKeepCloud = conflictDialog.querySelector("#btn-conflict-keep-cloud");
+    const btnConflictDownload = conflictDialog.querySelector("#btn-conflict-download");
+    const btnConflictClose = conflictDialog.querySelector("#btn-conflict-close");
+
+    function updateFreshnessDisplay() {
+      const info = getBackupFreshnessState();
+      if (freshnessBadge) {
+        freshnessBadge.hidden = !info.stale;
+        freshnessBadge.textContent = info.label;
+        freshnessBadge.title = info.title;
+      }
+      const pill = document.getElementById("save-indicator");
+      if (pill) {
+        pill.classList.toggle("has-backup-stale", info.stale);
+        pill.title = info.stale
+          ? `${info.title} — Click to configure cloud sync or PC backup`
+          : "Click to configure cloud sync, Google Sign-In, reminders, or PC backup";
+      }
+    }
+    refreshFreshnessUI = updateFreshnessDisplay;
+    updateFreshnessDisplay();
+
+    function renderSnapshotHistoryEmpty(msg) {
+      historyListEl.textContent = "";
+      const empty = document.createElement("div");
+      empty.className = "sync-history-empty";
+      empty.textContent = msg;
+      historyListEl.appendChild(empty);
+    }
+
+    async function loadSnapshotHistory(filterKey = historyFilter) {
+      historyFilter = HISTORY_FILTERS.includes(filterKey) ? filterKey : "all";
+      historyFiltersEl.querySelectorAll("[data-history-filter]").forEach((btn) => {
+        const active = btn.dataset.historyFilter === historyFilter;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+
+      renderSnapshotHistoryEmpty("Loading snapshots from 127.0.0.1:8787...");
+      const qs = historyFilter !== "all"
+        ? `limit=50&appKey=${encodeURIComponent(historyFilter)}`
+        : "limit=50";
+
+      try {
+        // Strictly read-only, omit credentials, NEVER send auth keys to localhost
+        const res = await fetchWithTimeout(
+          `${LOCAL_BACKUP_BASE}/api/backup/list?${qs}`,
+          { method: "GET", credentials: "omit", cache: "no-store" },
+          LOCAL_BACKUP_TIMEOUT_MS
+        );
+        if (!res.ok) {
+          historyCountEl.textContent = "";
+          renderSnapshotHistoryEmpty(`Could not load snapshot list (HTTP ${res.status}).`);
+          return;
+        }
+        const data = await res.json();
+        if (!data || !data.ok || !Array.isArray(data.snapshots)) {
+          historyCountEl.textContent = "";
+          renderSnapshotHistoryEmpty("Unexpected response from local backup server.");
+          return;
+        }
+        historyLoadedOnce = true;
+        localBackupOfflineUntil = 0;
+        const rows = data.snapshots;
+        historyCountEl.textContent = `${rows.length} shown`;
+
+        if (!rows.length) {
+          renderSnapshotHistoryEmpty(
+            historyFilter === "all"
+              ? "No snapshots saved yet. Click Backup All (PC) to create one."
+              : `No "${historyFilter}" snapshots found.`
+          );
+          return;
+        }
+
+        historyListEl.textContent = "";
+        for (const snap of rows) {
+          if (!snap || typeof snap !== "object") continue;
+          const snapId = String(snap.id ?? "");
+          if (!/^\d{1,12}$/.test(snapId)) continue;
+          const rawKey = typeof snap.appKey === "string" ? snap.appKey : "unknown";
+          const rawSrc = typeof snap.source === "string" ? snap.source.toLowerCase() : "manual";
+          const safeSrc = (rawSrc === "browser" || rawSrc === "cloud" || rawSrc === "manual") ? rawSrc : "manual";
+          const shaStr = typeof snap.sha256 === "string" && /^[0-9a-f]{8,64}$/i.test(snap.sha256)
+            ? `sha256:${snap.sha256.slice(0, 8)}…`
+            : "sha256:n/a";
+
+          const rowEl = document.createElement("div");
+          rowEl.className = "sync-history-row";
+
+          const meta = document.createElement("div");
+          meta.className = "sync-history-meta";
+
+          const keyEl = document.createElement("span");
+          keyEl.className = "sync-history-key";
+          keyEl.textContent = rawKey;
+
+          const srcEl = document.createElement("span");
+          srcEl.className = `sync-history-src src-${safeSrc}`;
+          srcEl.textContent = safeSrc;
+
+          const timeEl = document.createElement("span");
+          timeEl.className = "sync-history-time";
+          timeEl.textContent = formatDateTimeShort(snap.savedAt);
+
+          const sizeEl = document.createElement("span");
+          sizeEl.className = "sync-history-size";
+          sizeEl.textContent = formatBytes(snap.bytes);
+
+          const shaEl = document.createElement("span");
+          shaEl.className = "sync-history-sha";
+          shaEl.title = typeof snap.sha256 === "string" ? snap.sha256 : "";
+          shaEl.textContent = shaStr;
+
+          meta.appendChild(keyEl);
+          meta.appendChild(srcEl);
+          meta.appendChild(timeEl);
+          meta.appendChild(sizeEl);
+          meta.appendChild(shaEl);
+
+          const restoreBtn = document.createElement("button");
+          restoreBtn.type = "button";
+          restoreBtn.className = "btn btn-secondary sync-btn-sm";
+          restoreBtn.dataset.restoreSnapId = snapId;
+          restoreBtn.textContent = "Restore";
+
+          rowEl.appendChild(meta);
+          rowEl.appendChild(restoreBtn);
+          historyListEl.appendChild(rowEl);
+        }
+      } catch {
+        historyCountEl.textContent = "offline";
+        renderSnapshotHistoryEmpty("PC backup server offline on 127.0.0.1:8787. Start local-backup/start_backup.cmd to browse history.");
+      }
+    }
+
+    async function previewSnapshotRestore(snapId) {
+      if (!/^\d{1,12}$/.test(String(snapId))) {
+        showErr("Invalid snapshot id.");
+        return;
+      }
+      try {
+        showErr("");
+        const res = await fetchWithTimeout(
+          `${LOCAL_BACKUP_BASE}/api/backup/restore?id=${encodeURIComponent(String(snapId))}`,
+          { method: "GET", credentials: "omit", cache: "no-store" },
+          LOCAL_BACKUP_TIMEOUT_MS
+        );
+        const rawText = await res.text().catch(() => "");
+        let data = null;
+        try { data = rawText ? JSON.parse(rawText) : null; } catch { data = null; }
+        if (!res.ok || !data || !data.ok) {
+          showErr((data && data.error) || `Could not fetch snapshot #${snapId} (HTTP ${res.status}).`);
+          return;
+        }
+        if (hasForbiddenKeyRecursive(data)) {
+          showErr("Rejected snapshot containing unsafe keys (__proto__, constructor, or prototype).");
+          return;
+        }
+        if (!data.payload || typeof data.payload !== "object" || Array.isArray(data.payload)) {
+          showErr("Snapshot payload is invalid.");
+          return;
+        }
+
+        const appKey = typeof data.appKey === "string" ? data.appKey : "";
+        let cleanData = {};
+        if (appKey === "bundle") {
+          const inner = (data.payload.data && typeof data.payload.data === "object" && !Array.isArray(data.payload.data))
+            ? data.payload.data
+            : data.payload;
+          for (const ak of Object.keys(KEY_MAP)) {
+            if (inner[ak] && typeof inner[ak] === "object" && !Array.isArray(inner[ak])) {
+              cleanData[ak] = inner[ak];
+            }
+          }
+        } else if (KEY_MAP[appKey]) {
+          cleanData[appKey] = data.payload;
+        } else {
+          showErr(`Snapshot appKey "${appKey}" is not recognized.`);
+          return;
+        }
+
+        if (!Object.keys(cleanData).length) {
+          showErr("No restorable study data found in this snapshot.");
+          return;
+        }
+
+        let checksumMsg = "No SHA-256 digest included.";
+        let checksumOk = true;
+        if (typeof data.sha256 === "string" && /^[0-9a-f]{64}$/i.test(data.sha256)) {
+          const expected = data.sha256.toLowerCase();
+          const computedCanon = await sha256Hex(canonicalJsonString(data.payload));
+          let matched = Boolean(computedCanon && computedCanon === expected);
+          if (!matched) {
+            const rawSlice = extractRawJsonField(rawText, "payload");
+            if (rawSlice) {
+              const computedRaw = await sha256Hex(rawSlice);
+              if (computedRaw && computedRaw === expected) matched = true;
+            }
+          }
+          if (matched) {
+            checksumMsg = `SHA-256 verified (sha256:${expected.slice(0, 8)}…) · ${formatDateTimeShort(data.savedAt)}`;
+          } else if (computedCanon) {
+            checksumOk = false;
+            checksumMsg = `WARNING: SHA-256 mismatch against server digest (expected ${expected.slice(0, 8)}…).`;
+          } else {
+            checksumMsg = `Server SHA-256: ${expected.slice(0, 8)}… (WebCrypto unavailable to re-verify)`;
+          }
+        }
+
+        pendingRestoreBundle = {
+          data: cleanData,
+          checksumOk,
+          filename: `PC Snapshot #${snapId} (${appKey})`,
+        };
+        restoreHeadingEl.textContent = `Preview restore: PC Snapshot #${snapId} (${appKey})`;
+        restoreListEl.textContent = "";
+        for (const ak of Object.keys(cleanData)) {
+          const li = document.createElement("li");
+          li.textContent = `${APP_LABELS[ak] || ak}: ${summarizeAppKey(ak, cleanData[ak])}`;
+          restoreListEl.appendChild(li);
+        }
+        restoreChecksumEl.textContent = checksumMsg;
+        restoreChecksumEl.style.color = checksumOk ? "var(--done-ink, #1a663d)" : "var(--warn-ink, #a12c1d)";
+        restorePreviewEl.hidden = false;
+        restorePreviewEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        showOk("");
+      } catch {
+        showErr("PC backup server offline on 127.0.0.1:8787 while loading snapshot.");
+      }
+    }
+
+    function showNextConflict() {
+      if (activeConflict || conflictQueue.length === 0) return;
+      const entry = conflictQueue.shift();
+      activeConflict = entry;
+      const label = APP_LABELS[entry.appKey] || entry.appKey;
+      conflictAppLabel.textContent = label;
+      conflictLocalSummary.textContent = summarizeAppKey(entry.appKey, entry.localPayload);
+      conflictLocalTime.textContent = `Updated: ${formatDateTimeShort(entry.localTs)}`;
+      conflictCloudVer.textContent = entry.remoteVer !== null ? `v${entry.remoteVer}` : "Server";
+      conflictCloudSummary.textContent = summarizeAppKey(entry.appKey, entry.remotePayload);
+      conflictCloudTime.textContent = `Updated: ${formatDateTimeShort(entry.remoteTs)}`;
+      conflictFeedback.hidden = true;
+      conflictFeedback.textContent = "";
+      if (!conflictDialog.open) {
+        conflictDialog.showModal();
+      }
+    }
+
+    openConflictResolver = (entry) => {
+      if (activeConflict && activeConflict.appKey === entry.appKey) {
+        // Update in place instead of stacking duplicate modal
+        activeConflict = entry;
+        conflictLocalSummary.textContent = summarizeAppKey(entry.appKey, entry.localPayload);
+        conflictLocalTime.textContent = `Updated: ${formatDateTimeShort(entry.localTs)}`;
+        conflictCloudVer.textContent = entry.remoteVer !== null ? `v${entry.remoteVer}` : "Server";
+        conflictCloudSummary.textContent = summarizeAppKey(entry.appKey, entry.remotePayload);
+        conflictCloudTime.textContent = `Updated: ${formatDateTimeShort(entry.remoteTs)}`;
+        return;
+      }
+      const existingIdx = conflictQueue.findIndex((c) => c.appKey === entry.appKey);
+      if (existingIdx >= 0) {
+        conflictQueue[existingIdx] = entry;
+      } else {
+        conflictQueue.push(entry);
+      }
+      showNextConflict();
+    };
+
+    function finishActiveConflict() {
+      const done = activeConflict;
+      activeConflict = null;
+      if (conflictDialog.open) conflictDialog.close();
+      if (conflictQueue.length > 0) {
+        setTimeout(showNextConflict, 40);
+      }
+      return done;
+    }
+
+    btnConflictDownload.addEventListener("click", async () => {
+      if (!activeConflict) return;
+      const { appKey, localPayload } = activeConflict;
+      const dataMap = { [appKey]: localPayload };
+      const sha256 = await sha256Hex(canonicalJsonString(dataMap));
+      const dateStr = new Date().toISOString().slice(0, 10);
+      downloadJsonFile(`gate-2028-${appKey}-local-conflict-${dateStr}.json`, {
+        format: BACKUP_FORMAT,
+        exportedAt: new Date().toISOString(),
+        source: "conflict-safety",
+        sha256,
+        data: dataMap,
+      });
+      conflictFeedback.textContent = "Local safety backup downloaded. Now pick Keep Local or Keep Cloud.";
+      conflictFeedback.hidden = false;
+    });
+
+    btnConflictKeepLocal.addEventListener("click", async () => {
+      const c = finishActiveConflict();
+      if (!c) return;
+      if (c.remoteVer !== null) setVersion(c.appKey, c.remoteVer);
+      pendingPayloads[c.appKey] = c.localPayload;
+      const ok = await pushNow(c.appKey, c.localPayload, true);
+      if (ok) {
+        notifyUser(`Kept local version of ${APP_LABELS[c.appKey] || c.appKey}`);
+      }
+    });
+
+    btnConflictKeepCloud.addEventListener("click", () => {
+      const c = finishActiveConflict();
+      if (!c) return;
+      const storageKey = KEY_MAP[c.appKey];
+      if (!storageKey || hasForbiddenKeyRecursive(c.remotePayload)) {
+        setStatus("Sync conflict — backup saved locally", "warn");
+        return;
+      }
+      const ser = JSON.stringify(c.remotePayload);
+      localStorage.setItem(storageKey, ser);
+      try { localStorage.setItem(`${storageKey}_bak`, ser); } catch {}
+      setLocalTs(c.appKey, c.remoteTs || Date.now());
+      delete pendingPayloads[c.appKey];
+      clearRetry(c.appKey);
+      if (typeof onRemoteHandlers[c.appKey] === "function") {
+        onRemoteHandlers[c.appKey](c.remotePayload);
+      }
+      setStatus("Cloud synced", "ok");
+      notifyUser(`Using cloud version of ${APP_LABELS[c.appKey] || c.appKey}`);
+    });
+
+    const dismissConflictSafely = () => {
+      const c = finishActiveConflict();
+      if (!c) return;
+      clearRetry(c.appKey);
+      setStatus("Sync conflict — backup saved locally", "warn");
+    };
+
+    btnConflictClose.addEventListener("click", dismissConflictSafely);
+    conflictDialog.addEventListener("cancel", (e) => {
+      e.preventDefault();
+      dismissConflictSafely();
+    });
+
+    historyDetails.addEventListener("toggle", () => {
+      if (historyDetails.open) {
+        loadSnapshotHistory(historyFilter);
+      }
+    });
+
+    historyFiltersEl.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-history-filter]");
+      if (!btn) return;
+      loadSnapshotHistory(btn.dataset.historyFilter || "all");
+    });
+
+    btnHistoryRefresh.addEventListener("click", () => {
+      loadSnapshotHistory(historyFilter);
+    });
+
+    historyListEl.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-restore-snap-id]");
+      if (!btn) return;
+      previewSnapshotRestore(btn.dataset.restoreSnapId);
+    });
 
     function renderLocalBackupSection() {
       localEnabledToggle.checked = isLocalBackupEnabled();
@@ -1512,8 +2246,10 @@
         document.getElementById("btn-pwa-install").hidden = !deferredInstallPrompt;
         pendingRestoreBundle = null;
         restorePreviewEl.hidden = true;
+        historyDetails.open = false;
         showErr("");
         showOk("");
+        updateFreshnessDisplay();
         renderGoogleSection();
         renderPushSection();
         renderLocalBackupSection();
@@ -1733,6 +2469,9 @@
       if (res && res.ok) {
         const shortSha = typeof res.sha256 === "string" ? res.sha256.slice(0, 10) : "verified";
         showOk(`Backed up all ${Object.keys(bundle.data).length} modules to PC (SHA-256 ${shortSha}…).`);
+        if (historyDetails.open || historyLoadedOnce) {
+          loadSnapshotHistory(historyFilter);
+        }
       } else if (res && res.offline) {
         showErr("PC backup server offline on 127.0.0.1:8787. Start local-backup/start_backup.cmd or use Download Full Backup (.json).");
       } else {
@@ -1743,15 +2482,8 @@
     btnDownloadFull.addEventListener("click", async () => {
       const bundle = await buildVerifiedBundleObject();
       const dateStr = new Date().toISOString().slice(0, 10);
-      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `gate-2028-full-backup-${dateStr}.json`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      downloadJsonFile(`gate-2028-full-backup-${dateStr}.json`, bundle);
+      recordBackupSuccess();
       const shortSha = bundle.sha256 ? bundle.sha256.slice(0, 10) : "ready";
       showOk(`Downloaded full backup (${Object.keys(bundle.data).length} modules · SHA-256 ${shortSha}…).`);
     });
@@ -1938,10 +2670,30 @@
 
   window.addEventListener("pagehide", flush);
 
-  // Register Service Worker for offline PWA install + Web Push
+  // Register Service Worker for offline PWA install, safe updates + Web Push
   if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (swUserApprovedReload && !swReloading) {
+        swReloading = true;
+        window.location.reload();
+      }
+    });
     window.addEventListener("load", () => {
-      navigator.serviceWorker.register("./sw.js").catch(() => {
+      navigator.serviceWorker.register("./sw.js").then((reg) => {
+        if (!reg) return;
+        if (reg.waiting && navigator.serviceWorker.controller) {
+          showUpdateToast(reg.waiting);
+        }
+        reg.addEventListener("updatefound", () => {
+          const installing = reg.installing;
+          if (!installing) return;
+          installing.addEventListener("statechange", () => {
+            if (installing.state === "installed" && navigator.serviceWorker.controller) {
+              showUpdateToast(installing);
+            }
+          });
+        });
+      }).catch(() => {
         // Keep silent in local dev if blocked
       });
     });

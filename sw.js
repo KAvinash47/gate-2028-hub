@@ -1,5 +1,5 @@
 /* GATE 2028 Hub Service Worker — Offline-First App Shell + Web Push Reminders */
-const CACHE_NAME = "gate-2028-hub-v7";
+const CACHE_NAME = "gate-2028-hub-v8";
 const CORE_ASSETS = [
   "./",
   "./index.html",
@@ -37,8 +37,14 @@ function resolveSafeAppUrl(rawUrl) {
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(CORE_ASSETS)).then(() => self.skipWaiting())
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(CORE_ASSETS))
   );
+});
+
+self.addEventListener("message", (event) => {
+  if (event.data && event.data.type === "SKIP_WAITING") {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener("activate", (event) => {

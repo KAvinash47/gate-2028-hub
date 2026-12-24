@@ -1971,7 +1971,16 @@
   if (qp.get("open") === "review" && els.btnWeeklyReview) {
     els.btnWeeklyReview.click();
     if (window.history && window.history.replaceState) {
-      window.history.replaceState({}, document.title, location.pathname);
+      window.history.replaceState({}, document.title, location.pathname + location.hash);
+    }
+  } else if (qp.get("action") === "focus" && els.btnTimerToggle) {
+    const panel = els.btnTimerToggle.closest(".timer-panel") || els.btnTimerToggle;
+    setTimeout(() => {
+      panel.scrollIntoView({ behavior: "smooth", block: "center" });
+      els.btnTimerToggle.focus({ preventScroll: true });
+    }, 60);
+    if (window.history && window.history.replaceState) {
+      window.history.replaceState({}, document.title, location.pathname + location.hash);
     }
   }
   setInterval(() => {

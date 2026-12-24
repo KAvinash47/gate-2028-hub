@@ -1157,4 +1157,13 @@
     : { push: () => {}, showUndoToast: showToast };
 
   render();
+
+  // Lightweight PWA shortcut: ./mocks.html?action=new opens Add Mock modal cleanly
+  const qp = new URLSearchParams(location.search);
+  if (qp.get("action") === "new") {
+    openMockModal(null);
+    if (window.history && window.history.replaceState) {
+      window.history.replaceState({}, document.title, location.pathname + location.hash);
+    }
+  }
 })();
