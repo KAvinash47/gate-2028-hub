@@ -1,5 +1,5 @@
 /* GATE 2028 Hub Service Worker — Offline-First App Shell + Web Push Reminders */
-const CACHE_NAME = "gate-2028-hub-v18";
+const CACHE_NAME = "gate-2028-hub-v19";
 const CORE_ASSETS = [
   "./",
   "./index.html",
@@ -55,6 +55,30 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+function isSafeCacheableResponse(req, res, isDoc) {
+  if (!res || !res.ok || res.redirected) return false;
+  if (res.type && res.type !== "basic" && res.type !== "default") return false;
+  if (res.url) {
+    try {
+      if (new URL(res.url).origin !== self.location.origin) return false;
+    } catch {
+      return false;
+    }
+  }
+  const ct = (res.headers.get("content-type") || "").toLowerCase();
+  if (isDoc) {
+    return ct.includes("text/html");
+  }
+  // Never let a captive-portal HTML login page poison JS/CSS/JSON/image assets
+  if (ct.includes("text/html")) return false;
+  const pathname = new URL(req.url).pathname.toLowerCase();
+  if (pathname.endsWith(".js") && ct && !ct.includes("javascript") && !ct.includes("ecmascript")) return false;
+  if (pathname.endsWith(".css") && ct && !ct.includes("text/css")) return false;
+  if (pathname.endsWith(".json") && ct && !ct.includes("json")) return false;
+  if (pathname.endsWith(".png") && ct && !ct.includes("image/png")) return false;
+  return true;
+}
+
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return;
@@ -63,13 +87,21 @@ self.addEventListener("fetch", (event) => {
   // Never cache cross-origin calls or live API responses — always hit network
   if (url.origin !== self.location.origin || url.pathname.startsWith("/api/")) return;
 
-  // Network-first for HTML so updates ship immediately; fallback to cache offline
+  // Network-first for HTML so updates ship immediately; fallback to cache offline/5xx
   if (req.mode === "navigate" || req.destination === "document") {
     event.respondWith(
       fetch(req)
         .then((res) => {
-          const clone = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(req, clone));
+          if (isSafeCacheableResponse(req, res, true)) {
+            const clone = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, clone));
+            return res;
+          }
+          if (!res.ok) {
+            return caches.match(req)
+              .then((r) => r || caches.match("./index.html"))
+              .then((cached) => cached || res);
+          }
           return res;
         })
         .catch(() => caches.match(req).then((r) => r || caches.match("./index.html")))
@@ -83,11 +115,12 @@ self.addEventListener("fetch", (event) => {
       caches.match(req).then((cached) => {
         const net = fetch(req)
           .then((res) => {
-            if (res && res.ok) {
+            if (isSafeCacheableResponse(req, res, false)) {
               const clone = res.clone();
               caches.open(CACHE_NAME).then((cache) => cache.put(req, clone));
+              return res;
             }
-            return res;
+            return cached || res;
           })
           .catch(() => cached);
         return cached || net;

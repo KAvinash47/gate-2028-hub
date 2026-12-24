@@ -852,15 +852,67 @@
     setTimeout(() => els.mockName.focus(), 0);
   }
 
+  function cleanupSyllabusLinksForMock(removedMock) {
+    if (!removedMock || !removedMock.id) return 0;
+    const sylWrap = readSyllabusSafe();
+    if (!sylWrap) return 0;
+    const syl = sylWrap.parsed;
+    const tk = todayKey();
+    let cleaned = 0;
+
+    for (const s of syl.subjects) {
+      if (!s || !Array.isArray(s.chapters)) continue;
+      for (const ch of s.chapters) {
+        if (!ch || !Array.isArray(ch.linkedMockIds)) continue;
+        const idx = ch.linkedMockIds.indexOf(removedMock.id);
+        if (idx === -1) continue;
+        ch.linkedMockIds = ch.linkedMockIds.filter((mid) => mid !== removedMock.id);
+        if (typeof ch.mockMistakeCount === "number" && ch.mockMistakeCount > 0) {
+          ch.mockMistakeCount = Math.max(0, ch.mockMistakeCount - 1);
+        }
+        const hasDueSrs = Boolean(
+          ch.srs && typeof ch.srs === "object" && !Array.isArray(ch.srs)
+          && typeof ch.srs.nextReview === "string" && ch.srs.nextReview && ch.srs.nextReview <= tk
+        );
+        if (ch.linkedMockIds.length === 0 && !hasDueSrs) {
+          ch.needsReview = false;
+        }
+        cleaned++;
+      }
+    }
+
+    if (cleaned > 0) {
+      try {
+        const ser = JSON.stringify(syl);
+        localStorage.setItem(SYLLABUS_KEY, ser);
+        localStorage.setItem(SYLLABUS_BACKUP_KEY, ser);
+      } catch {
+        // storage quota fallback
+      }
+      if (window.GateSync && typeof window.GateSync.push === "function") {
+        window.GateSync.push("syllabus", syl);
+      }
+    }
+    return cleaned;
+  }
+
   function deleteMockById(id) {
     const idx = state.mocks.findIndex((m) => m.id === id);
     if (idx === -1) return;
     const removed = state.mocks[idx];
+    const sylBeforeWrap = readSyllabusSafe();
+    pendingSyllabusUndoSnap = sylBeforeWrap ? sylBeforeWrap.raw : null;
     undoMgr.push(`Delete ${removed.name}`);
+    pendingSyllabusUndoSnap = null;
     state.mocks.splice(idx, 1);
+    const cleaned = cleanupSyllabusLinksForMock(removed);
     saveState();
     render();
-    undoMgr.showUndoToast(`Deleted ${removed.name}.`);
+    undoMgr.showUndoToast(
+      cleaned > 0
+        ? `Deleted ${removed.name} & cleaned ${cleaned} Syllabus link(s).`
+        : `Deleted ${removed.name}.`
+    );
   }
 
   // Events

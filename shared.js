@@ -1128,6 +1128,46 @@
       }
     }
 
+    function syncProctorForMiniPill(isPausing, timerObj) {
+      let enabled = false;
+      let notebookMode = false;
+      try {
+        enabled = localStorage.getItem("gate_2028_proctor_enabled_v1") === "1";
+        notebookMode = localStorage.getItem("gate_2028_proctor_notebook_v1") === "1";
+      } catch {
+        return;
+      }
+      if (!enabled) return;
+      const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+      const timerId = ctrl ? setTimeout(() => ctrl.abort(), 1800) : null;
+      const url = isPausing
+        ? "http://127.0.0.1:8789/api/proctor/stop"
+        : "http://127.0.0.1:8789/api/proctor/start";
+      const body = isPausing
+        ? {}
+        : {
+            subject: String((timerObj && timerObj.subject) || "").slice(0, 80),
+            chapter: String((timerObj && timerObj.chapter) || "").slice(0, 120),
+            notebookMode,
+          };
+      try {
+        fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          credentials: "omit",
+          cache: "no-store",
+          signal: ctrl ? ctrl.signal : undefined,
+        })
+          .catch(() => {})
+          .finally(() => {
+            if (timerId) clearTimeout(timerId);
+          });
+      } catch {
+        if (timerId) clearTimeout(timerId);
+      }
+    }
+
     toggleBtn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -1135,8 +1175,17 @@
       if (!tracker || !tracker.timer) return;
       const t = tracker.timer;
       const now = Date.now();
+      let pausing = false;
+      if (!Array.isArray(t.segments)) t.segments = [];
       if (t.running) {
+        pausing = true;
         const startedAt = Number.isFinite(Number(t.startedAt)) ? Number(t.startedAt) : now;
+        const maxSplitMs = 16 * 3600 * 1000;
+        const clampedStart = (now - startedAt > maxSplitMs) ? (now - maxSplitMs) : startedAt;
+        if (now > clampedStart) {
+          t.segments.push({ startMs: clampedStart, endMs: now });
+          if (t.segments.length > 200) t.segments = t.segments.slice(-200);
+        }
         t.accumulatedMs = Math.max(0, Number(t.accumulatedMs) || 0) + Math.max(0, now - startedAt);
         t.startedAt = null;
         t.running = false;
@@ -1155,6 +1204,7 @@
       } catch {
         // ignore storage errors
       }
+      syncProctorForMiniPill(pausing, t);
       updatePill();
     });
 

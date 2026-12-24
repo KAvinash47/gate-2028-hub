@@ -790,5 +790,251 @@ class DesktopNotifierTests(unittest.TestCase):
             self.assertFalse(loaded.popup_sound)
 
 
+class HardeningRegressionTests(unittest.TestCase):
+    def test_broad_allow_keywords_rejected_http_400(self) -> None:
+        cfg = ProctorConfig()
+        win = FakeWindowProvider(WindowSnapshot("chrome", "Some Tab"))
+        pres = FakePresence(available=False, present=None)
+        clf = OllamaClassifier(cfg, screenshot_fn=lambda w, q: None)
+        engine = ProctorEngine(cfg, win, pres, clf)
+        httpd = create_server(engine, host="127.0.0.1", port=0)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            for bad_kw in ("chrome", "msedge", "brave", "firefox", "youtube", "telegram", "discord", "instagram", "reddit", "netflix", "shorts", "reel", "reels", "explorer", "windowsterminal", "a", "go"):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/proctor/allow",
+                    data=json.dumps({"keyword": bad_kw}).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                with self.assertRaises(urllib.error.HTTPError, msg=f"Must reject {bad_kw!r}") as ctx:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(ctx.exception.code, 400)
+                body = json.loads(ctx.exception.read().decode("utf-8"))
+                self.assertFalse(body["ok"])
+                self.assertIn("specific", body["error"].lower())
+
+            # Specific keyword still succeeds!
+            req_ok = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/proctor/allow",
+                data=json.dumps({"keyword": "nptel.ac.in"}).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req_ok, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                self.assertTrue(json.loads(r.read().decode("utf-8"))["ok"])
+        finally:
+            engine.shutdown()
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_ollama_async_never_blocks_tick_and_discards_stale_result(self) -> None:
+        import time
+
+        started_evt = threading.Event()
+        release_evt = threading.Event()
+        clock = FakeClock()
+        cfg = ProctorConfig(window_poll_sec=3.0, ollama_cooldown_sec=0.0, ollama_cache_ttl_sec=60.0)
+        win = FakeWindowProvider(WindowSnapshot("chrome", "CN Lecture - YouTube"))
+        pres = FakePresence(available=False, present=None)
+        clf = OllamaClassifier(cfg, screenshot_fn=lambda w, q: None)
+
+        def slow_classify(snap, respect_cooldown=True):
+            started_evt.set()
+            release_evt.wait(timeout=3.0)
+            from proctor.vision_ollama import AIDecision
+            return AIDecision("distraction", 0.95, "Reels visible", "ollama_vision", "bonsai-2:9b")
+
+        engine = ProctorEngine(cfg, win, pres, clf, time_fn=clock, wall_time_fn=clock)
+        try:
+            with patch.object(clf, "classify_ambiguous", side_effect=slow_classify):
+                engine.start(subject="CN")
+                t0 = time.monotonic()
+                engine.tick()
+                elapsed = time.monotonic() - t0
+                # tick() MUST return immediately (<0.5s), never blocking on slow Ollama cold load!
+                self.assertLess(elapsed, 0.5)
+                self.assertTrue(started_evt.wait(timeout=1.5))
+
+                # User switches to a genuine study tab BEFORE Ollama responds!
+                win.snap = WindowSnapshot("sumatrapdf", "Tanenbaum CN.pdf")
+                clock.advance(4.0)
+                engine.tick()
+                release_evt.set()
+                time.sleep(0.15)
+
+                # Stale distraction result must NOT cause a strike!
+                st = engine.get_status(0)
+                self.assertEqual(st["strikes"], 0)
+                self.assertEqual(st["lastDecision"]["category"], "study")
+        finally:
+            release_evt.set()
+            clf.shutdown()
+            engine.shutdown()
+
+    def test_presence_hung_read_does_not_block_release_or_notebook_mode(self) -> None:
+        import time
+
+        read_started = threading.Event()
+        unblock_read = threading.Event()
+        det = WebcamPresenceDetector(enabled=True, camera_index=0)
+        det._init_done = True
+        det._available = True
+
+        class HungCap:
+            def isOpened(self):
+                return True
+
+            def read(self):
+                read_started.set()
+                unblock_read.wait(timeout=5.0)
+                return False, None
+
+            def release(self):
+                pass
+
+        with patch.object(det, "_open_capture", return_value=HungCap()):
+            worker = threading.Thread(target=det.check_presence, daemon=True)
+            worker.start()
+            self.assertTrue(read_started.wait(timeout=1.5))
+
+            t0 = time.monotonic()
+            det.release()
+            rel_elapsed = time.monotonic() - t0
+            self.assertLess(rel_elapsed, 0.5, "release() MUST NOT block on hung cap.read()!")
+
+            # Second concurrent check_presence returns camera_busy immediately
+            res_busy = det.check_presence()
+            self.assertFalse(res_busy.available)
+            self.assertEqual(res_busy.reason, "camera_busy")
+
+            unblock_read.set()
+            worker.join(timeout=2.0)
+
+    def test_launch_protocol_lock_prevents_double_spawn(self) -> None:
+        import launch_protocol as lp
+        import time
+
+        spawn_count = 0
+        spawn_lock = threading.Lock()
+
+        def fake_spawn():
+            nonlocal spawn_count
+            with spawn_lock:
+                spawn_count += 1
+            time.sleep(0.15)
+            return None
+
+        with tempfile.TemporaryDirectory() as td:
+            lp_file = Path(td) / "gateproctor_launch.lock"
+            with patch.object(lp, "is_daemon_healthy", return_value=False), \
+                 patch.object(lp, "spawn_daemon", side_effect=fake_spawn):
+                threads = [
+                    threading.Thread(target=lambda: lp.handle_url("gateproctor://start", lock_path=lp_file))
+                    for _ in range(4)
+                ]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(timeout=3.0)
+            self.assertEqual(spawn_count, 1, "Parallel gateproctor://start must spawn at most 1 daemon!")
+
+    def test_http_chunked_transfer_encoding_decoded_and_bounded(self) -> None:
+        import http.client
+
+        cfg = ProctorConfig()
+        win = FakeWindowProvider(WindowSnapshot("code", "app.py"))
+        pres = FakePresence(available=False, present=None)
+        clf = OllamaClassifier(cfg, screenshot_fn=lambda w, q: None)
+        engine = ProctorEngine(cfg, win, pres, clf)
+        httpd = create_server(engine, host="127.0.0.1", port=0)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            # Valid chunked body
+            payload = b'{"subject":"Computer Networks","chapter":"TCP"}'
+            mid = 12
+            chunked = (
+                f"{mid:x}\r\n".encode("ascii") + payload[:mid] + b"\r\n"
+                + f"{len(payload) - mid:x}\r\n".encode("ascii") + payload[mid:] + b"\r\n"
+                + b"0\r\n\r\n"
+            )
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.putrequest("POST", "/api/proctor/start")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Transfer-Encoding", "chunked")
+            conn.endheaders()
+            conn.send(chunked)
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(data["subject"], "Computer Networks")
+            self.assertEqual(data["chapter"], "TCP")
+
+            # Oversized chunked body -> 413
+            big_payload = b'{"a":"' + b"x" * 20000 + b'"}'
+            big_chunked = f"{len(big_payload):x}\r\n".encode("ascii") + big_payload + b"\r\n0\r\n\r\n"
+            conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn2.putrequest("POST", "/api/proctor/start")
+            conn2.putheader("Content-Type", "application/json")
+            conn2.putheader("Transfer-Encoding", "chunked")
+            conn2.endheaders()
+            conn2.send(big_chunked)
+            resp2 = conn2.getresponse()
+            resp2.read()
+            conn2.close()
+            self.assertEqual(resp2.status, 413)
+        finally:
+            engine.shutdown()
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_unload_model_keep_alive_zero_on_stop(self) -> None:
+        import time
+
+        cfg = ProctorConfig()
+        unload_calls = []
+
+        def fake_http(path: str, payload=None, timeout=5.0):
+            if path == "/api/tags":
+                return {"models": [{"name": "bonsai-2:9b"}]}
+            if path == "/api/show":
+                return {"capabilities": ["completion", "vision"]}
+            if path == "/api/generate":
+                if payload and payload.get("keep_alive") == 0:
+                    unload_calls.append(dict(payload))
+                    return {}
+                return {"response": '{"category":"study","confidence":0.9,"reason":"notes"}'}
+            return None
+
+        clf = OllamaClassifier(cfg, screenshot_fn=lambda w, q: None)
+        win = FakeWindowProvider(WindowSnapshot("chrome", "CN Lecture - YouTube"))
+        pres = FakePresence(available=False, present=None)
+        engine = ProctorEngine(cfg, win, pres, clf)
+        try:
+            with patch.object(clf, "_http_json", side_effect=fake_http):
+                clf.probe(force=True)
+                d = clf.classify_ambiguous(WindowSnapshot("chrome", "CN Lecture - YouTube"))
+                self.assertEqual(d.category, "study")
+                # stop() must release VRAM non-blockingly via keep_alive: 0
+                engine.stop()
+                time.sleep(0.2)
+                self.assertEqual(len(unload_calls), 1)
+                self.assertEqual(unload_calls[0]["model"], "bonsai-2:9b")
+                self.assertEqual(unload_calls[0]["keep_alive"], 0)
+                # Calling stop() again does NOT spam unload when already unloaded
+                engine.stop()
+                time.sleep(0.1)
+                self.assertEqual(len(unload_calls), 1)
+        finally:
+            clf.shutdown()
+            engine.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

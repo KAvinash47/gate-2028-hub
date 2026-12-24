@@ -149,6 +149,7 @@
         startedAt: null,
         runStartedAt: null,
         accumulatedMs: 0,
+        segments: [],
         subject: DEFAULT_SUBJECTS[0],
         chapter: "",
         chapterId: "",
@@ -171,6 +172,21 @@
 
   const VALID_TIMER_MODES = new Set(["flow", "pomo25", "pomo50"]);
   const MODE_DURATION_MS = { flow: 0, pomo25: 25 * 60 * 1000, pomo50: 50 * 60 * 1000 };
+
+  function sanitizeTimerSegments(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const seg of raw.slice(-200)) {
+      if (!seg || typeof seg !== "object" || Array.isArray(seg)) continue;
+      const startMs = Number(seg.startMs);
+      const endMs = Number(seg.endMs);
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) continue;
+      if (startMs <= 0 || endMs <= startMs) continue;
+      const clampedStart = (endMs - startMs > MAX_SPLIT_MS) ? (endMs - MAX_SPLIT_MS) : startMs;
+      out.push({ startMs: Math.round(clampedStart), endMs: Math.round(endMs) });
+    }
+    return out;
+  }
 
   function sanitizeTrackerState(parsed) {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
@@ -259,6 +275,7 @@
         startedAt: Number.isFinite(Number(parsed.timer?.startedAt)) && Number(parsed.timer.startedAt) > 0 ? Number(parsed.timer.startedAt) : null,
         runStartedAt: Number.isFinite(Number(parsed.timer?.runStartedAt)) && Number(parsed.timer.runStartedAt) > 0 ? Number(parsed.timer.runStartedAt) : null,
         accumulatedMs: Number.isFinite(Number(parsed.timer?.accumulatedMs)) ? Math.max(0, Number(parsed.timer.accumulatedMs)) : 0,
+        segments: sanitizeTimerSegments(parsed.timer?.segments),
         subject: typeof parsed.timer?.subject === "string" ? parsed.timer.subject.slice(0, 64) : DEFAULT_SUBJECTS[0],
         chapter: typeof parsed.timer?.chapter === "string" ? parsed.timer.chapter.slice(0, 120) : "",
         chapterId: typeof parsed.timer?.chapterId === "string" && !FORBIDDEN_KEYS.has(parsed.timer.chapterId) && SAFE_ID_RE.test(parsed.timer.chapterId) ? parsed.timer.chapterId : "",
@@ -294,6 +311,8 @@
   let activeBreakdown = "days";
   let toastTimer = null;
   let lastSavedSessionRef = null;
+  let isSavingSession = false;
+  let sessionPinnedNotes = Object.create(null);
   let pomoCompletedForRun = false;
   let breakDoneBannerVisible = false;
   let focusAudioCtx = null;
@@ -831,35 +850,73 @@
     return { tier: "scattered", label: "Scattered", rate, scope };
   }
 
-  function buildSplitSessionParts(spanStartMs, endMs, totalMs, baseSession) {
-    const clampedTotal = Math.min(Math.max(0, totalMs), MAX_SPLIT_MS);
-    const startKey = toDateKey(new Date(spanStartMs));
-    const endKey = toDateKey(new Date(endMs));
-    if (startKey >= endKey) {
-      const hrs = Math.max(0.02, Math.round((clampedTotal / 3600000) * 100) / 100);
-      return [{ key: endKey, session: { ...baseSession, hours: hrs, ts: endMs } }];
-    }
-
-    // Walk local midnight boundaries across crossed days (max 7 days safety cap)
-    const buckets = [];
-    let cursor = spanStartMs;
-    let safety = 0;
-    while (cursor < endMs && safety < 7) {
-      const curDate = new Date(cursor);
-      const dayKey = toDateKey(curDate);
-      const nextMidnight = new Date(curDate.getFullYear(), curDate.getMonth(), curDate.getDate() + 1, 0, 0, 0, 0).getTime();
-      const segEnd = Math.min(endMs, nextMidnight);
-      const overlapMs = Math.max(0, segEnd - cursor);
-      if (overlapMs > 0) {
-        buckets.push({ key: dayKey, overlapMs, segEnd: Math.min(endMs, nextMidnight - 1) });
+  function closeActiveTimerSegment(endMs = Date.now()) {
+    if (!Array.isArray(state.timer.segments)) state.timer.segments = [];
+    const sAt = Number(state.timer.startedAt);
+    if (!Number.isFinite(sAt) || sAt <= 0) return;
+    const safeEnd = Math.max(sAt, Number(endMs) || Date.now());
+    if (safeEnd > sAt) {
+      const clampedStart = (safeEnd - sAt > MAX_SPLIT_MS) ? (safeEnd - MAX_SPLIT_MS) : sAt;
+      state.timer.segments.push({ startMs: Math.round(clampedStart), endMs: Math.round(safeEnd) });
+      if (state.timer.segments.length > 200) {
+        state.timer.segments = state.timer.segments.slice(-200);
       }
-      cursor = nextMidnight;
-      safety++;
+    }
+  }
+
+  function trimSegmentsFromTail(segments, subtractMs) {
+    let remaining = Math.max(0, Number(subtractMs) || 0);
+    const out = segments.map((s) => ({ startMs: s.startMs, endMs: s.endMs }));
+    while (remaining > 0 && out.length > 0) {
+      const last = out[out.length - 1];
+      const dur = last.endMs - last.startMs;
+      if (dur <= remaining) {
+        remaining -= dur;
+        out.pop();
+      } else {
+        last.endMs -= remaining;
+        remaining = 0;
+      }
+    }
+    return out;
+  }
+
+  function buildSplitSessionPartsFromSegments(rawSegments, totalMs, baseSession) {
+    const clampedTotal = Math.min(Math.max(0, totalMs), MAX_SPLIT_MS);
+    const dayMap = new Map();
+
+    for (const seg of rawSegments) {
+      let cursor = seg.startMs;
+      const segLimitEnd = seg.endMs;
+      if (!Number.isFinite(cursor) || !Number.isFinite(segLimitEnd) || segLimitEnd <= cursor) continue;
+      let safety = 0;
+      while (cursor < segLimitEnd && safety < 7) {
+        const curDate = new Date(cursor);
+        const dayKey = toDateKey(curDate);
+        const nextMidnight = new Date(curDate.getFullYear(), curDate.getMonth(), curDate.getDate() + 1, 0, 0, 0, 0).getTime();
+        const pieceEnd = Math.min(segLimitEnd, nextMidnight);
+        const overlapMs = Math.max(0, pieceEnd - cursor);
+        if (overlapMs > 0) {
+          const prev = dayMap.get(dayKey) || { key: dayKey, overlapMs: 0, segEnd: 0 };
+          prev.overlapMs += overlapMs;
+          prev.segEnd = Math.max(prev.segEnd, Math.min(segLimitEnd, nextMidnight - 1));
+          dayMap.set(dayKey, prev);
+        }
+        cursor = nextMidnight;
+        safety++;
+      }
     }
 
-    if (buckets.length <= 1) {
+    const buckets = [...dayMap.values()].sort((a, b) => a.key.localeCompare(b.key));
+    if (buckets.length === 0) {
+      const endKey = toDateKey(new Date(baseSession.ts || Date.now()));
       const hrs = Math.max(0.02, Math.round((clampedTotal / 3600000) * 100) / 100);
-      return [{ key: endKey, session: { ...baseSession, hours: hrs, ts: endMs } }];
+      return [{ key: endKey, session: { ...baseSession, hours: hrs } }];
+    }
+    if (buckets.length === 1) {
+      const b = buckets[0];
+      const hrs = Math.max(0.02, Math.round((clampedTotal / 3600000) * 100) / 100);
+      return [{ key: b.key, session: { ...baseSession, hours: hrs, ts: b.segEnd || baseSession.ts } }];
     }
 
     const sumOverlap = buckets.reduce((a, b) => a + b.overlapMs, 0);
@@ -868,7 +925,7 @@
 
     return buckets.map((b, i) => {
       const rawMs = sumOverlap > 0 ? Math.min(MAX_SPLIT_MS, (clampedTotal * b.overlapMs) / sumOverlap) : clampedTotal / buckets.length;
-      const hrs = Math.max(0.02, Math.round((rawMs / 3600000) * 100) / 100);
+      const hrs = Math.max(0.01, Math.round((rawMs / 3600000) * 100) / 100);
       const distShare = i === buckets.length - 1
         ? Math.max(0, totalDist - distAssigned)
         : Math.round((totalDist * b.overlapMs) / Math.max(1, sumOverlap));
@@ -889,6 +946,8 @@
   function startGuidedBreak(mins) {
     const cleanMins = Math.max(1, Math.min(60, Math.round(Number(mins) || 5)));
     if (state.timer.running) {
+      const nowMs = Date.now();
+      closeActiveTimerSegment(nowMs);
       state.timer.accumulatedMs = getElapsedTimerMs();
       state.timer.startedAt = null;
       state.timer.running = false;
@@ -925,6 +984,8 @@
     }
     breakDoneBannerVisible = false;
     if (state.timer.running) {
+      const nowMs = Date.now();
+      closeActiveTimerSegment(nowMs);
       state.timer.accumulatedMs = getElapsedTimerMs();
       state.timer.startedAt = null;
       state.timer.running = false;
@@ -951,123 +1012,196 @@
   }
 
   function saveCurrentSession(opts = {}) {
-    const rawMs = getElapsedTimerMs();
-    const subtractMs = Math.max(0, Number(opts.subtractMs) || 0);
-    const ms = Math.max(0, rawMs - subtractMs);
-    if (ms < 1000) {
-      if (subtractMs > 0) {
-        pushUndo("Auto-pause distracted session");
-        state.timer.running = false;
-        state.timer.startedAt = null;
-        state.timer.runStartedAt = null;
-        state.timer.accumulatedMs = 0;
-        state.timer.distractions = 0;
-        state.timer.breakUntilMs = null;
-        state.timer.breakDurationMs = 0;
-        state.timer.longRunSnoozeUntilMs = null;
-        pomoCompletedForRun = false;
-        breakDoneBannerVisible = false;
-        releaseWakeLock();
-        if (els.modalZenTimer && els.modalZenTimer.open) els.modalZenTimer.close();
-        saveState();
-        render();
-        undoMgr.showUndoToast("Auto-paused (3/3) — distracted time subtracted.");
-        return true;
+    if (isSavingSession) return false;
+    isSavingSession = true;
+    try {
+      const rawMs = getElapsedTimerMs();
+      const rawSub = Math.max(0, Number(opts.subtractMs) || 0);
+      const subtractMs = Math.max(0, Math.min(rawMs, rawSub));
+      const ms = Math.max(0, rawMs - subtractMs);
+      if (ms < 1000) {
+        if (rawSub > 0 && rawMs >= 1000) {
+          pushUndo("Auto-pause distracted session");
+          state.timer.running = false;
+          state.timer.startedAt = null;
+          state.timer.runStartedAt = null;
+          state.timer.accumulatedMs = 0;
+          state.timer.segments = [];
+          state.timer.distractions = 0;
+          state.timer.breakUntilMs = null;
+          state.timer.breakDurationMs = 0;
+          state.timer.longRunSnoozeUntilMs = null;
+          pomoCompletedForRun = false;
+          breakDoneBannerVisible = false;
+          releaseWakeLock();
+          if (els.modalZenTimer && els.modalZenTimer.open) els.modalZenTimer.close();
+          saveState();
+          render();
+          const clampedSec = Math.round(subtractMs / 1000);
+          undoMgr.showUndoToast(`Auto-paused (3/3) — clamped ${clampedSec}s distracted time (session reset).`);
+          return true;
+        }
+        return false;
       }
-      return false;
+      pushUndo(opts.fromProctor ? "Proctor auto-save session" : "Save timer session");
+      const nowMs = Date.now();
+      const totalMs = Math.min(ms, MAX_SPLIT_MS);
+      const chapterText = (els.timerChapter?.value || state.timer.chapter || "").trim().slice(0, 120);
+      const intentText = (els.timerIntent?.value || state.timer.intent || "").trim().slice(0, 90);
+      const matchedCh = resolveMatchedChapter(state.timer.subject || els.timerSubject.value, chapterText);
+
+      // Build strictly from actual active study segments (ZERO smearing across overnight pauses!)
+      let activeSegments = sanitizeTimerSegments(state.timer.segments);
+      if (state.timer.running && Number.isFinite(state.timer.startedAt) && state.timer.startedAt > 0 && state.timer.startedAt < nowMs) {
+        const openStart = (nowMs - state.timer.startedAt > MAX_SPLIT_MS) ? (nowMs - MAX_SPLIT_MS) : state.timer.startedAt;
+        activeSegments.push({ startMs: Math.round(openStart), endMs: Math.round(nowMs) });
+      }
+      if (activeSegments.length === 0) {
+        // Legacy fallback: single contiguous window anchored at nowMs (never stale runStartedAt)
+        const fallbackDur = Math.min(Math.max(1000, rawMs), MAX_SPLIT_MS);
+        activeSegments = [{ startMs: Math.round(nowMs - fallbackDur), endMs: Math.round(nowMs) }];
+      }
+      if (subtractMs > 0) {
+        activeSegments = trimSegmentsFromTail(activeSegments, subtractMs);
+      }
+      // Enforce total cap of MAX_SPLIT_MS from the tail if sum exceeds 16h
+      const segSum = activeSegments.reduce((acc, s) => acc + Math.max(0, s.endMs - s.startMs), 0);
+      if (segSum > MAX_SPLIT_MS) {
+        activeSegments = trimSegmentsFromTail(activeSegments.map((s) => s), 0);
+        // Keep the most recent MAX_SPLIT_MS across segments
+        let keep = MAX_SPLIT_MS;
+        const kept = [];
+        for (let i = activeSegments.length - 1; i >= 0 && keep > 0; i--) {
+          const s = activeSegments[i];
+          const dur = Math.max(0, s.endMs - s.startMs);
+          if (dur <= keep) {
+            kept.push({ startMs: s.startMs, endMs: s.endMs });
+            keep -= dur;
+          } else {
+            kept.push({ startMs: s.endMs - keep, endMs: s.endMs });
+            keep = 0;
+          }
+        }
+        activeSegments = kept.reverse();
+      }
+
+      const baseSession = {
+        id: `s-${nowMs}`,
+        hours: 0,
+        subject: state.timer.subject || els.timerSubject.value,
+        chapter: chapterText,
+        chapterId: matchedCh ? matchedCh.chapterId : "",
+        intent: intentText,
+        note: state.timer.mode === "flow" ? "Flowtime" : state.timer.mode === "pomo50" ? "Pomodoro 50/10" : "Pomodoro 25/5",
+        brainDump: "",
+        distractions: state.timer.distractions || 0,
+        mode: state.timer.mode || "flow",
+        source: "timer",
+        ts: nowMs,
+      };
+
+      const parts = buildSplitSessionPartsFromSegments(activeSegments, totalMs, baseSession);
+      parts.forEach((p) => {
+        ensureDay(p.key).sessions.push(p.session);
+      });
+      const lastPart = parts[parts.length - 1];
+      lastSavedSessionRef = {
+        key: lastPart.key,
+        id: lastPart.session.id,
+        allIds: parts.map((p) => p.session.id),
+        subjectId: matchedCh ? matchedCh.subjectId : "",
+        chapterId: matchedCh ? matchedCh.chapterId : "",
+        chapterTitle: matchedCh ? matchedCh.title : "",
+      };
+
+      state.timer.running = false;
+      state.timer.startedAt = null;
+      state.timer.runStartedAt = null;
+      state.timer.accumulatedMs = 0;
+      state.timer.segments = [];
+      state.timer.distractions = 0;
+      state.timer.breakUntilMs = null;
+      state.timer.breakDurationMs = 0;
+      state.timer.longRunSnoozeUntilMs = null;
+      pomoCompletedForRun = false;
+      breakDoneBannerVisible = false;
+      releaseWakeLock();
+      if (els.modalZenTimer && els.modalZenTimer.open) {
+        els.modalZenTimer.close();
+      }
+      saveState();
+      render();
+
+      if (els.brainDumpDrawer && els.brainDumpText) {
+        els.brainDumpTitle.textContent = `30s Brain Dump — ${baseSession.chapter || baseSession.subject}`;
+        els.brainDumpText.value = "";
+        if (els.brainDumpPinWrap && els.brainDumpPinSyllabus && els.brainDumpPinLabel) {
+          if (matchedCh) {
+            els.brainDumpPinWrap.hidden = false;
+            els.brainDumpPinSyllabus.checked = true;
+            els.brainDumpPinLabel.textContent = `Also pin takeaway to Syllabus Formula/Notes (${matchedCh.title})`;
+          } else {
+            els.brainDumpPinWrap.hidden = true;
+            els.brainDumpPinSyllabus.checked = false;
+          }
+        }
+        els.brainDumpDrawer.hidden = false;
+        els.brainDumpText.focus();
+      }
+
+      if (parts.length > 1) {
+        const summary = parts.map((p) => `${fmtShortDate(p.key)} (${fmtHrs(p.session.hours)})`).join(" & ");
+        undoMgr.showUndoToast(`Split across ${summary}`);
+      } else if (opts.fromProctor && subtractMs > 0) {
+        undoMgr.showUndoToast(`Auto-saved ${fmtHrs(lastPart.session.hours)} (−${Math.round(subtractMs / 1000)}s distracted)`);
+      } else {
+        undoMgr.showUndoToast(`Saved ${fmtHrs(lastPart.session.hours)} to today!`);
+      }
+      if (!opts.fromProctor) {
+        proctorPausedForAbsence = false;
+        proctorSyncStop();
+      }
+      return true;
+    } finally {
+      isSavingSession = false;
     }
-    pushUndo(opts.fromProctor ? "Proctor auto-save session" : "Save timer session");
-    const nowMs = Date.now();
-    const totalMs = Math.min(ms, MAX_SPLIT_MS);
-    const chapterText = (els.timerChapter?.value || state.timer.chapter || "").trim().slice(0, 120);
-    const intentText = (els.timerIntent?.value || state.timer.intent || "").trim().slice(0, 90);
-    const matchedCh = resolveMatchedChapter(state.timer.subject || els.timerSubject.value, chapterText);
+  }
 
-    const candidateStarts = [];
-    if (state.timer.running && Number.isFinite(state.timer.startedAt) && state.timer.startedAt > 0 && state.timer.startedAt < nowMs) {
-      candidateStarts.push(state.timer.startedAt);
+  function removePinnedNotesForIds(removedIds) {
+    if (!removedIds || removedIds.length === 0) return;
+    const toRemove = [];
+    for (const sid of removedIds) {
+      if (sessionPinnedNotes[sid]) {
+        toRemove.push(sessionPinnedNotes[sid]);
+        delete sessionPinnedNotes[sid];
+      }
     }
-    if (Number.isFinite(state.timer.runStartedAt) && state.timer.runStartedAt > 0 && state.timer.runStartedAt < nowMs) {
-      candidateStarts.push(state.timer.runStartedAt);
-    }
-    const inferredStart = nowMs - totalMs;
-    const spanStartMs = candidateStarts.length > 0 ? Math.min(...candidateStarts, inferredStart) : inferredStart;
-
-    const baseSession = {
-      id: `s-${nowMs}`,
-      hours: 0,
-      subject: state.timer.subject || els.timerSubject.value,
-      chapter: chapterText,
-      chapterId: matchedCh ? matchedCh.chapterId : "",
-      intent: intentText,
-      note: state.timer.mode === "flow" ? "Flowtime" : state.timer.mode === "pomo50" ? "Pomodoro 50/10" : "Pomodoro 25/5",
-      brainDump: "",
-      distractions: state.timer.distractions || 0,
-      mode: state.timer.mode || "flow",
-      source: "timer",
-      ts: nowMs,
-    };
-
-    const parts = buildSplitSessionParts(spanStartMs, nowMs, totalMs, baseSession);
-    parts.forEach((p) => {
-      ensureDay(p.key).sessions.push(p.session);
-    });
-    const lastPart = parts[parts.length - 1];
-    lastSavedSessionRef = {
-      key: lastPart.key,
-      id: lastPart.session.id,
-      subjectId: matchedCh ? matchedCh.subjectId : "",
-      chapterId: matchedCh ? matchedCh.chapterId : "",
-      chapterTitle: matchedCh ? matchedCh.title : "",
-    };
-
-    state.timer.running = false;
-    state.timer.startedAt = null;
-    state.timer.runStartedAt = null;
-    state.timer.accumulatedMs = 0;
-    state.timer.distractions = 0;
-    state.timer.breakUntilMs = null;
-    state.timer.breakDurationMs = 0;
-    state.timer.longRunSnoozeUntilMs = null;
-    pomoCompletedForRun = false;
-    breakDoneBannerVisible = false;
-    releaseWakeLock();
-    if (els.modalZenTimer && els.modalZenTimer.open) {
-      els.modalZenTimer.close();
-    }
-    saveState();
-    render();
-
-    if (els.brainDumpDrawer && els.brainDumpText) {
-      els.brainDumpTitle.textContent = `30s Brain Dump — ${baseSession.chapter || baseSession.subject}`;
-      els.brainDumpText.value = "";
-      if (els.brainDumpPinWrap && els.brainDumpPinSyllabus && els.brainDumpPinLabel) {
-        if (matchedCh) {
-          els.brainDumpPinWrap.hidden = false;
-          els.brainDumpPinSyllabus.checked = true;
-          els.brainDumpPinLabel.textContent = `Also pin takeaway to Syllabus Formula/Notes (${matchedCh.title})`;
-        } else {
-          els.brainDumpPinWrap.hidden = true;
-          els.brainDumpPinSyllabus.checked = false;
+    if (toRemove.length === 0) return;
+    try {
+      const raw = localStorage.getItem(SYLLABUS_STORAGE_KEY);
+      if (!raw) return;
+      const syl = JSON.parse(raw);
+      if (!syl || !Array.isArray(syl.subjects)) return;
+      let changed = false;
+      for (const item of toRemove) {
+        const sub = syl.subjects.find((s) => s && s.id === item.subjectId);
+        const ch = sub && Array.isArray(sub.chapters) ? sub.chapters.find((c) => c && c.id === item.chapterId) : null;
+        if (!ch || !Array.isArray(ch.formulaNotes)) continue;
+        const before = ch.formulaNotes.length;
+        ch.formulaNotes = ch.formulaNotes.filter((n) => n && n.id !== item.noteId);
+        if (ch.formulaNotes.length !== before) changed = true;
+      }
+      if (changed) {
+        const serialized = JSON.stringify(syl);
+        localStorage.setItem(SYLLABUS_STORAGE_KEY, serialized);
+        localStorage.setItem(SYLLABUS_BACKUP_KEY, serialized);
+        if (window.GateSync && typeof window.GateSync.push === "function") {
+          window.GateSync.push("syllabus", syl);
         }
       }
-      els.brainDumpDrawer.hidden = false;
-      els.brainDumpText.focus();
+    } catch {
+      // ignore storage errors
     }
-
-    if (parts.length > 1) {
-      const summary = parts.map((p) => `${fmtShortDate(p.key)} (${fmtHrs(p.session.hours)})`).join(" & ");
-      undoMgr.showUndoToast(`Split across ${summary}`);
-    } else if (opts.fromProctor && subtractMs > 0) {
-      undoMgr.showUndoToast(`Auto-saved ${fmtHrs(lastPart.session.hours)} (−${Math.round(subtractMs / 1000)}s distracted)`);
-    } else {
-      undoMgr.showUndoToast(`Saved ${fmtHrs(lastPart.session.hours)} to today!`);
-    }
-    if (!opts.fromProctor) {
-      proctorPausedForAbsence = false;
-      proctorSyncStop();
-    }
-    return true;
   }
 
   function pinTakeawayToSyllabus(ref, text) {
@@ -1084,8 +1218,9 @@
       if (!ch) return false;
       if (!Array.isArray(ch.formulaNotes)) ch.formulaNotes = [];
       if (ch.formulaNotes.length >= 30) return false;
+      const noteId = `fn-bd-${Date.now().toString(36)}`;
       const cleanNote = {
-        id: `fn-bd-${Date.now().toString(36)}`,
+        id: noteId,
         label: `Recall · ${fmtShortDate(ref.key)}`.slice(0, 80),
         content: String(text).trim().slice(0, 400),
         pyqRef: "",
@@ -1096,6 +1231,9 @@
       const serialized = JSON.stringify(syl);
       localStorage.setItem(SYLLABUS_STORAGE_KEY, serialized);
       localStorage.setItem(SYLLABUS_BACKUP_KEY, serialized);
+      if (ref.id) {
+        sessionPinnedNotes[ref.id] = { subjectId: ref.subjectId, chapterId: ref.chapterId, noteId };
+      }
       if (window.GateSync && typeof window.GateSync.push === "function") {
         window.GateSync.push("syllabus", syl);
       }
@@ -2502,6 +2640,7 @@
     state.timer.startedAt = null;
     state.timer.runStartedAt = null;
     state.timer.accumulatedMs = 0;
+    state.timer.segments = [];
     state.timer.distractions = 0;
     state.timer.breakUntilMs = null;
     state.timer.breakDurationMs = 0;
@@ -2553,10 +2692,12 @@
 
   function trimAndPauseTimer(hours) {
     const ms = Math.max(1, hours) * 3600 * 1000;
+    const nowMs = Date.now();
     state.timer.accumulatedMs = ms;
     state.timer.running = false;
     state.timer.startedAt = null;
-    state.timer.runStartedAt = Date.now() - ms;
+    state.timer.runStartedAt = nowMs - ms;
+    state.timer.segments = [{ startMs: Math.round(nowMs - ms), endMs: Math.round(nowMs) }];
     state.timer.longRunSnoozeUntilMs = null;
     releaseWakeLock();
     saveState();
@@ -3184,6 +3325,11 @@
         return false;
       }
       const health = await proctorFetchJson("/api/proctor/health", "GET", null, 1800);
+      if (!proctorEnabled) {
+        proctorLaunching = false;
+        renderProctorUI();
+        return false;
+      }
       if (health && health.ok) {
         proctorLaunching = false;
         proctorOnline = true;
@@ -3191,12 +3337,12 @@
         proctorModelLabel = health.ollamaModel
           ? String(health.ollamaModel).slice(0, 22) + (health.visionEnabled ? " · vision" : "")
           : "Rules";
-        if (autoStartMonitoring || (state.timer.running && !isBreakActive() && !health.monitoring)) {
+        if ((autoStartMonitoring || (state.timer.running && !isBreakActive() && !health.monitoring)) && proctorEnabled && state.timer.running && !isBreakActive()) {
           await proctorSyncStart(false);
           return true;
         }
         renderProctorUI();
-        scheduleProctorPoll(PROCTOR_POLL_MS);
+        if (proctorEnabled) scheduleProctorPoll(PROCTOR_POLL_MS);
         return true;
       }
     }
@@ -3204,18 +3350,36 @@
     proctorLaunching = false;
     proctorOnline = false;
     await refreshProctorLnaHint();
+    if (!proctorEnabled) {
+      renderProctorUI();
+      return false;
+    }
     renderProctorUI();
     scheduleProctorPoll(PROCTOR_OFFLINE_BACKOFF_MS);
     return false;
   }
 
   async function proctorSyncStart(allowAutoLaunch = false) {
-    if (!proctorEnabled) return;
+    if (!proctorEnabled || !state.timer.running || isBreakActive()) return;
     const data = await proctorFetchJson("/api/proctor/start", "POST", {
       subject: String(state.timer.subject || els.timerSubject?.value || "").slice(0, 80),
       chapter: String(state.timer.chapter || els.timerChapter?.value || "").slice(0, 120),
       notebookMode: Boolean(proctorNotebookMode),
     });
+    // Re-check after await: if user toggled OFF or paused mid-launch, cancel immediately!
+    if (!proctorEnabled || !state.timer.running || isBreakActive()) {
+      if (data && data.ok) {
+        proctorFetchJson("/api/proctor/stop", "POST", {});
+      }
+      proctorStrikes = 0;
+      if (!proctorEnabled) {
+        proctorOnline = false;
+        clearTimeout(proctorPollTimer);
+        proctorPollTimer = null;
+      }
+      renderProctorUI();
+      return;
+    }
     if (data && data.ok) {
       proctorLaunching = false;
       proctorOnline = true;
@@ -3230,6 +3394,10 @@
     } else {
       proctorOnline = false;
       await refreshProctorLnaHint();
+      if (!proctorEnabled) {
+        renderProctorUI();
+        return;
+      }
       renderProctorUI();
       scheduleProctorPoll(PROCTOR_OFFLINE_BACKOFF_MS);
     }
@@ -3339,9 +3507,11 @@
     if (!proctorEnabled || proctorLaunching) return;
     if (!proctorOnline) {
       const health = await proctorFetchJson("/api/proctor/health", "GET");
+      if (!proctorEnabled) return;
       if (!health || !health.ok) {
         proctorOnline = false;
         await refreshProctorLnaHint();
+        if (!proctorEnabled) return;
         renderProctorUI();
         scheduleProctorPoll(PROCTOR_OFFLINE_BACKOFF_MS);
         return;
@@ -3358,6 +3528,7 @@
     }
 
     const status = await proctorFetchJson(`/api/proctor/status?since=${encodeURIComponent(String(proctorSeq))}`, "GET");
+    if (!proctorEnabled) return;
     if (!status || !status.ok) {
       proctorOnline = false;
       renderProctorUI();
@@ -3466,8 +3637,22 @@
         applySnapshot: (snap) => {
           const clean = sanitizeTrackerState(JSON.parse(snap));
           if (clean) {
+            // Find any session IDs removed by this Undo so linked Brain Dump syllabus notes revert atomically
+            const afterIds = new Set();
+            for (const dayEntry of Object.values(clean.logs || {})) {
+              for (const s of (dayEntry.sessions || [])) {
+                if (s && s.id) afterIds.add(s.id);
+              }
+            }
+            const removedIds = [];
+            for (const dayEntry of Object.values(state.logs || {})) {
+              for (const s of (dayEntry.sessions || [])) {
+                if (s && s.id && !afterIds.has(s.id)) removedIds.push(s.id);
+              }
+            }
             state = clean;
             saveState();
+            removePinnedNotesForIds(removedIds);
             populateSubjectSelects();
             render();
           }

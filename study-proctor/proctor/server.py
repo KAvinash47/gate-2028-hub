@@ -81,26 +81,68 @@ def make_handler(engine: ProctorEngine):
             self.end_headers()
             self.wfile.write(raw)
 
+        def _read_chunked_body(self) -> tuple[bytes | None, str]:
+            out = bytearray()
+            while True:
+                size_line = self.rfile.readline(128)
+                if not size_line:
+                    return None, "Incomplete chunked body"
+                semi = size_line.find(b";")
+                raw_size = size_line[:semi] if semi != -1 else size_line
+                try:
+                    chunk_len = int(raw_size.strip(), 16)
+                except ValueError:
+                    return None, "Invalid chunk size"
+                if chunk_len < 0 or chunk_len > MAX_BODY_BYTES:
+                    return None, "Request body too large"
+                if chunk_len == 0:
+                    # Consume trailing empty line / trailers (bounded)
+                    for _ in range(16):
+                        trailer = self.rfile.readline(512)
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
+                    break
+                if len(out) + chunk_len > MAX_BODY_BYTES:
+                    return None, "Request body too large"
+                chunk = self.rfile.read(chunk_len)
+                if len(chunk) != chunk_len:
+                    return None, "Truncated chunk body"
+                out.extend(chunk)
+                crlf = self.rfile.readline(4)
+                if crlf not in (b"\r\n", b"\n"):
+                    return None, "Malformed chunk terminator"
+            return bytes(out), ""
+
         def _read_json_body(self) -> tuple[dict[str, Any] | None, str]:
-            try:
-                content_len = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                return None, "Invalid Content-Length"
-            if content_len < 0:
-                return None, "Invalid Content-Length"
-            if content_len > MAX_BODY_BYTES:
-                # Drain bounded bytes (<= 128 KB) so Windows/Chrome cleanly read HTTP 413 instead of TCP RST
-                if content_len <= 128 * 1024:
-                    try:
-                        self.rfile.read(content_len)
-                    except OSError:
-                        pass
-                return None, "Request body too large"
-            if content_len == 0:
+            te = self.headers.get("Transfer-Encoding", "").strip().lower()
+            if te:
+                if te != "chunked":
+                    return None, "Unsupported Transfer-Encoding"
+                raw, err = self._read_chunked_body()
+                if raw is None:
+                    return None, err
+            else:
+                try:
+                    content_len = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    return None, "Invalid Content-Length"
+                if content_len < 0:
+                    return None, "Invalid Content-Length"
+                if content_len > MAX_BODY_BYTES:
+                    # Drain bounded bytes (<= 128 KB) so Windows/Chrome cleanly read HTTP 413 instead of TCP RST
+                    if content_len <= 128 * 1024:
+                        try:
+                            self.rfile.read(content_len)
+                        except OSError:
+                            pass
+                    return None, "Request body too large"
+                if content_len == 0:
+                    return {}, ""
+                raw = self.rfile.read(content_len)
+                if len(raw) > MAX_BODY_BYTES:
+                    return None, "Request body too large"
+            if not raw:
                 return {}, ""
-            raw = self.rfile.read(content_len)
-            if len(raw) > MAX_BODY_BYTES:
-                return None, "Request body too large"
             try:
                 parsed = json.loads(raw.decode("utf-8"))
             except Exception:

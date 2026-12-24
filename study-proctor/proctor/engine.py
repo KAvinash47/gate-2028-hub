@@ -22,6 +22,18 @@ EventHook = Callable[[dict[str, Any]], None]
 
 VALID_STATES = frozenset({"idle", "monitoring", "paused_absent", "paused_strikes"})
 
+# Overly broad app/platform/domain keywords that would blind distraction detection
+BROAD_BLOCKED_ALLOW_KEYWORDS = frozenset({
+    "chrome", "google chrome", "msedge", "edge", "microsoft edge",
+    "brave", "firefox", "mozilla", "vivaldi", "arc", "zen", "opera", "comet",
+    "explorer", "file explorer", "windowsterminal", "terminal", "powershell", "cmd",
+    "youtube", "youtu.be", "youtube.com",
+    "telegram", "discord", "instagram", "instagram.com",
+    "reddit", "reddit.com", "netflix", "netflix.com",
+    "shorts", "reel", "reels", "twitter", "x.com", "facebook", "whatsapp",
+    "http", "https", "www", "com", "org", "net", "in", "app", "browser",
+})
+
 
 @dataclass
 class ProctorEvent:
@@ -90,6 +102,8 @@ class ProctorEngine:
         self._idle_exit_triggered = False
 
         self._active_snapshot: WindowSnapshot | None = None
+        self._window_epoch = 0
+        self._last_window_key = ""
         self._last_decision: dict[str, Any] = {
             "category": "idle",
             "reason": "Waiting to start",
@@ -140,8 +154,12 @@ class ProctorEngine:
         t = None
         with self._lock:
             self._state = "idle"
+            self._window_epoch += 1
+            epoch = self._window_epoch
             t = self._thread
             self._thread = None
+        self._classifier.set_active_window_epoch(epoch)
+        self._classifier.unload_model()
         self._presence.release()
         if t is not None and t.is_alive():
             t.join(timeout=2.0)
@@ -192,6 +210,9 @@ class ProctorEngine:
         now = self._now()
         with self._lock:
             self._state = "idle"
+            self._window_epoch += 1
+            epoch = self._window_epoch
+            self._last_window_key = ""
             self._idle_since_ts = now
             self._last_activity_ts = now
             self._strikes = 0
@@ -205,7 +226,9 @@ class ProctorEngine:
                 "source": "engine",
                 "confidence": 1.0,
             }
-        # Guarantee webcam is released immediately
+        # Invalidate in-flight AI work, release webcam & free Ollama VRAM immediately
+        self._classifier.set_active_window_epoch(epoch)
+        self._classifier.unload_model()
         self._presence.release()
         return self.get_status(since_seq=0)
 
@@ -229,6 +252,14 @@ class ProctorEngine:
                 kw = extract_allow_keyword(self._active_snapshot)
             if not kw or kw in FORBIDDEN_KEYS:
                 return {"ok": False, "error": "No valid keyword to allowlist"}
+            if len(kw) < 3 or kw in BROAD_BLOCKED_ALLOW_KEYWORDS:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Keyword '{kw}' is too broad and would disable distraction detection. "
+                        "Use a specific tab title, channel, or domain instead (e.g., 'nptel.ac.in' or 'gate cs lecture')."
+                    ),
+                }
             self._runtime_allowlist.add(kw)
             if persistent and kw not in self.config.study_allowlist:
                 self.config.study_allowlist.append(kw)
@@ -270,6 +301,9 @@ class ProctorEngine:
         hooks_to_run: list[tuple[EventHook, dict[str, Any]]] = []
         with self._lock:
             self._state = "idle"
+            self._window_epoch += 1
+            epoch = self._window_epoch
+            self._last_window_key = ""
             self._idle_since_ts = now
             self._last_activity_ts = now
             self._strikes = 0
@@ -284,6 +318,8 @@ class ProctorEngine:
                 "confidence": 1.0,
             }
             hooks_to_run.extend(self._emit_event_locked("manual_pause", {"reason": clean_reason}))
+        self._classifier.set_active_window_epoch(epoch)
+        self._classifier.unload_model()
         self._presence.release()
         if hooks_to_run:
             self._dispatch_hooks(hooks_to_run)
@@ -373,11 +409,17 @@ class ProctorEngine:
                 if self._state in ("monitoring", "paused_absent") and not self._notebook_mode:
                     hooks_to_run.extend(self._apply_presence_locked(pres, now))
 
-        # Layer 1 + Layer 3: Active window + optional Ollama AI check
+        # Layer 1 + Layer 3: Active window + non-blocking Ollama AI check
         if do_window:
             snap = self._window_provider.get_active_window()
+            cur_key = snap.normalized_key if snap is not None else ""
             with self._lock:
                 runtime_allow = set(self._runtime_allowlist)
+                if cur_key != self._last_window_key:
+                    self._last_window_key = cur_key
+                    self._window_epoch += 1
+                cur_epoch = self._window_epoch
+            self._classifier.set_active_window_epoch(cur_epoch)
             win_cls = classify_window(snap, self.config, runtime_allowlist=runtime_allow)
 
             decision_category = win_cls.category
@@ -386,7 +428,7 @@ class ProctorEngine:
             decision_conf = win_cls.confidence
 
             if win_cls.category == "ambiguous" and snap is not None:
-                ai_dec: AIDecision = self._classifier.classify_ambiguous(snap)
+                ai_dec: AIDecision = self._classifier.submit_ambiguous_async(snap, cur_epoch)
                 decision_source = ai_dec.source
                 decision_conf = ai_dec.confidence
                 if ai_dec.category == "distraction" and ai_dec.confidence >= self.config.ollama_confidence_threshold:
@@ -396,7 +438,7 @@ class ProctorEngine:
                     decision_category = "study"
                     decision_reason = ai_dec.reason
                 else:
-                    # Uncertain / offline / low confidence -> never issue a false strike
+                    # Uncertain / pending / offline / low confidence -> never issue a false strike
                     decision_category = "uncertain"
                     decision_reason = ai_dec.reason
 
@@ -429,6 +471,7 @@ class ProctorEngine:
                             self._distracted_sec = 0.0
 
         if release_camera:
+            self._classifier.unload_model()
             self._presence.release()
         if hooks_to_run:
             self._dispatch_hooks(hooks_to_run)

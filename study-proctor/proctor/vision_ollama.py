@@ -10,6 +10,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -173,6 +174,133 @@ class OllamaClassifier:
         self._installed_models: list[str] = []
         self._last_probe_ts = 0.0
         self._last_call_ts = 0.0
+        self._model_loaded = False
+        self._loaded_model_name = ""
+        # Bounded background worker (max_workers=1) so Ollama cold loads never block engine.tick()
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="proctor-ollama")
+        self._inflight_future: Future[AIDecision] | None = None
+        self._inflight_key = ""
+        self._inflight_epoch = -1
+        self._active_epoch = 0
+        self._pending_results: dict[tuple[str, int], AIDecision] = {}
+
+    def set_active_window_epoch(self, epoch: int) -> None:
+        with self._lock:
+            self._active_epoch = int(epoch)
+            # Prune stale results from older epochs immediately
+            stale_keys = [k for k in self._pending_results if k[1] != self._active_epoch]
+            for k in stale_keys:
+                self._pending_results.pop(k, None)
+
+    def submit_ambiguous_async(self, snapshot: WindowSnapshot, window_epoch: int) -> AIDecision:
+        """
+        Non-blocking wrapper for engine.tick():
+          - Returns TTL cache hit immediately.
+          - Returns completed result ONLY if its window_epoch still matches active window.
+          - Dispatches cold Ollama inference to the bounded 1-thread worker without stalling tick().
+        """
+        cache_key = snapshot.normalized_key
+        cached = self.get_cached(cache_key)
+        if cached is not None:
+            return cached
+
+        with self._lock:
+            self._active_epoch = max(self._active_epoch, int(window_epoch))
+            res_key = (cache_key, int(window_epoch))
+            completed = self._pending_results.pop(res_key, None)
+            if completed is not None:
+                return completed
+
+            if self._inflight_future is not None and not self._inflight_future.done():
+                reason = "ollama_pending" if (self._inflight_key == cache_key and self._inflight_epoch == window_epoch) else "ollama_busy"
+                return AIDecision(
+                    category="uncertain",
+                    confidence=0.0,
+                    reason=reason,
+                    source="offline",
+                    model=self._selected_model,
+                )
+
+            now = time.monotonic()
+            if self._last_call_ts > 0 and (now - self._last_call_ts) < self._config.ollama_cooldown_sec:
+                return AIDecision(
+                    category="uncertain",
+                    confidence=0.0,
+                    reason="ollama_cooldown",
+                    source="offline",
+                    model=self._selected_model,
+                )
+
+            # If we already probed recently and Ollama was offline, avoid spawning a pointless thread
+            if self._last_probe_ts > 0 and (now - self._last_probe_ts) < 20.0 and not self._ollama_ok:
+                return AIDecision(
+                    category="uncertain",
+                    confidence=0.0,
+                    reason="ollama_offline",
+                    source="offline",
+                )
+
+            self._inflight_key = cache_key
+            self._inflight_epoch = int(window_epoch)
+            snap_copy = WindowSnapshot(app=snapshot.app, title=snapshot.title)
+            target_epoch = int(window_epoch)
+
+            def _job() -> AIDecision:
+                try:
+                    dec = self.classify_ambiguous(snap_copy, respect_cooldown=True)
+                except Exception:
+                    dec = AIDecision("uncertain", 0.0, "ollama_error", "offline")
+                with self._lock:
+                    if target_epoch == self._active_epoch:
+                        self._pending_results[(cache_key, target_epoch)] = dec
+                    self._inflight_key = ""
+                    self._inflight_epoch = -1
+                return dec
+
+            try:
+                self._inflight_future = self._executor.submit(_job)
+            except Exception:
+                self._inflight_key = ""
+                self._inflight_epoch = -1
+                return AIDecision("uncertain", 0.0, "ollama_error", "offline")
+
+        return AIDecision(
+            category="uncertain",
+            confidence=0.0,
+            reason="ollama_pending",
+            source="offline",
+            model=self._selected_model,
+        )
+
+    def unload_model(self) -> bool:
+        """Best-effort non-blocking VRAM release (keep_alive: 0) when a study session stops."""
+        with self._lock:
+            if not self._model_loaded or not self._loaded_model_name:
+                return False
+            model_name = self._loaded_model_name
+            self._model_loaded = False
+            self._loaded_model_name = ""
+
+        def _do_unload() -> None:
+            try:
+                self._http_json(
+                    "/api/generate",
+                    {"model": model_name, "keep_alive": 0, "stream": False},
+                    timeout=3.0,
+                )
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_do_unload, name="proctor-ollama-unload", daemon=True)
+        t.start()
+        return True
+
+    def shutdown(self) -> None:
+        self.unload_model()
+        try:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
 
     def _http_json(self, path: str, payload: dict[str, Any] | None = None, timeout: float = 5.0) -> dict[str, Any] | None:
         url = f"{self._config.ollama_url}{path}"
@@ -402,6 +530,10 @@ class OllamaClassifier:
                     source="offline",
                     model=model,
                 )
+
+            with self._lock:
+                self._model_loaded = True
+                self._loaded_model_name = model
 
             raw_response = str(resp.get("response", ""))
             cat, conf, reason = parse_classification_json(raw_response)

@@ -31,6 +31,8 @@
 
   // Direct Google Drive Cloud Sync & Backup (drive.file scope — zero PC server, zero Render cold start)
   const GDRIVE_CONFIG_KEY = "gate_2028_gdrive_config_v1";
+  const GDRIVE_PENDING_UPLOAD_KEY = "gate_2028_gdrive_pending_upload_v1";
+  const PRE_RESTORE_META_KEY = "gate_2028_pre_restore_meta_v1";
   const GDRIVE_OAUTH_STATE_KEY = "gate_2028_gdrive_oauth_state_v1";
   const GDRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
   let gdrivePendingReconcile = false;
@@ -151,7 +153,52 @@
   let gdriveSnapshotsLoadedOnce = false;
   let gdriveConfig = loadGdriveConfig();
 
-  let lastPreRestoreBackup = null;
+  function getGdrivePendingUpload() {
+    try {
+      return localStorage.getItem(GDRIVE_PENDING_UPLOAD_KEY) === "1";
+    } catch {
+      return false;
+    }
+  }
+
+  function setGdrivePendingUpload(flag) {
+    try {
+      if (flag) localStorage.setItem(GDRIVE_PENDING_UPLOAD_KEY, "1");
+      else localStorage.removeItem(GDRIVE_PENDING_UPLOAD_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function loadPreRestoreSnapshotFromStorage() {
+    try {
+      const rawMeta = localStorage.getItem(PRE_RESTORE_META_KEY);
+      if (!rawMeta) return null;
+      const meta = JSON.parse(rawMeta);
+      if (!meta || typeof meta !== "object" || !meta.keys || typeof meta.keys !== "object") return null;
+      const snapshot = {};
+      let hasAny = false;
+      for (const [ak, storageKey] of Object.entries(KEY_MAP)) {
+        const km = meta.keys[ak];
+        if (!km || typeof km !== "object") continue;
+        if (km.existed) {
+          const raw = localStorage.getItem(`${storageKey}_pre_restore_bak`);
+          if (typeof raw === "string") {
+            snapshot[ak] = { existed: true, raw };
+            hasAny = true;
+          }
+        } else {
+          snapshot[ak] = { existed: false, raw: null };
+          hasAny = true;
+        }
+      }
+      return hasAny ? snapshot : null;
+    } catch {
+      return null;
+    }
+  }
+
+  let lastPreRestoreBackup = loadPreRestoreSnapshotFromStorage();
   let pendingRestoreBundle = null;
   let activeConflict = null;
   let conflictQueue = [];
@@ -260,14 +307,20 @@
     return Boolean(gdriveAccessToken && Date.now() < gdriveTokenExpiresAtMs - 15000);
   }
 
-  function gdriveMarkPaused(note = "Drive paused — reconnect (1 click)") {
+  function gdriveMarkPaused(note = "Drive paused — reconnect (1 click)", preservePending = false) {
+    const hadPending = Boolean(preservePending || gdriveUploadTimer || gdriveUploadInFlight || gdrivePendingAutoUpload || getGdrivePendingUpload());
+    if (hadPending) {
+      setGdrivePendingUpload(true);
+    }
     gdriveAccessToken = "";
     gdriveTokenExpiresAtMs = 0;
     clearTimeout(gdriveUploadTimer);
     gdriveUploadTimer = null;
     gdrivePendingAutoUpload = false;
     gdriveState = "paused";
-    gdriveStatusNote = note;
+    gdriveStatusNote = hadPending
+      ? `${note} (unsynced edits queued)`
+      : note;
     setStatus("Drive paused", "warn");
     if (typeof refreshGdriveUI === "function") refreshGdriveUI();
   }
@@ -432,7 +485,7 @@
     toast.classList.add("has-action");
 
     const msg = document.createElement("span");
-    msg.textContent = "New version available";
+    msg.textContent = "New version available — timer keeps running safely";
     const reloadBtn = document.createElement("button");
     reloadBtn.type = "button";
     reloadBtn.className = "toast-action-btn";
@@ -1035,13 +1088,22 @@
 
   function savePreRestoreSnapshot() {
     const snapshot = {};
+    const metaKeys = {};
     for (const [ak, storageKey] of Object.entries(KEY_MAP)) {
       const prev = localStorage.getItem(storageKey);
       snapshot[ak] = prev !== null ? { existed: true, raw: prev } : { existed: false, raw: null };
-      if (prev !== null) {
-        try { localStorage.setItem(`${storageKey}_pre_restore_bak`, prev); } catch {}
-      }
+      metaKeys[ak] = { existed: prev !== null };
+      try {
+        if (prev !== null) {
+          localStorage.setItem(`${storageKey}_pre_restore_bak`, prev);
+        } else {
+          localStorage.removeItem(`${storageKey}_pre_restore_bak`);
+        }
+      } catch {}
     }
+    try {
+      localStorage.setItem(PRE_RESTORE_META_KEY, JSON.stringify({ savedAtMs: Date.now(), keys: metaKeys }));
+    } catch {}
     lastPreRestoreBackup = snapshot;
   }
 
@@ -1222,7 +1284,7 @@
       GDRIVE_TIMEOUT_MS
     );
     if (res.status === 401) {
-      gdriveMarkPaused();
+      gdriveMarkPaused("Drive token expired — click Reconnect Google Drive (1 click).", true);
       const err = new Error("Drive token expired — click Reconnect Google Drive (1 click).");
       err.isAuthExpired = true;
       throw err;
@@ -1553,6 +1615,7 @@
       }
 
       recordBackupSuccess(nowMs);
+      setGdrivePendingUpload(false);
       gdriveState = "connected";
       gdriveStatusNote = `Synced ${formatDateTimeShort(nowMs)}${snapshotCreated ? " · daily snapshot saved" : ""}`;
       setStatus("Drive synced", "ok");
@@ -1588,17 +1651,19 @@
     if (!gdriveConfig.autoSync) return;
     if (gdriveState === "disconnected" || gdriveState === "conflict") return;
     if (!gdriveHasLiveToken()) {
+      setGdrivePendingUpload(true);
       if (gdriveState === "connected" || gdriveState === "syncing") {
-        gdriveMarkPaused();
+        gdriveMarkPaused("Drive paused — reconnect (1 click)", true);
       }
       return;
     }
+    setGdrivePendingUpload(true);
     clearTimeout(gdriveUploadTimer);
     gdriveUploadTimer = setTimeout(() => {
       if (gdriveConfig.autoSync && gdriveHasLiveToken()) {
         uploadToGoogleDrive({ reason: "auto" });
       } else if (gdriveState === "connected") {
-        gdriveMarkPaused();
+        gdriveMarkPaused("Drive paused — reconnect (1 click)", true);
       }
     }, GDRIVE_DEBOUNCE_MS);
   }
@@ -2965,6 +3030,7 @@
           gdriveConfig.lastSyncMs = nowMs;
           gdriveConfig.lastChecksum = localSha;
           saveGdriveConfig();
+          setGdrivePendingUpload(false);
           recordBackupSuccess(nowMs);
           gdriveState = "connected";
           gdriveStatusNote = `Up to date · ${formatDateTimeShort(nowMs)}`;
@@ -2975,11 +3041,14 @@
           return;
         }
 
-        if (gdriveConfig.lastModifiedTime && remoteMeta.modifiedTime === gdriveConfig.lastModifiedTime) {
-          // Drive unchanged since our last sync; browser has newer local edits -> upload
+        if (
+          (gdriveConfig.lastModifiedTime && remoteMeta.modifiedTime === gdriveConfig.lastModifiedTime)
+          || (getGdrivePendingUpload() && (!gdriveConfig.lastModifiedTime || remoteMeta.modifiedTime === gdriveConfig.lastModifiedTime))
+        ) {
+          // Drive unchanged since our last sync (or pending local edits queued before 401) -> upload
           const res = await uploadToGoogleDrive({ reason: "reconnect-push" });
           if (res.ok) {
-            showOk("Connected and synced your newer browser edits to Google Drive.");
+            showOk("Connected and synced your queued browser edits to Google Drive.");
             if (historyDetails.open) loadDriveSnapshots();
           }
           return;
@@ -3190,23 +3259,48 @@
       }
     });
 
-    btnConflictKeepCloud.addEventListener("click", () => {
+    btnConflictKeepCloud.addEventListener("click", async () => {
       const c = finishActiveConflict();
       if (!c) return;
       if (c.source === "gdrive") {
-        const appliedKeys = applyBundleDataToLocal(c.remoteBundle.data, c.remoteBundle.timestamps);
+        // Preserve merged schedule (tombstone-safe LWW parity with Mobile) so phone/laptop schedule edits are never lost
+        const dataToApply = { ...c.remoteBundle.data };
+        const hasAnySchedule = Boolean(
+          (c.localBundleData && c.localBundleData.schedule)
+          || (c.remoteBundle && c.remoteBundle.data && c.remoteBundle.data.schedule)
+        );
+        let mergedSchedule = null;
+        if (hasAnySchedule) {
+          mergedSchedule = mergeScheduleStates(
+            c.localBundleData ? c.localBundleData.schedule : null,
+            c.remoteBundle.data ? c.remoteBundle.data.schedule : null
+          );
+          dataToApply.schedule = mergedSchedule;
+        }
+        const appliedKeys = applyBundleDataToLocal(dataToApply, c.remoteBundle.timestamps);
         const nowMs = Date.now();
         gdriveConfig.fileId = c.remoteMeta && c.remoteMeta.id ? c.remoteMeta.id : gdriveConfig.fileId;
         gdriveConfig.lastModifiedTime = c.remoteMeta && c.remoteMeta.modifiedTime ? c.remoteMeta.modifiedTime : gdriveConfig.lastModifiedTime;
         gdriveConfig.lastSyncMs = nowMs;
-        gdriveConfig.lastChecksum = c.remoteBundle.computedSha || "";
+        gdriveConfig.lastChecksum = await sha256Hex(canonicalJsonString(collectLocalBundleData())) || c.remoteBundle.computedSha || "";
         saveGdriveConfig();
+        setGdrivePendingUpload(false);
         recordBackupSuccess(nowMs);
         gdriveState = "connected";
         gdriveStatusNote = `Restored from Drive · ${formatDateTimeShort(nowMs)}`;
         setStatus("Drive synced", "ok");
         renderGdriveSection();
-        showOk(`Restored ${appliedKeys.join(", ")} from Google Drive. Previous data saved for Undo.`);
+        // If merged schedule added local-only changes not present on Drive, push merged state back
+        const driveSchSha = c.remoteBundle.data.schedule
+          ? await sha256Hex(canonicalJsonString({ schedule: c.remoteBundle.data.schedule }))
+          : "";
+        const mergedSchSha = mergedSchedule
+          ? await sha256Hex(canonicalJsonString({ schedule: mergedSchedule }))
+          : "";
+        if (mergedSchedule && driveSchSha !== mergedSchSha && gdriveHasLiveToken()) {
+          await uploadToGoogleDrive({ reason: "conflict-keep-cloud-merged-schedule" });
+        }
+        showOk(`Restored ${appliedKeys.join(", ")} from Google Drive${mergedSchedule ? " (merged schedule preserved)" : ""}. Previous data saved for Undo.`);
         notifyUser(`Restored ${appliedKeys.length} modules from Drive`);
         return;
       }
@@ -3439,26 +3533,41 @@
     });
 
     btnRestoreUndo.addEventListener("click", () => {
+      if (!lastPreRestoreBackup) {
+        lastPreRestoreBackup = loadPreRestoreSnapshotFromStorage();
+      }
       if (!lastPreRestoreBackup) return;
       const nowMs = Date.now();
       for (const [ak, entry] of Object.entries(lastPreRestoreBackup)) {
         if (!KEY_MAP[ak]) continue;
         if (entry && entry.existed && typeof entry.raw === "string") {
           localStorage.setItem(KEY_MAP[ak], entry.raw);
+          try { localStorage.setItem(`${KEY_MAP[ak]}_bak`, entry.raw); } catch {}
           setLocalTs(ak, nowMs);
           if (typeof onRemoteHandlers[ak] === "function") {
             try { onRemoteHandlers[ak](JSON.parse(entry.raw)); } catch {}
           }
+          if (config.enabled && !authFailed) {
+            try { pushNow(ak, JSON.parse(entry.raw), true); } catch {}
+          }
         } else {
           localStorage.removeItem(KEY_MAP[ak]);
+          try { localStorage.removeItem(`${KEY_MAP[ak]}_bak`); } catch {}
           localStorage.removeItem(TS_PREFIX + ak);
           if (typeof onRemoteHandlers[ak] === "function") {
             onRemoteHandlers[ak](null);
           }
         }
+        try { localStorage.removeItem(`${KEY_MAP[ak]}_pre_restore_bak`); } catch {}
       }
+      try { localStorage.removeItem(PRE_RESTORE_META_KEY); } catch {}
       lastPreRestoreBackup = null;
       btnRestoreUndo.hidden = true;
+      if (gdriveHasLiveToken() && gdriveConfig.autoSync) {
+        scheduleGdriveUpload();
+      } else if (gdriveState === "paused") {
+        setGdrivePendingUpload(true);
+      }
       showOk("Undid last restore and recovered previous local state.");
       notifyUser("Undid last restore");
     });
