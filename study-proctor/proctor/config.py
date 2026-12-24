@@ -52,8 +52,10 @@ DEFAULT_DISTRACTION_BLOCKLIST: tuple[str, ...] = (
     "x.com",
     "facebook",
     "tiktok",
+    "youtube shorts",
     "shorts",
     "reels",
+    "reel",
     "discord",
 )
 
@@ -150,6 +152,8 @@ class ProctorConfig:
     webcam_enabled: bool = True
     webcam_index: int = 0
     vision_enabled: bool = True
+    desktop_popups: bool = True
+    popup_sound: bool = True
     auto_exit_idle_sec: float = 0.0
 
     study_allowlist: list[str] = field(default_factory=lambda: list(DEFAULT_STUDY_ALLOWLIST))
@@ -181,6 +185,8 @@ class ProctorConfig:
             "webcam_enabled": self.webcam_enabled,
             "webcam_index": self.webcam_index,
             "vision_enabled": self.vision_enabled,
+            "desktop_popups": self.desktop_popups,
+            "popup_sound": self.popup_sound,
             "auto_exit_idle_sec": self.auto_exit_idle_sec,
             "study_allowlist": list(self.study_allowlist),
             "distraction_blocklist": list(self.distraction_blocklist),
@@ -223,6 +229,8 @@ class ProctorConfig:
             webcam_enabled=bool(data.get("webcam_enabled", True)),
             webcam_index=_clamp_int(data.get("webcam_index"), 0, 0, 8),
             vision_enabled=bool(data.get("vision_enabled", True)),
+            desktop_popups=bool(data.get("desktop_popups", True)),
+            popup_sound=bool(data.get("popup_sound", True)),
             auto_exit_idle_sec=_clamp_float(data.get("auto_exit_idle_sec"), 0.0, 0.0, 3600.0),
             study_allowlist=_normalize_keywords(data.get("study_allowlist"), DEFAULT_STUDY_ALLOWLIST),
             distraction_blocklist=_normalize_keywords(data.get("distraction_blocklist"), DEFAULT_DISTRACTION_BLOCKLIST),

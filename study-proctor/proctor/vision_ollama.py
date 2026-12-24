@@ -32,14 +32,17 @@ VISION_PREFERENCE_HINTS = (
 )
 
 SYSTEM_PROMPT = (
-    "You are a strict, fair study focus classifier for a Computer Science (GATE) student. "
+    "You are a strict visual-evidence-first study focus classifier. "
+    "First describe ONLY what is ACTUALLY visibly rendered on screen (do NOT guess or parrot any subject name from metadata or prompts). "
+    "Then classify strictly as study, distraction, or uncertain based on that visual evidence alone. "
     "Respond ONLY with a single compact JSON object: "
-    '{"category":"study"|"distraction"|"uncertain","confidence":0.0,"reason":"max 8 words"}. '
-    "Study includes: CS/math/engineering lectures, coding, documentation, PDFs, notes, "
-    "GATE prep, mock tests, educational YouTube videos, diagrams, search for study topics. "
-    "Distraction includes: social media feeds, reels/shorts, entertainment/movies/anime, "
-    "gaming, memes, shopping, sports highlights, unrelated gossip/vlogs. "
-    "If ambiguous or unreadable, answer uncertain."
+    '{"seen":"brief factual description of visible screen","category":"study"|"distraction"|"uncertain","confidence":0.0,"reason":"max 8 words"}. '
+    "Visual evidence of distraction: social media feeds, vertical reels/shorts, entertainment/product-review/unboxing/comedy/vlog videos, "
+    "movies/anime, gaming, memes, shopping sites, messaging/chat apps, sports highlights, unrelated browsing. "
+    "Visual evidence of study: lecture slides/blackboard/math derivations, IDE/code editor, technical documentation, textbooks/PDFs, "
+    "handwritten/typed notes, practice questions/mock tests, diagrams, terminal running code/study tools. "
+    "NEVER classify a screen as study just because a subject name appears in the user prompt or tab hint. "
+    "If truly ambiguous or unreadable, answer uncertain."
 )
 
 
@@ -351,9 +354,9 @@ class OllamaClassifier:
 
         try:
             prompt = (
-                f"Active app: {snapshot.app or 'unknown'}\n"
-                f"Window title: {snapshot.title or 'untitled'}\n"
-                "Classify whether the student is currently studying or distracted."
+                "Inspect the actual visible content FIRST (ignore any assumed study subject). "
+                f"Metadata -> App: {snapshot.app or 'unknown'} | Window title: {snapshot.title or 'untitled'}. "
+                "Report what is visibly on screen in 'seen', then classify strictly as study, distraction, or uncertain."
             )
             payload = {
                 "model": model,
@@ -365,7 +368,8 @@ class OllamaClassifier:
                 "keep_alive": self._config.ollama_keep_alive,
                 "options": {
                     "temperature": 0,
-                    "num_predict": 80,
+                    "num_ctx": 4096,
+                    "num_predict": 110,
                 },
             }
 

@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from proctor import VERSION  # noqa: E402
 from proctor.config import ProctorConfig, load_config, save_config  # noqa: E402
 from proctor.engine import ProctorEngine  # noqa: E402
+from proctor.notifier import DesktopNotifier, build_popup_spec  # noqa: E402
 from proctor.presence import PresenceResult, WebcamPresenceDetector  # noqa: E402
 from proctor.server import create_server  # noqa: E402
 from launch_protocol import parse_protocol_action  # noqa: E402
@@ -129,6 +130,19 @@ class WindowClassificationTests(unittest.TestCase):
             classify_window(WindowSnapshot("msedge", "Funny Cat Shorts - YouTube"), self.cfg).category,
             "distraction",
         )
+        self.assertEqual(
+            classify_window(WindowSnapshot("chrome", "Watch this Reel - Instagram"), self.cfg).category,
+            "distraction",
+        )
+        self.assertEqual(
+            classify_window(WindowSnapshot("chrome", "YouTube Shorts - Google Chrome"), self.cfg).category,
+            "distraction",
+        )
+        # Word boundary ensures "reel" does NOT falsely trigger on "freelance"
+        self.assertEqual(
+            classify_window(WindowSnapshot("chrome", "Freelance Tutorial - Google Chrome"), self.cfg).category,
+            "ambiguous",
+        )
         # Generic YouTube / browser is ambiguous -> Layer 3 Ollama
         self.assertEqual(
             classify_window(WindowSnapshot("chrome", "TCP Congestion Control Lecture - YouTube"), self.cfg).category,
@@ -209,6 +223,10 @@ class OllamaClassifierTests(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertEqual(sent_images_flags, [True])
             self.assertFalse(calls[0]["think"])
+            self.assertEqual(calls[0]["options"]["num_ctx"], 4096)
+            self.assertIn("visual-evidence-first", calls[0]["system"].lower())
+            self.assertIn('"seen"', calls[0]["system"])
+            self.assertIn("ignore any assumed study subject", calls[0]["prompt"].lower())
 
             # Second identical call hits TTL cache — zero extra Ollama or screenshot calls!
             d2 = clf.classify_ambiguous(snap)
@@ -601,6 +619,175 @@ class AutoExitAndProtocolTests(unittest.TestCase):
         ]
         for bad in bad_inputs:
             self.assertIsNone(parse_protocol_action(bad), msg=f"Should reject: {bad!r}")
+
+
+class DesktopNotifierTests(unittest.TestCase):
+    def _make_engine_with_notifier(self, enabled: bool = True, sound_enabled: bool = True):
+        clock = FakeClock()
+        cfg = ProctorConfig(
+            window_poll_sec=3.0,
+            presence_poll_sec=10.0,
+            warning_cooldown_sec=25.0,
+            absent_pause_sec=30.0,
+            return_resume_sec=4.0,
+            max_strikes=3,
+            desktop_popups=enabled,
+            popup_sound=sound_enabled,
+        )
+        win = FakeWindowProvider(WindowSnapshot("code", "main.py"))
+        pres = FakePresence(available=True, present=True)
+        clf = OllamaClassifier(cfg, screenshot_fn=lambda w, q: None)
+        engine = ProctorEngine(cfg, win, pres, clf, time_fn=clock, wall_time_fn=clock)
+
+        dispatched: list[tuple[str, object]] = []
+        sounds: list[str] = []
+        notifier = DesktopNotifier(
+            engine=engine,
+            enabled=enabled,
+            sound_enabled=sound_enabled,
+            sound_fn=lambda kind: sounds.append(kind),
+            ui_dispatch_fn=lambda cmd, payload: dispatched.append((cmd, payload)),
+        )
+        notifier.attach(engine)
+        return engine, notifier, clock, win, pres, dispatched, sounds
+
+    def test_popup_specs_all_strikes_and_absent(self) -> None:
+        s1 = build_popup_spec({
+            "type": "warn",
+            "strike": 1,
+            "maxStrikes": 3,
+            "app": "chrome",
+            "reason": "Blocked app/site (reels)",
+        })
+        assert s1 is not None
+        self.assertEqual(s1.kind, "strike1")
+        self.assertEqual(s1.position, "bottom_right")
+        self.assertEqual(s1.auto_dismiss_ms, 12000)
+        self.assertIn("1/3", s1.title)
+
+        s2 = build_popup_spec({
+            "type": "warn",
+            "strike": 2,
+            "maxStrikes": 3,
+            "app": "chrome",
+            "reason": "Blocked app/site (instagram)",
+        })
+        assert s2 is not None
+        self.assertEqual(s2.kind, "strike2")
+        self.assertEqual(s2.position, "center_top")
+        self.assertEqual(s2.auto_dismiss_ms, 0)
+        self.assertIn("Final Warning (2/3)", s2.title)
+
+        s3 = build_popup_spec({
+            "type": "auto_pause_save",
+            "strike": 3,
+            "maxStrikes": 3,
+            "subtractSec": 48,
+            "app": "chrome",
+            "reason": "Blocked app/site (shorts)",
+        })
+        assert s3 is not None
+        self.assertEqual(s3.kind, "strike3")
+        self.assertEqual(s3.position, "center_top")
+        self.assertEqual(s3.auto_dismiss_ms, 0)
+        self.assertEqual(s3.subtract_sec, 48)
+
+        sa = build_popup_spec({"type": "auto_pause_absent", "absentSec": 105})
+        assert sa is not None
+        self.assertEqual(sa.kind, "absent")
+        self.assertIn("Stepped away", sa.title)
+
+    def test_hook_wiring_all_events_and_sound_respect(self) -> None:
+        engine, _, clock, win, pres, dispatched, sounds = self._make_engine_with_notifier(
+            enabled=True, sound_enabled=True
+        )
+        engine.start(subject="CN")
+        win.snap = WindowSnapshot("chrome", "Instagram Reels - Google Chrome")
+
+        # Strike 1
+        engine.tick()
+        # Strike 2
+        clock.advance(26)
+        engine.tick()
+        # Strike 3
+        clock.advance(26)
+        engine.tick()
+
+        self.assertEqual(len(dispatched), 3)
+        self.assertEqual([p.kind for _, p in dispatched], ["strike1", "strike2", "strike3"])
+        self.assertEqual(sounds, ["strike1", "strike2", "strike3"])
+
+        # Absent pause -> shows toast, return -> dismisses only absent toast
+        engine.start(subject="CN")
+        win.snap = WindowSnapshot("code", "notes.md")
+        pres.present = False
+        for _ in range(3):
+            clock.advance(10)
+            engine.tick()
+        self.assertEqual(dispatched[-1][0], "show")
+        self.assertEqual(dispatched[-1][1].kind, "absent")
+
+        pres.present = True
+        clock.advance(10)
+        engine.tick()
+        self.assertEqual(dispatched[-1], ("dismiss", "absent"))
+
+        # --no-popup / --no-sound cleanly suppresses
+        eng2, _, clk2, win2, _, disp2, snd2 = self._make_engine_with_notifier(
+            enabled=False, sound_enabled=False
+        )
+        eng2.start(subject="OS")
+        win2.snap = WindowSnapshot("chrome", "Netflix - Watch")
+        eng2.tick()
+        self.assertEqual(disp2, [])
+        self.assertEqual(snd2, [])
+        clk2.advance(1)
+
+    def test_popup_buttons_allow_and_manual_pause(self) -> None:
+        engine, notifier, clock, win, pres, dispatched, _ = self._make_engine_with_notifier()
+        engine.start(subject="TOC")
+        win.snap = WindowSnapshot("chrome", "nptel.ac.in - Reels Discussion")
+        engine.tick()
+        self.assertEqual(engine.get_status(0)["strikes"], 1)
+
+        # "This IS Study" -> allowlists current keyword & clears strike
+        notifier.trigger_this_is_study()
+        st = engine.get_status(0)
+        self.assertEqual(st["strikes"], 0)
+        self.assertIn("nptel.ac.in", st["allowlisted"])
+
+        # Re-strike then click "Pause" -> emits manual_pause & sets idle & releases camera
+        win.snap = WindowSnapshot("chrome", "Netflix Movie - Google Chrome")
+        clock.advance(26)
+        engine.tick()
+        self.assertEqual(engine.get_status(0)["strikes"], 1)
+
+        rel_before = pres.release_calls
+        notifier.trigger_pause()
+        st2 = engine.get_status(0)
+        self.assertEqual(st2["state"], "idle")
+        self.assertEqual(st2["strikes"], 0)
+        self.assertGreater(pres.release_calls, rel_before)
+        self.assertEqual(st2["events"][-1]["type"], "manual_pause")
+        self.assertIn("desktop alert", st2["events"][-1]["reason"].lower())
+
+        # "Back to Study" -> dismisses popup cleanly
+        notifier.trigger_back_to_study()
+        self.assertEqual(dispatched[-1], ("dismiss", ""))
+
+    def test_config_popup_flags_roundtrip(self) -> None:
+        cfg = ProctorConfig.from_dict({"desktop_popups": False, "popup_sound": False})
+        self.assertFalse(cfg.desktop_popups)
+        self.assertFalse(cfg.popup_sound)
+        d = cfg.to_dict()
+        self.assertFalse(d["desktop_popups"])
+        self.assertFalse(d["popup_sound"])
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "proctor_config.json"
+            save_config(cfg, p)
+            loaded = load_config(p)
+            self.assertFalse(loaded.desktop_popups)
+            self.assertFalse(loaded.popup_sound)
 
 
 if __name__ == "__main__":

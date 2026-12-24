@@ -259,6 +259,36 @@ class ProctorEngine:
             "status": self.get_status(since_seq=0),
         }
 
+    def allow_current(self, persistent: bool = False) -> dict[str, Any]:
+        """Allowlist the currently active window keyword and clear active strikes."""
+        return self.allow_keyword(keyword="", persistent=persistent)
+
+    def trigger_manual_pause(self, reason: str = "Paused from desktop alert") -> dict[str, Any]:
+        """Pause monitoring cleanly from the desktop popup & emit manual_pause to tracker.js."""
+        clean_reason = " ".join(str(reason or "").strip().split())[:140] or "Paused from desktop alert"
+        now = self._now()
+        hooks_to_run: list[tuple[EventHook, dict[str, Any]]] = []
+        with self._lock:
+            self._state = "idle"
+            self._idle_since_ts = now
+            self._last_activity_ts = now
+            self._strikes = 0
+            self._distracted_sec = 0.0
+            self._study_streak_sec = 0.0
+            self._absent_sec = 0.0
+            self._return_sec = 0.0
+            self._last_decision = {
+                "category": "idle",
+                "reason": clean_reason,
+                "source": "user_pause",
+                "confidence": 1.0,
+            }
+            hooks_to_run.extend(self._emit_event_locked("manual_pause", {"reason": clean_reason}))
+        self._presence.release()
+        if hooks_to_run:
+            self._dispatch_hooks(hooks_to_run)
+        return self.get_status(since_seq=0)
+
     def reset_strikes(self, resume_if_paused: bool = False) -> dict[str, Any]:
         with self._lock:
             self._strikes = 0

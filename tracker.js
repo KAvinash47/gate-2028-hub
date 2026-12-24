@@ -3319,6 +3319,19 @@
         showToast("Welcome back — timer resumed.");
       }
       renderProctorUI();
+    } else if (type === "manual_pause") {
+      proctorPausedForAbsence = false;
+      proctorStrikes = 0;
+      if (state.timer.running && !isBreakActive()) {
+        toggleStudyTimer(true);
+      }
+      showProctorBanner(
+        "absent",
+        "Paused from desktop alert",
+        String(ev.reason || "Timer paused from the floating desktop warning.").slice(0, 140),
+        { showAllow: false, showPause: false }
+      );
+      renderProctorUI();
     }
   }
 
