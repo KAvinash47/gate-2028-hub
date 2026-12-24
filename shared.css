@@ -1265,7 +1265,7 @@
     overflow-x: auto;
     gap: 4px;
     scrollbar-width: none;
-    justify-content: flex-end;
+    justify-content: flex-start;
     min-width: 0;
   }
 
@@ -1488,7 +1488,7 @@
   color: var(--ink-secondary);
 }
 
-/* Wave 4B: PC Backup History Drawer, Freshness Badge & 409 Conflict Resolver */
+/* Wave 4B: Google Drive Snapshot History Drawer, Freshness Badge & Conflict Resolver */
 #save-indicator.has-backup-stale {
   position: relative;
   padding-right: 18px;
@@ -1536,14 +1536,14 @@
   display: none;
 }
 
-.sync-history-summary::before {
+.sync-history-summary-left::before {
   content: "▸";
   display: inline-block;
-  margin-right: 5px;
+  margin-right: 6px;
   transition: transform 140ms ease;
 }
 
-.sync-history-details[open] .sync-history-summary::before {
+.sync-history-details[open] .sync-history-summary-left::before {
   transform: rotate(90deg);
 }
 

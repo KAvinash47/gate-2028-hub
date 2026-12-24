@@ -1,4 +1,4 @@
-/* GATE 2028 Hub — PWA Registration, Google Sign-In, Web Push Reminders & Local-First Sync Client */
+/* GATE 2028 Hub — PWA Registration, Direct Google Drive Sync (drive.file) & Optional Render/Neon Sync */
 (() => {
   "use strict";
 
@@ -21,12 +21,22 @@
   const MAX_KEEPALIVE_BYTES = 60000;
   const GIS_SCRIPT_URL = "https://accounts.google.com/gsi/client";
 
-  // PC Local Hybrid Backup (loopback daemon — never receives auth keys or session tokens)
-  const LOCAL_BACKUP_BASE = "http://127.0.0.1:8787";
-  const LOCAL_BACKUP_CFG_KEY = "gate_2028_local_backup_enabled_v1";
-  const LOCAL_BACKUP_TIMEOUT_MS = 2500;
-  const LOCAL_BACKUP_DEBOUNCE_MS = 1500;
-  const LOCAL_BACKUP_COOLDOWN_MS = 60000;
+  // Direct Google Drive Cloud Sync & Backup (drive.file scope — zero PC server, zero Render cold start)
+  const GDRIVE_CONFIG_KEY = "gate_2028_gdrive_config_v1";
+  const GDRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
+  const GDRIVE_API_BASE = "https://www.googleapis.com/drive/v3";
+  const GDRIVE_UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3";
+  const GDRIVE_FOLDER_NAME = "GATE_2028_Hub";
+  const GDRIVE_SNAPSHOTS_FOLDER_NAME = "snapshots";
+  const GDRIVE_BACKUP_FILENAME = "gate_2028_hub_backup.json";
+  const GDRIVE_CLIENT_ID_RE = /^[0-9a-zA-Z._-]+\.apps\.googleusercontent\.com$/;
+  const GDRIVE_FILE_ID_RE = /^[a-zA-Z0-9._-]{4,128}$/;
+  const GDRIVE_SNAPSHOT_NAME_RE = /^gate_2028_(\d{4}-\d{2}-\d{2})\.json$/;
+  const GDRIVE_TIMEOUT_MS = 20000;
+  const GDRIVE_DEBOUNCE_MS = 2500;
+  const GDRIVE_MAX_DAILY_SNAPSHOTS = 14;
+  const MAX_BACKUP_FILE_BYTES = 4 * 1024 * 1024;
+
   const BACKUP_FORMAT = "gate-2028-hub-backup-v1";
   const LAST_BACKUP_OK_KEY = "gate_2028_last_backup_ok_ms";
   const BACKUP_STALE_MS = 3 * 86400000;
@@ -36,29 +46,34 @@
     syllabus: "Syllabus",
     mocks: "Mocks",
   };
-  const HISTORY_FILTERS = ["all", "bundle", "planner", "tracker", "syllabus", "mocks"];
 
   let pushTimers = {};
   let retryTimers = {};
   let pendingPayloads = {};
   let retryCounts = {};
-  let localBackupTimers = {};
-  let localBackupOfflineUntil = 0;
-  let localBackupStatus = {
-    online: false,
-    checked: false,
-    lastBackupAt: null,
-    totalSnapshots: 0,
-    integrity: "unknown",
-  };
+
+  // Google Drive state — accessToken lives STRICTLY in memory, NEVER in localStorage/sessionStorage
+  let gdriveAccessToken = "";
+  let gdriveTokenExpiresAtMs = 0;
+  let gdriveTokenClient = null;
+  let gdriveTokenClientId = "";
+  let gdriveTokenWaiter = null;
+  let gdriveState = "disconnected"; // disconnected | connecting | connected | syncing | paused | conflict | error
+  let gdriveStatusNote = "";
+  let gdriveUploadTimer = null;
+  let gdriveUploadInFlight = false;
+  let gdrivePendingAutoUpload = false;
+  let gdriveSnapshotsLoadedOnce = false;
+  let gdriveConfig = loadGdriveConfig();
+
   let lastPreRestoreBackup = null;
   let pendingRestoreBundle = null;
-  let historyFilter = "all";
-  let historyLoadedOnce = false;
   let activeConflict = null;
   let conflictQueue = [];
   let openConflictResolver = null;
   let refreshFreshnessUI = null;
+  let refreshGdriveUI = null;
+  let openSyncModalFn = null;
   let swUserApprovedReload = false;
   let swReloading = false;
   let swUpdateToastVisible = false;
@@ -88,6 +103,89 @@
     reminderHour: 21,
     faceprepAlerts: true,
   };
+
+  function loadGdriveConfig() {
+    const defaults = {
+      clientId: "",
+      autoSync: true,
+      fileId: "",
+      folderId: "",
+      snapshotsFolderId: "",
+      lastModifiedTime: "",
+      lastSyncMs: 0,
+      lastChecksum: "",
+      lastSnapshotDate: "",
+    };
+    try {
+      const raw = localStorage.getItem(GDRIVE_CONFIG_KEY);
+      if (!raw) return defaults;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return defaults;
+      const clientId = typeof parsed.clientId === "string" ? parsed.clientId.trim() : "";
+      const fileId = typeof parsed.fileId === "string" && GDRIVE_FILE_ID_RE.test(parsed.fileId) ? parsed.fileId : "";
+      const folderId = typeof parsed.folderId === "string" && GDRIVE_FILE_ID_RE.test(parsed.folderId) ? parsed.folderId : "";
+      const snapshotsFolderId = typeof parsed.snapshotsFolderId === "string" && GDRIVE_FILE_ID_RE.test(parsed.snapshotsFolderId) ? parsed.snapshotsFolderId : "";
+      const lastModifiedTime = typeof parsed.lastModifiedTime === "string" ? parsed.lastModifiedTime.slice(0, 64) : "";
+      const lastSyncMs = Number(parsed.lastSyncMs) || 0;
+      const lastChecksum = typeof parsed.lastChecksum === "string" && /^[0-9a-f]{64}$/i.test(parsed.lastChecksum)
+        ? parsed.lastChecksum.toLowerCase()
+        : "";
+      const lastSnapshotDate = typeof parsed.lastSnapshotDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(parsed.lastSnapshotDate)
+        ? parsed.lastSnapshotDate
+        : "";
+      return {
+        clientId: GDRIVE_CLIENT_ID_RE.test(clientId) ? clientId : "",
+        autoSync: parsed.autoSync !== false,
+        fileId,
+        folderId,
+        snapshotsFolderId,
+        lastModifiedTime,
+        lastSyncMs: Number.isFinite(lastSyncMs) && lastSyncMs > 0 ? Math.floor(lastSyncMs) : 0,
+        lastChecksum,
+        lastSnapshotDate,
+      };
+    } catch {
+      return defaults;
+    }
+  }
+
+  function saveGdriveConfig() {
+    try {
+      // Strictly persist only non-secret metadata — NEVER accessToken
+      const clean = {
+        clientId: GDRIVE_CLIENT_ID_RE.test(gdriveConfig.clientId) ? gdriveConfig.clientId : "",
+        autoSync: Boolean(gdriveConfig.autoSync),
+        fileId: gdriveConfig.fileId && GDRIVE_FILE_ID_RE.test(gdriveConfig.fileId) ? gdriveConfig.fileId : "",
+        folderId: gdriveConfig.folderId && GDRIVE_FILE_ID_RE.test(gdriveConfig.folderId) ? gdriveConfig.folderId : "",
+        snapshotsFolderId: gdriveConfig.snapshotsFolderId && GDRIVE_FILE_ID_RE.test(gdriveConfig.snapshotsFolderId)
+          ? gdriveConfig.snapshotsFolderId
+          : "",
+        lastModifiedTime: typeof gdriveConfig.lastModifiedTime === "string" ? gdriveConfig.lastModifiedTime.slice(0, 64) : "",
+        lastSyncMs: Number.isFinite(Number(gdriveConfig.lastSyncMs)) ? Math.floor(Number(gdriveConfig.lastSyncMs)) : 0,
+        lastChecksum: typeof gdriveConfig.lastChecksum === "string" ? gdriveConfig.lastChecksum : "",
+        lastSnapshotDate: typeof gdriveConfig.lastSnapshotDate === "string" ? gdriveConfig.lastSnapshotDate : "",
+      };
+      localStorage.setItem(GDRIVE_CONFIG_KEY, JSON.stringify(clean));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function gdriveHasLiveToken() {
+    return Boolean(gdriveAccessToken && Date.now() < gdriveTokenExpiresAtMs - 15000);
+  }
+
+  function gdriveMarkPaused(note = "Drive paused — reconnect (1 click)") {
+    gdriveAccessToken = "";
+    gdriveTokenExpiresAtMs = 0;
+    clearTimeout(gdriveUploadTimer);
+    gdriveUploadTimer = null;
+    gdrivePendingAutoUpload = false;
+    gdriveState = "paused";
+    gdriveStatusNote = note;
+    setStatus("Drive paused", "warn");
+    if (typeof refreshGdriveUI === "function") refreshGdriveUI();
+  }
 
   function loadVersions() {
     const out = Object.create(null);
@@ -284,19 +382,6 @@
     toast.hidden = false;
   }
 
-  function escHtml(val) {
-    if (window.GateShared && typeof window.GateShared.escapeHtml === "function") {
-      return window.GateShared.escapeHtml(val);
-    }
-    return String(val ?? "").replace(/[&<>"']/g, (ch) => ({
-      "&": "&amp;",
-      "<": "&lt;",
-      ">": "&gt;",
-      '"': "&quot;",
-      "'": "&#39;",
-    }[ch]));
-  }
-
   function formatBytes(n) {
     const num = Number(n) || 0;
     if (num < 1024) return `${num} B`;
@@ -313,6 +398,13 @@
       hour: "2-digit",
       minute: "2-digit",
     });
+  }
+
+  function getLocalDateKey(date = new Date()) {
+    const y = date.getFullYear();
+    const m = String(date.getMonth() + 1).padStart(2, "0");
+    const d = String(date.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
   }
 
   function getLastBackupOkMs() {
@@ -397,7 +489,7 @@
     return {
       stale: true,
       label: `Backup ${days}d ago`,
-      title: `Last verified backup was ${days} days ago (${formatDateTimeShort(lastMs)}). Download or run PC backup.`,
+      title: `Last verified backup was ${days} days ago (${formatDateTimeShort(lastMs)}). Back up to Google Drive or download JSON.`,
     };
   }
 
@@ -457,198 +549,6 @@
     }
   }
 
-  function clearRetry(appKey) {
-    clearTimeout(retryTimers[appKey]);
-    delete retryTimers[appKey];
-    retryCounts[appKey] = 0;
-  }
-
-  function scheduleRetry(appKey) {
-    if (!config.enabled || authFailed || !pendingPayloads[appKey]) return;
-    const attempt = (retryCounts[appKey] || 0) + 1;
-    if (attempt > MAX_RETRIES) {
-      setStatus("Saved locally (retry on reconnect)", "warn");
-      return;
-    }
-    retryCounts[appKey] = attempt;
-    const delay = BASE_BACKOFF_MS * Math.pow(2, attempt - 1);
-    clearTimeout(retryTimers[appKey]);
-    retryTimers[appKey] = setTimeout(() => {
-      if (pendingPayloads[appKey]) {
-        pushNow(appKey, pendingPayloads[appKey]);
-      }
-    }, delay);
-  }
-
-  async function warmupServer() {
-    if (!config.enabled || !isValidApiBase(config.apiBase)) return;
-    try {
-      await fetchWithTimeout(
-        buildUrl("/api/health"),
-        { method: "GET", cache: "no-store", credentials: "omit" },
-        WARMUP_TIMEOUT_MS
-      );
-    } catch {
-      // Non-blocking best-effort wakeup for Render Free cold start
-    }
-  }
-
-  async function handleConflict(appKey, payload, res, localTs, conflictRetried) {
-    const conflict = await res.json().catch(() => null);
-    const etagVer = parseEtagVersion(res.headers.get("ETag"));
-    const remoteVer = (conflict && Number.isInteger(Number(conflict.currentVersion)) && Number(conflict.currentVersion) >= 1)
-      ? Number(conflict.currentVersion)
-      : etagVer;
-    if (remoteVer !== null) setVersion(appKey, remoteVer);
-
-    const remoteTs = conflict ? Number(conflict.updatedAtMs) || 0 : 0;
-    const storageKey = KEY_MAP[appKey];
-
-    // Always save local conflict backup FIRST — never lose a byte
-    let localCopy = payload;
-    try {
-      const prevLocal = localStorage.getItem(storageKey);
-      if (prevLocal) {
-        localStorage.setItem(`${storageKey}_conflict_bak`, prevLocal);
-        if (!localCopy || typeof localCopy !== "object") {
-          localCopy = JSON.parse(prevLocal);
-        }
-      } else if (payload && typeof payload === "object") {
-        localStorage.setItem(`${storageKey}_conflict_bak`, JSON.stringify(payload));
-      }
-    } catch {
-      // ignore backup quota errors
-    }
-
-    const hasRemotePayload = Boolean(
-      conflict &&
-      conflict.payload &&
-      typeof conflict.payload === "object" &&
-      !Array.isArray(conflict.payload) &&
-      !hasForbiddenKeyRecursive(conflict.payload)
-    );
-
-    if (!hasRemotePayload || typeof openConflictResolver !== "function") {
-      clearRetry(appKey);
-      setStatus("Sync conflict — backup saved locally", "warn");
-      return false;
-    }
-
-    // Stop automatic retries until user explicitly chooses Keep Local or Keep Cloud
-    clearRetry(appKey);
-    setStatus("Sync conflict — review versions", "warn");
-    openConflictResolver({
-      appKey,
-      localPayload: localCopy && typeof localCopy === "object" ? localCopy : {},
-      localTs: Number(localTs) || getLocalTs(appKey) || Date.now(),
-      remotePayload: conflict.payload,
-      remoteTs,
-      remoteVer,
-      conflictRetried: Boolean(conflictRetried),
-    });
-    return false;
-  }
-
-  async function pushNow(appKey, payload, conflictRetried = false) {
-    if (!config.enabled || !KEY_MAP[appKey] || !isValidApiBase(config.apiBase)) return false;
-    if (authFailed) {
-      setStatus("Sign in or check sync key", "warn");
-      return false;
-    }
-    pendingPayloads[appKey] = payload;
-    const nowMs = getLocalTs(appKey) || Date.now();
-    setLocalTs(appKey, nowMs);
-    setStatus("Syncing...", "busy");
-
-    try {
-      const res = await fetchWithTimeout(
-        buildUrl(`/api/v1/state/${appKey}`),
-        {
-          method: "PUT",
-          credentials: "include",
-          headers: buildHeaders(appKey, true),
-          body: JSON.stringify({ payload, updatedAtMs: nowMs }),
-        },
-        SYNC_TIMEOUT_MS,
-        () => setStatus("Waking cloud server...", "busy")
-      );
-
-      if (res.status === 401) {
-        authFailed = true;
-        clearRetry(appKey);
-        setStatus("Sign in or check sync key", "warn");
-        return false;
-      }
-      if (res.status === 409) {
-        return handleConflict(appKey, payload, res, nowMs, conflictRetried);
-      }
-      if (res.status === 429) {
-        clearRetry(appKey);
-        setStatus("Sync rate-limited (try later)", "warn");
-        return false;
-      }
-      if (res.status === 413) {
-        clearRetry(appKey);
-        delete pendingPayloads[appKey];
-        setStatus("Data too large for cloud sync", "warn");
-        return false;
-      }
-      if (!res.ok) {
-        setStatus(res.status >= 500 ? "Waking cloud server..." : "Sync retry queued", "warn");
-        scheduleRetry(appKey);
-        return false;
-      }
-
-      authFailed = false;
-      delete pendingPayloads[appKey];
-      clearRetry(appKey);
-
-      const etagVer = parseEtagVersion(res.headers.get("ETag"));
-      const data = await res.json().catch(() => null);
-      if (data && Number.isFinite(Number(data.updatedAtMs))) {
-        setLocalTs(appKey, Number(data.updatedAtMs));
-      }
-      const nextVer = (data && Number.isInteger(Number(data.version)) && Number(data.version) >= 1)
-        ? Number(data.version)
-        : etagVer;
-      if (nextVer !== null) setVersion(appKey, nextVer);
-
-      if (data && data.status === "ignored_stale") {
-        await pullAndReconcile(appKey, false);
-        return true;
-      }
-      recordBackupSuccess();
-      setStatus("Cloud synced", "ok");
-      return true;
-    } catch {
-      if (!navigator.onLine) {
-        setStatus("Offline (saved locally)", "warn");
-      } else {
-        setStatus("Waking cloud server — retrying...", "busy");
-        scheduleRetry(appKey);
-      }
-      return false;
-    }
-  }
-
-  function isLocalBackupEnabled() {
-    try {
-      const raw = localStorage.getItem(LOCAL_BACKUP_CFG_KEY);
-      if (raw === null) return true; // default ON (silent best-effort)
-      return raw !== "0" && raw !== "false";
-    } catch {
-      return true;
-    }
-  }
-
-  function setLocalBackupEnabled(enabled) {
-    try {
-      localStorage.setItem(LOCAL_BACKUP_CFG_KEY, enabled ? "1" : "0");
-    } catch {
-      // ignore
-    }
-  }
-
   function hasForbiddenKeyRecursive(value, depth = 0) {
     if (depth > 64) return true;
     if (!value || typeof value !== "object") return false;
@@ -665,65 +565,35 @@
     return false;
   }
 
+  function sanitizeDeep(value, stats = { stripped: 0 }, depth = 0) {
+    if (depth > 64) return null;
+    if (value === null || typeof value !== "object") return value;
+    if (Array.isArray(value)) {
+      return value.map((item) => sanitizeDeep(item, stats, depth + 1));
+    }
+    const clean = {};
+    for (const k of Object.keys(value)) {
+      if (FORBIDDEN_KEYS.has(k)) {
+        stats.stripped += 1;
+        continue;
+      }
+      clean[k] = sanitizeDeep(value[k], stats, depth + 1);
+    }
+    return clean;
+  }
+
+  function parseSafeJson(rawText) {
+    const rawParsed = JSON.parse(rawText);
+    const stats = { stripped: 0 };
+    const value = sanitizeDeep(rawParsed, stats, 0);
+    return { value, strippedKeys: stats.stripped };
+  }
+
   function canonicalJsonString(value) {
     if (value === null || typeof value !== "object") return JSON.stringify(value);
     if (Array.isArray(value)) return `[${value.map((v) => canonicalJsonString(v)).join(",")}]`;
     const keys = Object.keys(value).filter((k) => !FORBIDDEN_KEYS.has(k)).sort();
     return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJsonString(value[k])}`).join(",")}}`;
-  }
-
-  function extractRawJsonField(rawText, fieldName) {
-    if (typeof rawText !== "string") return "";
-    const needle = `"${fieldName}"`;
-    let depth = 0;
-    let inStr = false;
-    let esc = false;
-    for (let i = 0; i < rawText.length; i++) {
-      const ch = rawText[i];
-      if (inStr) {
-        if (esc) { esc = false; continue; }
-        if (ch === "\\") { esc = true; continue; }
-        if (ch === '"') inStr = false;
-        continue;
-      }
-      if (ch === '"') {
-        if (depth === 1 && rawText.startsWith(needle, i)) {
-          let j = i + needle.length;
-          while (j < rawText.length && /\s/.test(rawText[j])) j++;
-          if (rawText[j] === ":") {
-            j++;
-            while (j < rawText.length && /\s/.test(rawText[j])) j++;
-            if (rawText[j] === "{") {
-              const start = j;
-              let d = 0;
-              let s = false;
-              let e = false;
-              for (; j < rawText.length; j++) {
-                const c = rawText[j];
-                if (s) {
-                  if (e) { e = false; continue; }
-                  if (c === "\\") { e = true; continue; }
-                  if (c === '"') s = false;
-                  continue;
-                }
-                if (c === '"') { s = true; continue; }
-                if (c === "{") d++;
-                else if (c === "}") {
-                  d--;
-                  if (d === 0) return rawText.slice(start, j + 1);
-                }
-              }
-            }
-            return "";
-          }
-        }
-        inStr = true;
-        continue;
-      }
-      if (ch === "{" || ch === "[") depth++;
-      else if (ch === "}" || ch === "]") depth--;
-    }
-    return "";
   }
 
   async function sha256Hex(text) {
@@ -743,15 +613,38 @@
       try {
         const raw = localStorage.getItem(storageKey);
         if (!raw) continue;
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && !hasForbiddenKeyRecursive(parsed)) {
-          data[appKey] = parsed;
+        const { value } = parseSafeJson(raw);
+        if (value && typeof value === "object" && !Array.isArray(value)) {
+          data[appKey] = value;
         }
       } catch {
         // skip unreadable entry
       }
     }
     return data;
+  }
+
+  async function buildVerifiedBundleObject(source = "gate-2028-hub-web") {
+    const data = collectLocalBundleData();
+    const canonical = canonicalJsonString(data);
+    const sha256 = await sha256Hex(canonical);
+    const timestamps = {};
+    for (const ak of Object.keys(KEY_MAP)) {
+      const ts = getLocalTs(ak);
+      if (ts > 0) timestamps[ak] = ts;
+    }
+    const nowMs = Date.now();
+    return {
+      format: BACKUP_FORMAT,
+      schemaVersion: 1,
+      source,
+      exportedAtMs: nowMs,
+      exportedAt: new Date(nowMs).toISOString(),
+      timestamps,
+      sha256,
+      appVersions: { ...syncVersions },
+      data,
+    };
   }
 
   function summarizeAppKey(appKey, obj) {
@@ -822,114 +715,770 @@
     return "object";
   }
 
-  function formatShortTime(isoStr) {
-    if (!isoStr) return "none yet";
-    const d = new Date(isoStr);
-    if (Number.isNaN(d.getTime())) return "saved";
-    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  }
-
-  async function probeLocalBackupHealth() {
-    try {
-      const res = await fetchWithTimeout(
-        `${LOCAL_BACKUP_BASE}/api/backup/health`,
-        { method: "GET", credentials: "omit", cache: "no-store" },
-        LOCAL_BACKUP_TIMEOUT_MS
-      );
-      if (!res.ok) {
-        localBackupStatus = { ...localBackupStatus, online: false, checked: true };
-        return localBackupStatus;
+  function summarizeBundleInline(dataMap) {
+    const parts = [];
+    for (const ak of Object.keys(KEY_MAP)) {
+      if (dataMap && dataMap[ak] && typeof dataMap[ak] === "object") {
+        parts.push(`${APP_LABELS[ak]}: ${summarizeAppKey(ak, dataMap[ak])}`);
       }
-      const data = await res.json();
-      localBackupOfflineUntil = 0;
-      localBackupStatus = {
-        online: Boolean(data.ok),
-        checked: true,
-        lastBackupAt: data.lastBackupAt || null,
-        totalSnapshots: Number(data.totalSnapshots) || 0,
-        integrity: typeof data.integrity === "string" ? data.integrity : "ok",
-      };
-      return localBackupStatus;
-    } catch {
-      localBackupStatus = { ...localBackupStatus, online: false, checked: true };
-      return localBackupStatus;
     }
+    return parts.length ? parts.join(" · ") : "Empty";
   }
 
-  async function pushLocalBackupSnapshot(appKey, payload, source = "browser", force = false) {
-    if (!KEY_MAP[appKey] && appKey !== "bundle") return { ok: false, offline: true };
-    if (!force && (!isLocalBackupEnabled() || Date.now() < localBackupOfflineUntil)) {
-      return { ok: false, skipped: true };
-    }
-    try {
-      // Strictly omit credentials and NEVER send SYNC_ACCESS_KEY or sessionToken to localhost
-      const res = await fetchWithTimeout(
-        `${LOCAL_BACKUP_BASE}/api/backup/snapshot`,
-        {
-          method: "POST",
-          credentials: "omit",
-          cache: "no-store",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            appKey,
-            payload,
-            source,
-            clientUpdatedAtMs: Date.now(),
-          }),
-        },
-        LOCAL_BACKUP_TIMEOUT_MS
-      );
-      if (!res.ok) {
-        return { ok: false, status: res.status };
+  function extractCleanBundleData(parsedObj) {
+    const inner = (parsedObj && parsedObj.data && typeof parsedObj.data === "object" && !Array.isArray(parsedObj.data))
+      ? parsedObj.data
+      : parsedObj;
+    const cleanData = {};
+    if (inner && typeof inner === "object" && !Array.isArray(inner)) {
+      for (const ak of Object.keys(KEY_MAP)) {
+        if (inner[ak] && typeof inner[ak] === "object" && !Array.isArray(inner[ak])) {
+          cleanData[ak] = inner[ak];
+        }
       }
-      const data = await res.json();
-      localBackupOfflineUntil = 0;
-      localBackupStatus = {
-        online: true,
-        checked: true,
-        lastBackupAt: data.savedAt || new Date().toISOString(),
-        totalSnapshots: Number(data.totalSnapshots) || localBackupStatus.totalSnapshots,
-        integrity: data.integrityOk === false ? "error" : "ok",
-      };
-      if (data.ok) recordBackupSuccess();
-      return data;
-    } catch {
-      localBackupOfflineUntil = Date.now() + LOCAL_BACKUP_COOLDOWN_MS;
-      localBackupStatus = { ...localBackupStatus, online: false, checked: true };
-      return { ok: false, offline: true };
+    }
+    return cleanData;
+  }
+
+  function savePreRestoreSnapshot() {
+    const snapshot = {};
+    for (const [ak, storageKey] of Object.entries(KEY_MAP)) {
+      const prev = localStorage.getItem(storageKey);
+      snapshot[ak] = prev !== null ? { existed: true, raw: prev } : { existed: false, raw: null };
+      if (prev !== null) {
+        try { localStorage.setItem(`${storageKey}_pre_restore_bak`, prev); } catch {}
+      }
+    }
+    lastPreRestoreBackup = snapshot;
+  }
+
+  function saveConflictBackupsAllKeys() {
+    for (const storageKey of Object.values(KEY_MAP)) {
+      try {
+        const prev = localStorage.getItem(storageKey);
+        if (prev !== null) {
+          localStorage.setItem(`${storageKey}_conflict_bak`, prev);
+        }
+      } catch {
+        // ignore quota errors
+      }
     }
   }
 
-  function scheduleLocalBackup(appKey, payload) {
-    if (!isLocalBackupEnabled() || !KEY_MAP[appKey]) return;
-    if (Date.now() < localBackupOfflineUntil) return;
-    clearTimeout(localBackupTimers[appKey]);
-    localBackupTimers[appKey] = setTimeout(() => {
-      pushLocalBackupSnapshot(appKey, payload, "browser", false);
-    }, LOCAL_BACKUP_DEBOUNCE_MS);
+  function applyBundleDataToLocal(cleanData, timestampsMap = null) {
+    savePreRestoreSnapshot();
+    const appliedKeys = [];
+    const nowMs = Date.now();
+    for (const [ak, obj] of Object.entries(cleanData)) {
+      if (!KEY_MAP[ak] || !obj || typeof obj !== "object" || Array.isArray(obj)) continue;
+      const sanitized = sanitizeDeep(obj);
+      const ser = JSON.stringify(sanitized);
+      localStorage.setItem(KEY_MAP[ak], ser);
+      try { localStorage.setItem(`${KEY_MAP[ak]}_bak`, ser); } catch {}
+      const ts = timestampsMap && Number(timestampsMap[ak]) > 0 ? Number(timestampsMap[ak]) : nowMs;
+      setLocalTs(ak, ts);
+      delete pendingPayloads[ak];
+      appliedKeys.push(ak);
+      if (typeof onRemoteHandlers[ak] === "function") {
+        onRemoteHandlers[ak](sanitized);
+      }
+    }
+    return appliedKeys;
   }
 
-  async function buildVerifiedBundleObject() {
-    const data = collectLocalBundleData();
-    const canonical = canonicalJsonString(data);
-    const sha256 = await sha256Hex(canonical);
-    return {
-      format: BACKUP_FORMAT,
-      exportedAt: new Date().toISOString(),
-      source: "browser",
-      origin: location.origin,
-      sha256,
-      appVersions: { ...syncVersions },
-      data,
+  // ---- Google Identity Services Loader (supports both OAuth2 Token Client & Sign-In) ----
+  function loadGoogleIdentityScript() {
+    if (window.google && window.google.accounts && (window.google.accounts.oauth2 || window.google.accounts.id)) {
+      return Promise.resolve(true);
+    }
+    if (gisLoadPromise) return gisLoadPromise;
+    gisLoadPromise = new Promise((resolve) => {
+      const existing = document.querySelector(`script[src="${GIS_SCRIPT_URL}"]`);
+      if (existing) {
+        if (window.google && window.google.accounts) {
+          resolve(true);
+          return;
+        }
+        existing.addEventListener("load", () => resolve(true), { once: true });
+        existing.addEventListener("error", () => {
+          gisLoadPromise = null;
+          resolve(false);
+        }, { once: true });
+        return;
+      }
+      const script = document.createElement("script");
+      script.src = GIS_SCRIPT_URL;
+      script.async = true;
+      script.defer = true;
+      script.addEventListener("load", () => resolve(true), { once: true });
+      script.addEventListener("error", () => {
+        gisLoadPromise = null;
+        resolve(false);
+      }, { once: true });
+      document.head.appendChild(script);
+    });
+    return gisLoadPromise;
+  }
+
+  async function requestDriveAccessToken(clientId, promptMode = "") {
+    if (!GDRIVE_CLIENT_ID_RE.test(clientId)) {
+      throw new Error("Enter a valid Google OAuth Web Client ID ending in .apps.googleusercontent.com.");
+    }
+    const ok = await loadGoogleIdentityScript();
+    if (!ok || !window.google || !window.google.accounts || !window.google.accounts.oauth2) {
+      throw new Error("Google Identity Services could not load (check network or ad-blocker).");
+    }
+    return new Promise((resolve, reject) => {
+      if (!gdriveTokenClient || gdriveTokenClientId !== clientId) {
+        gdriveTokenClientId = clientId;
+        gdriveTokenClient = window.google.accounts.oauth2.initTokenClient({
+          client_id: clientId,
+          scope: GDRIVE_SCOPE,
+          callback: (resp) => {
+            const waiter = gdriveTokenWaiter;
+            gdriveTokenWaiter = null;
+            if (!resp || resp.error || !resp.access_token) {
+              const errMsg = (resp && (resp.error_description || resp.error)) || "Google Drive authorization cancelled.";
+              if (waiter) waiter.reject(new Error(String(errMsg)));
+              return;
+            }
+            const expiresInSec = Number(resp.expires_in) || 3500;
+            gdriveAccessToken = String(resp.access_token);
+            gdriveTokenExpiresAtMs = Date.now() + expiresInSec * 1000;
+            if (waiter) waiter.resolve(gdriveAccessToken);
+          },
+          error_callback: (err) => {
+            const waiter = gdriveTokenWaiter;
+            gdriveTokenWaiter = null;
+            const errMsg = (err && (err.message || err.type)) || "Google sign-in popup was closed or blocked.";
+            if (waiter) waiter.reject(new Error(String(errMsg)));
+          },
+        });
+      }
+      if (gdriveTokenWaiter) {
+        gdriveTokenWaiter.reject(new Error("Previous authorization cancelled."));
+      }
+      gdriveTokenWaiter = { resolve, reject };
+      try {
+        gdriveTokenClient.requestAccessToken(promptMode ? { prompt: promptMode } : {});
+      } catch (err) {
+        gdriveTokenWaiter = null;
+        reject(err instanceof Error ? err : new Error("Could not open Google Drive authorization."));
+      }
+    });
+  }
+
+  // ---- Direct Google Drive REST v3 Helpers ----
+  function escapeDriveQueryValue(val) {
+    return String(val ?? "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+  }
+
+  function makeMultipartBoundary(jsonText) {
+    for (let i = 0; i < 6; i++) {
+      const bytes = new Uint8Array(12);
+      if (window.crypto && window.crypto.getRandomValues) {
+        window.crypto.getRandomValues(bytes);
+      } else {
+        for (let j = 0; j < bytes.length; j++) bytes[j] = Math.floor(Math.random() * 256);
+      }
+      const boundary = `gate2028_${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+      if (!jsonText.includes(boundary)) return boundary;
+    }
+    return `gate2028_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  async function gdriveFetch(url, options = {}) {
+    if (!gdriveHasLiveToken()) {
+      gdriveMarkPaused();
+      const err = new Error("Drive session expired — click Reconnect Google Drive.");
+      err.isAuthExpired = true;
+      throw err;
+    }
+    // Strictly isolate Google Drive requests: NEVER send cookies, X-Sync-Key, or Render sessionToken
+    const headers = new Headers(options.headers || {});
+    headers.set("Authorization", `Bearer ${gdriveAccessToken}`);
+    const res = await fetchWithTimeout(
+      url,
+      {
+        ...options,
+        headers,
+        credentials: "omit",
+        cache: "no-store",
+      },
+      GDRIVE_TIMEOUT_MS
+    );
+    if (res.status === 401) {
+      gdriveMarkPaused();
+      const err = new Error("Drive token expired — click Reconnect Google Drive (1 click).");
+      err.isAuthExpired = true;
+      throw err;
+    }
+    return res;
+  }
+
+  async function gdriveVerifyFileExists(fileId, expectFolder = false) {
+    if (!fileId || !GDRIVE_FILE_ID_RE.test(fileId)) return null;
+    try {
+      const res = await gdriveFetch(
+        `${GDRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?fields=id,name,mimeType,modifiedTime,size,trashed`
+      );
+      if (res.status === 404) return null;
+      if (!res.ok) return null;
+      const meta = await res.json();
+      if (!meta || meta.trashed || !meta.id) return null;
+      if (expectFolder && meta.mimeType !== "application/vnd.google-apps.folder") return null;
+      return meta;
+    } catch (err) {
+      if (err && err.isAuthExpired) throw err;
+      return null;
+    }
+  }
+
+  async function gdriveFindFolder(name, parentId = "") {
+    const parts = [
+      "mimeType='application/vnd.google-apps.folder'",
+      `name='${escapeDriveQueryValue(name)}'`,
+      "trashed=false",
+    ];
+    if (parentId && GDRIVE_FILE_ID_RE.test(parentId)) {
+      parts.push(`'${escapeDriveQueryValue(parentId)}' in parents`);
+    }
+    const q = encodeURIComponent(parts.join(" and "));
+    const res = await gdriveFetch(
+      `${GDRIVE_API_BASE}/files?q=${q}&pageSize=5&fields=files(id,name,modifiedTime)`
+    );
+    if (!res.ok) throw new Error(`Drive folder lookup failed (HTTP ${res.status}).`);
+    const data = await res.json();
+    const files = Array.isArray(data.files) ? data.files : [];
+    return files[0] || null;
+  }
+
+  async function gdriveCreateFolder(name, parentId = "") {
+    const metadata = {
+      name,
+      mimeType: "application/vnd.google-apps.folder",
     };
+    if (parentId && GDRIVE_FILE_ID_RE.test(parentId)) {
+      metadata.parents = [parentId];
+    }
+    const res = await gdriveFetch(
+      `${GDRIVE_API_BASE}/files?fields=id,name,modifiedTime`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(metadata),
+      }
+    );
+    if (!res.ok) throw new Error(`Could not create Drive folder "${name}" (HTTP ${res.status}).`);
+    return res.json();
+  }
+
+  async function gdriveEnsureFolder() {
+    if (gdriveConfig.folderId) {
+      const existing = await gdriveVerifyFileExists(gdriveConfig.folderId, true);
+      if (existing) return existing.id;
+    }
+    const found = await gdriveFindFolder(GDRIVE_FOLDER_NAME);
+    if (found && found.id && GDRIVE_FILE_ID_RE.test(found.id)) {
+      gdriveConfig.folderId = found.id;
+      saveGdriveConfig();
+      return found.id;
+    }
+    const created = await gdriveCreateFolder(GDRIVE_FOLDER_NAME);
+    if (!created || !created.id) throw new Error("Google Drive did not return a folder ID.");
+    gdriveConfig.folderId = created.id;
+    saveGdriveConfig();
+    return created.id;
+  }
+
+  async function gdriveEnsureSnapshotsFolder(parentFolderId) {
+    if (gdriveConfig.snapshotsFolderId) {
+      const existing = await gdriveVerifyFileExists(gdriveConfig.snapshotsFolderId, true);
+      if (existing) return existing.id;
+    }
+    const found = await gdriveFindFolder(GDRIVE_SNAPSHOTS_FOLDER_NAME, parentFolderId);
+    if (found && found.id && GDRIVE_FILE_ID_RE.test(found.id)) {
+      gdriveConfig.snapshotsFolderId = found.id;
+      saveGdriveConfig();
+      return found.id;
+    }
+    const created = await gdriveCreateFolder(GDRIVE_SNAPSHOTS_FOLDER_NAME, parentFolderId);
+    if (!created || !created.id) throw new Error("Google Drive did not return a snapshots folder ID.");
+    gdriveConfig.snapshotsFolderId = created.id;
+    saveGdriveConfig();
+    return created.id;
+  }
+
+  async function gdriveFindFileInFolder(name, folderId) {
+    const q = encodeURIComponent(
+      `name='${escapeDriveQueryValue(name)}' and '${escapeDriveQueryValue(folderId)}' in parents and trashed=false`
+    );
+    const res = await gdriveFetch(
+      `${GDRIVE_API_BASE}/files?q=${q}&pageSize=5&fields=files(id,name,modifiedTime,size)`
+    );
+    if (!res.ok) throw new Error(`Drive file lookup failed (HTTP ${res.status}).`);
+    const data = await res.json();
+    const files = Array.isArray(data.files) ? data.files : [];
+    return files[0] || null;
+  }
+
+  async function gdriveFindMainBackup(folderId) {
+    if (gdriveConfig.fileId) {
+      const existing = await gdriveVerifyFileExists(gdriveConfig.fileId, false);
+      if (existing && existing.name === GDRIVE_BACKUP_FILENAME) {
+        return existing;
+      }
+    }
+    const found = await gdriveFindFileInFolder(GDRIVE_BACKUP_FILENAME, folderId);
+    if (found && found.id && GDRIVE_FILE_ID_RE.test(found.id)) {
+      gdriveConfig.fileId = found.id;
+      saveGdriveConfig();
+      return found;
+    }
+    return null;
+  }
+
+  async function gdriveUploadJsonMultipart({ fileId = "", name, parentId = "", payloadObj }) {
+    const jsonText = JSON.stringify(payloadObj);
+    const boundary = makeMultipartBoundary(jsonText);
+    const meta = fileId
+      ? { name, mimeType: "application/json" }
+      : { name, mimeType: "application/json", ...(parentId ? { parents: [parentId] } : {}) };
+    const body = [
+      `--${boundary}`,
+      "Content-Type: application/json; charset=UTF-8",
+      "",
+      JSON.stringify(meta),
+      `--${boundary}`,
+      "Content-Type: application/json; charset=UTF-8",
+      "",
+      jsonText,
+      `--${boundary}--`,
+      "",
+    ].join("\r\n");
+
+    const url = fileId
+      ? `${GDRIVE_UPLOAD_BASE}/files/${encodeURIComponent(fileId)}?uploadType=multipart&fields=id,name,modifiedTime,size`
+      : `${GDRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id,name,modifiedTime,size`;
+
+    const res = await gdriveFetch(url, {
+      method: fileId ? "PATCH" : "POST",
+      headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
+      body,
+    });
+    if (!res.ok) {
+      throw new Error(`Drive upload failed (HTTP ${res.status}).`);
+    }
+    return res.json();
+  }
+
+  async function gdriveDownloadJsonFile(fileId) {
+    if (!fileId || !GDRIVE_FILE_ID_RE.test(fileId)) {
+      throw new Error("Invalid Google Drive file ID.");
+    }
+    const res = await gdriveFetch(
+      `${GDRIVE_API_BASE}/files/${encodeURIComponent(fileId)}?alt=media`
+    );
+    if (!res.ok) {
+      throw new Error(`Could not download file from Drive (HTTP ${res.status}).`);
+    }
+    const rawText = await res.text();
+    if (rawText.length > MAX_BACKUP_FILE_BYTES) {
+      throw new Error("Drive backup file exceeds 4 MB safety limit.");
+    }
+    let parsedRes;
+    try {
+      parsedRes = parseSafeJson(rawText);
+    } catch {
+      throw new Error("Drive backup file is not valid JSON.");
+    }
+    if (!parsedRes.value || typeof parsedRes.value !== "object" || Array.isArray(parsedRes.value)) {
+      throw new Error("Drive backup file must contain a JSON object.");
+    }
+    return parsedRes; // { value, strippedKeys }
+  }
+
+  async function gdriveListDailySnapshots(snapshotsFolderId) {
+    const q = encodeURIComponent(
+      `'${escapeDriveQueryValue(snapshotsFolderId)}' in parents and trashed=false and mimeType!='application/vnd.google-apps.folder'`
+    );
+    const res = await gdriveFetch(
+      `${GDRIVE_API_BASE}/files?q=${q}&pageSize=100&orderBy=name%20desc&fields=files(id,name,modifiedTime,size)`
+    );
+    if (!res.ok) throw new Error(`Could not list Drive snapshots (HTTP ${res.status}).`);
+    const data = await res.json();
+    const files = Array.isArray(data.files) ? data.files : [];
+    return files
+      .filter((f) => f && GDRIVE_FILE_ID_RE.test(String(f.id || "")) && GDRIVE_SNAPSHOT_NAME_RE.test(String(f.name || "")))
+      .sort((a, b) => String(b.name).localeCompare(String(a.name)));
+  }
+
+  async function gdrivePruneOldSnapshots(snapshotsFolderId) {
+    const list = await gdriveListDailySnapshots(snapshotsFolderId);
+    if (list.length <= GDRIVE_MAX_DAILY_SNAPSHOTS) return;
+    const toDelete = list.slice(GDRIVE_MAX_DAILY_SNAPSHOTS);
+    for (const oldFile of toDelete) {
+      // Extra guard: only delete matching snapshot filenames inside snapshots/
+      if (!GDRIVE_SNAPSHOT_NAME_RE.test(String(oldFile.name || ""))) continue;
+      if (!GDRIVE_FILE_ID_RE.test(String(oldFile.id || ""))) continue;
+      try {
+        await gdriveFetch(`${GDRIVE_API_BASE}/files/${encodeURIComponent(oldFile.id)}`, { method: "DELETE" });
+      } catch (err) {
+        if (err && err.isAuthExpired) throw err;
+        // best-effort pruning
+      }
+    }
+  }
+
+  async function gdriveUpsertDailySnapshot(folderId, bundle) {
+    const today = getLocalDateKey();
+    if (gdriveConfig.lastSnapshotDate === today) return false;
+    const snapshotsFolderId = await gdriveEnsureSnapshotsFolder(folderId);
+    const snapName = `gate_2028_${today}.json`;
+    const existing = await gdriveFindFileInFolder(snapName, snapshotsFolderId);
+    await gdriveUploadJsonMultipart({
+      fileId: existing && existing.id ? existing.id : "",
+      name: snapName,
+      parentId: snapshotsFolderId,
+      payloadObj: bundle,
+    });
+    gdriveConfig.lastSnapshotDate = today;
+    saveGdriveConfig();
+    await gdrivePruneOldSnapshots(snapshotsFolderId);
+    return true;
+  }
+
+  async function verifyAndSummarizeBundle(parsedValue, strippedKeys = 0, label = GDRIVE_BACKUP_FILENAME) {
+    const cleanData = extractCleanBundleData(parsedValue);
+    if (!Object.keys(cleanData).length) {
+      throw new Error("No recognized GATE 2028 data (planner, tracker, syllabus, mocks) found in backup.");
+    }
+    const timestamps = (parsedValue.timestamps && typeof parsedValue.timestamps === "object" && !Array.isArray(parsedValue.timestamps))
+      ? parsedValue.timestamps
+      : null;
+
+    let checksumOk = true;
+    let checksumMsg = "No embedded SHA-256 digest.";
+    const computed = await sha256Hex(canonicalJsonString(cleanData));
+    if (typeof parsedValue.sha256 === "string" && /^[0-9a-f]{64}$/i.test(parsedValue.sha256)) {
+      const expected = parsedValue.sha256.toLowerCase();
+      if (computed && computed === expected) {
+        checksumMsg = `SHA-256 verified (${expected.slice(0, 12)}…)`;
+      } else if (computed) {
+        checksumOk = false;
+        checksumMsg = `WARNING: SHA-256 mismatch (expected ${expected.slice(0, 10)}…).`;
+      } else {
+        checksumMsg = `Digest: ${expected.slice(0, 12)}… (WebCrypto unavailable)`;
+      }
+    }
+    if (strippedKeys > 0) {
+      checksumMsg += ` · Stripped ${strippedKeys} unsafe key${strippedKeys === 1 ? "" : "s"}`;
+    }
+
+    return {
+      data: cleanData,
+      timestamps,
+      checksumOk,
+      checksumMsg,
+      computedSha: computed,
+      exportedAtMs: Number(parsedValue.exportedAtMs) || 0,
+      filename: label,
+      strippedKeys,
+    };
+  }
+
+  async function uploadToGoogleDrive({ reason = "manual", skipDailySnapshot = false } = {}) {
+    if (!gdriveHasLiveToken()) {
+      gdriveMarkPaused();
+      return { ok: false, authExpired: true };
+    }
+    if (gdriveUploadInFlight) {
+      gdrivePendingAutoUpload = true;
+      return { ok: false, busy: true };
+    }
+    gdriveUploadInFlight = true;
+    gdriveState = "syncing";
+    gdriveStatusNote = "Uploading backup to Google Drive...";
+    setStatus("Uploading to Drive...", "busy");
+    if (typeof refreshGdriveUI === "function") refreshGdriveUI();
+
+    try {
+      const bundle = await buildVerifiedBundleObject("gate-2028-hub-web");
+      const folderId = await gdriveEnsureFolder();
+      let fileId = gdriveConfig.fileId;
+      if (fileId) {
+        const verified = await gdriveVerifyFileExists(fileId, false);
+        if (!verified || verified.name !== GDRIVE_BACKUP_FILENAME) fileId = "";
+      }
+      if (!fileId) {
+        const found = await gdriveFindFileInFolder(GDRIVE_BACKUP_FILENAME, folderId);
+        if (found && found.id) fileId = found.id;
+      }
+
+      const uploadedMeta = await gdriveUploadJsonMultipart({
+        fileId,
+        name: GDRIVE_BACKUP_FILENAME,
+        parentId: folderId,
+        payloadObj: bundle,
+      });
+
+      const nowMs = Date.now();
+      gdriveConfig.folderId = folderId;
+      gdriveConfig.fileId = uploadedMeta && uploadedMeta.id ? String(uploadedMeta.id) : fileId;
+      gdriveConfig.lastModifiedTime = uploadedMeta && uploadedMeta.modifiedTime ? String(uploadedMeta.modifiedTime) : new Date(nowMs).toISOString();
+      gdriveConfig.lastSyncMs = nowMs;
+      gdriveConfig.lastChecksum = bundle.sha256 || "";
+      saveGdriveConfig();
+
+      let snapshotCreated = false;
+      if (!skipDailySnapshot) {
+        snapshotCreated = await gdriveUpsertDailySnapshot(folderId, bundle).catch((err) => {
+          if (err && err.isAuthExpired) throw err;
+          return false;
+        });
+      }
+
+      recordBackupSuccess(nowMs);
+      gdriveState = "connected";
+      gdriveStatusNote = `Synced ${formatDateTimeShort(nowMs)}${snapshotCreated ? " · daily snapshot saved" : ""}`;
+      setStatus("Drive synced", "ok");
+      if (typeof refreshGdriveUI === "function") refreshGdriveUI();
+      return {
+        ok: true,
+        sha256: bundle.sha256 || "",
+        modules: Object.keys(bundle.data).length,
+        snapshotCreated,
+        reason,
+      };
+    } catch (err) {
+      if (err && err.isAuthExpired) {
+        return { ok: false, authExpired: true };
+      }
+      gdriveState = "error";
+      gdriveStatusNote = err && err.message ? err.message : "Google Drive upload failed.";
+      setStatus("Drive retry needed", "warn");
+      if (typeof refreshGdriveUI === "function") refreshGdriveUI();
+      return { ok: false, error: gdriveStatusNote };
+    } finally {
+      gdriveUploadInFlight = false;
+      if (gdrivePendingAutoUpload && gdriveHasLiveToken() && gdriveConfig.autoSync) {
+        gdrivePendingAutoUpload = false;
+        scheduleGdriveUpload();
+      } else {
+        gdrivePendingAutoUpload = false;
+      }
+    }
+  }
+
+  function scheduleGdriveUpload() {
+    if (!gdriveConfig.autoSync) return;
+    if (gdriveState === "disconnected" || gdriveState === "conflict") return;
+    if (!gdriveHasLiveToken()) {
+      if (gdriveState === "connected" || gdriveState === "syncing") {
+        gdriveMarkPaused();
+      }
+      return;
+    }
+    clearTimeout(gdriveUploadTimer);
+    gdriveUploadTimer = setTimeout(() => {
+      if (gdriveConfig.autoSync && gdriveHasLiveToken()) {
+        uploadToGoogleDrive({ reason: "auto" });
+      } else if (gdriveState === "connected") {
+        gdriveMarkPaused();
+      }
+    }, GDRIVE_DEBOUNCE_MS);
+  }
+
+  // ---- Optional Render / Neon Sync ----
+  function clearRetry(appKey) {
+    clearTimeout(retryTimers[appKey]);
+    delete retryTimers[appKey];
+    retryCounts[appKey] = 0;
+  }
+
+  function scheduleRetry(appKey) {
+    if (!config.enabled || authFailed || !pendingPayloads[appKey]) return;
+    const attempt = (retryCounts[appKey] || 0) + 1;
+    if (attempt > MAX_RETRIES) {
+      setStatus("Saved locally", "warn");
+      return;
+    }
+    retryCounts[appKey] = attempt;
+    const delay = BASE_BACKOFF_MS * Math.pow(2, attempt - 1);
+    clearTimeout(retryTimers[appKey]);
+    retryTimers[appKey] = setTimeout(() => {
+      if (pendingPayloads[appKey]) {
+        pushNow(appKey, pendingPayloads[appKey]);
+      }
+    }, delay);
+  }
+
+  async function warmupServer() {
+    if (!config.enabled || !isValidApiBase(config.apiBase)) return;
+    try {
+      await fetchWithTimeout(
+        buildUrl("/api/health"),
+        { method: "GET", cache: "no-store", credentials: "omit" },
+        WARMUP_TIMEOUT_MS
+      );
+    } catch {
+      // Non-blocking best-effort wakeup for Render Free cold start
+    }
+  }
+
+  async function handleConflict(appKey, payload, res, localTs, conflictRetried) {
+    const conflict = await res.json().catch(() => null);
+    const etagVer = parseEtagVersion(res.headers.get("ETag"));
+    const remoteVer = (conflict && Number.isInteger(Number(conflict.currentVersion)) && Number(conflict.currentVersion) >= 1)
+      ? Number(conflict.currentVersion)
+      : etagVer;
+    if (remoteVer !== null) setVersion(appKey, remoteVer);
+
+    const remoteTs = conflict ? Number(conflict.updatedAtMs) || 0 : 0;
+    const storageKey = KEY_MAP[appKey];
+
+    // Always save local conflict backup FIRST — never lose a byte
+    let localCopy = payload;
+    try {
+      const prevLocal = localStorage.getItem(storageKey);
+      if (prevLocal) {
+        localStorage.setItem(`${storageKey}_conflict_bak`, prevLocal);
+        if (!localCopy || typeof localCopy !== "object") {
+          localCopy = JSON.parse(prevLocal);
+        }
+      } else if (payload && typeof payload === "object") {
+        localStorage.setItem(`${storageKey}_conflict_bak`, JSON.stringify(payload));
+      }
+    } catch {
+      // ignore backup quota errors
+    }
+
+    const hasRemotePayload = Boolean(
+      conflict &&
+      conflict.payload &&
+      typeof conflict.payload === "object" &&
+      !Array.isArray(conflict.payload) &&
+      !hasForbiddenKeyRecursive(conflict.payload)
+    );
+
+    if (!hasRemotePayload || typeof openConflictResolver !== "function") {
+      clearRetry(appKey);
+      setStatus("Sync conflict", "warn");
+      return false;
+    }
+
+    clearRetry(appKey);
+    setStatus("Sync conflict", "warn");
+    openConflictResolver({
+      source: "neon",
+      appKey,
+      localPayload: localCopy && typeof localCopy === "object" ? localCopy : {},
+      localTs: Number(localTs) || getLocalTs(appKey) || Date.now(),
+      remotePayload: conflict.payload,
+      remoteTs,
+      remoteVer,
+      conflictRetried: Boolean(conflictRetried),
+    });
+    return false;
+  }
+
+  async function pushNow(appKey, payload, conflictRetried = false) {
+    if (!config.enabled || !KEY_MAP[appKey] || !isValidApiBase(config.apiBase)) return false;
+    if (authFailed) {
+      setStatus("Sign in or check sync key", "warn");
+      return false;
+    }
+    pendingPayloads[appKey] = payload;
+    const nowMs = getLocalTs(appKey) || Date.now();
+    setLocalTs(appKey, nowMs);
+    setStatus("Syncing...", "busy");
+
+    try {
+      const res = await fetchWithTimeout(
+        buildUrl(`/api/v1/state/${appKey}`),
+        {
+          method: "PUT",
+          credentials: "include",
+          headers: buildHeaders(appKey, true),
+          body: JSON.stringify({ payload, updatedAtMs: nowMs }),
+        },
+        SYNC_TIMEOUT_MS,
+        () => setStatus("Waking cloud server...", "busy")
+      );
+
+      if (res.status === 401) {
+        authFailed = true;
+        clearRetry(appKey);
+        setStatus("Sign in or check sync key", "warn");
+        return false;
+      }
+      if (res.status === 409) {
+        return handleConflict(appKey, payload, res, nowMs, conflictRetried);
+      }
+      if (res.status === 429) {
+        clearRetry(appKey);
+        setStatus("Sync rate-limited", "warn");
+        return false;
+      }
+      if (res.status === 413) {
+        clearRetry(appKey);
+        delete pendingPayloads[appKey];
+        setStatus("Data too large", "warn");
+        return false;
+      }
+      if (!res.ok) {
+        setStatus("Sync retry queued", "warn");
+        scheduleRetry(appKey);
+        return false;
+      }
+
+      authFailed = false;
+      delete pendingPayloads[appKey];
+      clearRetry(appKey);
+
+      const etagVer = parseEtagVersion(res.headers.get("ETag"));
+      const data = await res.json().catch(() => null);
+      if (data && Number.isFinite(Number(data.updatedAtMs))) {
+        setLocalTs(appKey, Number(data.updatedAtMs));
+      }
+      const nextVer = (data && Number.isInteger(Number(data.version)) && Number(data.version) >= 1)
+        ? Number(data.version)
+        : etagVer;
+      if (nextVer !== null) setVersion(appKey, nextVer);
+
+      if (data && data.status === "ignored_stale") {
+        await pullAndReconcile(appKey, false);
+        return true;
+      }
+      recordBackupSuccess();
+      setStatus(gdriveHasLiveToken() && gdriveState === "connected" ? "Drive synced" : "Cloud synced", "ok");
+      return true;
+    } catch {
+      if (!navigator.onLine) {
+        setStatus("Offline (saved locally)", "warn");
+      } else {
+        setStatus("Retrying sync...", "busy");
+        scheduleRetry(appKey);
+      }
+      return false;
+    }
   }
 
   function push(appKey, payload) {
     setLocalTs(appKey, Date.now());
     pendingPayloads[appKey] = payload;
-    scheduleLocalBackup(appKey, payload);
+    scheduleGdriveUpload();
+
     if (!config.enabled || !isValidApiBase(config.apiBase)) {
-      setStatus("Saved locally", "muted");
+      if (gdriveState === "syncing") {
+        setStatus("Uploading to Drive...", "busy");
+      } else if (gdriveState === "paused") {
+        setStatus("Drive paused", "warn");
+      } else if (gdriveState === "connected" && gdriveHasLiveToken()) {
+        setStatus(gdriveConfig.autoSync ? "Drive synced" : "Saved locally", gdriveConfig.autoSync ? "ok" : "muted");
+      } else {
+        setStatus("Saved locally", "muted");
+      }
       return;
     }
     if (authFailed) {
@@ -958,9 +1507,7 @@
           headers: buildHeaders(appKey, true),
           body,
           keepalive: true,
-        }).catch(() => {
-          // Best effort on pagehide
-        });
+        }).catch(() => {});
       } catch {
         // ignore
       }
@@ -989,7 +1536,7 @@
         return;
       }
       if (res.status === 429) {
-        setStatus("Sync rate-limited (try later)", "warn");
+        setStatus("Sync rate-limited", "warn");
         return;
       }
       if (res.status === 404) {
@@ -1003,7 +1550,7 @@
         return;
       }
       if (!res.ok) {
-        setStatus(res.status >= 500 ? "Cloud server waking — retry soon" : "Cloud unreachable", "warn");
+        setStatus("Cloud unreachable", "warn");
         return;
       }
 
@@ -1020,7 +1567,7 @@
       const localRaw = localStorage.getItem(KEY_MAP[appKey]);
 
       if (!localRaw || remoteTs > localTs) {
-        if (remote.payload && typeof remote.payload === "object" && !Array.isArray(remote.payload)) {
+        if (remote.payload && typeof remote.payload === "object" && !Array.isArray(remote.payload) && !hasForbiddenKeyRecursive(remote.payload)) {
           const ser = JSON.stringify(remote.payload);
           localStorage.setItem(KEY_MAP[appKey], ser);
           localStorage.setItem(KEY_MAP[appKey] + "_bak", ser);
@@ -1038,7 +1585,7 @@
       }
       setStatus(forceToast ? "Up to date" : "Cloud synced", "ok");
     } catch {
-      setStatus(navigator.onLine ? "Cloud server slow (saved locally)" : "Offline (saved locally)", "warn");
+      setStatus(navigator.onLine ? "Saved locally" : "Offline (saved locally)", "warn");
     }
   }
 
@@ -1143,32 +1690,6 @@
     return pushStatus;
   }
 
-  function loadGoogleIdentityScript() {
-    if (window.google && window.google.accounts && window.google.accounts.id) {
-      return Promise.resolve(true);
-    }
-    if (gisLoadPromise) return gisLoadPromise;
-    gisLoadPromise = new Promise((resolve) => {
-      const existing = document.querySelector(`script[src="${GIS_SCRIPT_URL}"]`);
-      if (existing) {
-        existing.addEventListener("load", () => resolve(true), { once: true });
-        existing.addEventListener("error", () => resolve(false), { once: true });
-        return;
-      }
-      const script = document.createElement("script");
-      script.src = GIS_SCRIPT_URL;
-      script.async = true;
-      script.defer = true;
-      script.addEventListener("load", () => resolve(true), { once: true });
-      script.addEventListener("error", () => {
-        gisLoadPromise = null;
-        resolve(false);
-      }, { once: true });
-      document.head.appendChild(script);
-    });
-    return gisLoadPromise;
-  }
-
   function register(appKey, onRemoteUpdate) {
     onRemoteHandlers[appKey] = onRemoteUpdate;
     if (config.enabled) {
@@ -1186,6 +1707,7 @@
         border: 1px solid transparent;
         border-radius: 999px;
         padding: 4px 10px;
+        white-space: nowrap;
         transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
       }
       #save-indicator:hover {
@@ -1196,12 +1718,12 @@
       #save-indicator[data-sync-tone="warn"] { color: var(--warn-ink, #a12c1d); }
       #save-indicator[data-sync-tone="busy"] { color: var(--tier2-ink, #27537c); }
       #modal-cloud-sync {
-        width: min(820px, calc(100% - 28px));
+        width: min(760px, calc(100% - 28px));
         max-height: 92vh;
       }
       #modal-cloud-sync .modal-inner {
         padding: 15px 18px;
-        gap: 9px;
+        gap: 10px;
         max-height: 92vh;
         overflow-y: auto;
       }
@@ -1225,12 +1747,16 @@
       .sync-section {
         display: flex;
         flex-direction: column;
-        gap: 6px;
-        padding: 9px 11px;
+        gap: 7px;
+        padding: 11px 12px;
         border-radius: 8px;
         background: var(--bg-paper, #f6f4ef);
         border: 1px solid var(--line-hairline, #e2ddd2);
         min-width: 0;
+      }
+      .sync-section-primary {
+        border-color: var(--signal-border, #e8a596);
+        background: var(--bg-paper, #f6f4ef);
       }
       .sync-section-wide {
         grid-column: 1 / -1;
@@ -1240,18 +1766,19 @@
         align-items: center;
         justify-content: space-between;
         gap: 8px;
+        flex-wrap: wrap;
       }
       .sync-section-title {
         margin: 0;
-        font-size: 0.78rem;
+        font-size: 0.82rem;
         font-weight: 700;
-        letter-spacing: 0.02em;
+        letter-spacing: 0.01em;
         color: var(--ink-primary, #1f1e1b);
       }
       .sync-pill {
-        font-size: 0.67rem;
+        font-size: 0.68rem;
         font-weight: 700;
-        padding: 2px 7px;
+        padding: 2px 8px;
         border-radius: 999px;
         background: var(--bg-inset, #efece4);
         color: var(--ink-secondary, #5c5952);
@@ -1265,22 +1792,128 @@
         background: var(--warn-bg, #fceae7);
         color: var(--warn-ink, #a12c1d);
       }
+      .sync-pill.is-busy {
+        background: var(--tier2-bg, #e8f0f8);
+        color: var(--tier2-ink, #27537c);
+      }
       .sync-hint {
         margin: 0;
         font-size: 0.73rem;
-        line-height: 1.36;
+        line-height: 1.38;
         color: var(--ink-secondary, #5c5952);
       }
       .sync-btn-sm {
         height: 31px;
-        padding: 0 10px;
+        padding: 0 11px;
         font-size: 0.77rem;
+        white-space: nowrap;
+      }
+      .gdrive-config-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        gap: 10px;
+        align-items: end;
+      }
+      .gdrive-auto-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        height: 34px;
+        padding: 0 10px;
+        border-radius: 6px;
+        border: 1px solid var(--line-hairline, #e2ddd2);
+        background: var(--bg-surface, #fff);
+        font-size: 0.77rem;
+        font-weight: 600;
+        color: var(--ink-primary, #1f1e1b);
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .gdrive-local-bar {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        flex-wrap: wrap;
+        padding-top: 6px;
+        border-top: 1px dashed var(--line-hairline, #e2ddd2);
+      }
+      .gdrive-local-label {
+        font-size: 0.71rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
+        color: var(--ink-tertiary, #66625a);
+        margin-right: 2px;
+      }
+      .sync-setup-steps {
+        margin: 4px 0 2px;
+        padding-left: 18px;
+        font-size: 0.74rem;
+        line-height: 1.48;
+        color: var(--ink-secondary, #5c5952);
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .sync-setup-steps code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.71rem;
+        background: var(--bg-inset, #efece4);
+        color: var(--ink-primary, #1f1e1b);
+        padding: 1px 4px;
+        border-radius: 4px;
+        word-break: break-all;
+      }
+      .sync-optional-details {
+        border: 1px solid var(--line-hairline, #e2ddd2);
+        border-radius: 8px;
+        background: var(--bg-paper, #f6f4ef);
+        padding: 7px 11px;
+      }
+      .sync-optional-summary {
+        cursor: pointer;
+        list-style: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 0.78rem;
+        font-weight: 700;
+        color: var(--ink-secondary, #5c5952);
+        user-select: none;
+      }
+      .sync-optional-summary::-webkit-details-marker {
+        display: none;
+      }
+      .sync-optional-summary-left::before {
+        content: "▸";
+        display: inline-block;
+        margin-right: 6px;
+        transition: transform 140ms ease;
+      }
+      .sync-optional-details[open] .sync-optional-summary-left::before {
+        transform: rotate(90deg);
+      }
+      .sync-optional-summary-left {
+        display: inline-flex;
+        align-items: center;
+      }
+      .sync-optional-summary:hover {
+        color: var(--ink-primary, #1f1e1b);
+      }
+      .sync-optional-body {
+        display: flex;
+        flex-direction: column;
+        gap: 9px;
+        padding-top: 9px;
+        margin-top: 7px;
+        border-top: 1px solid var(--line-hairline, #e2ddd2);
       }
       .sync-restore-preview {
         display: flex;
         flex-direction: column;
         gap: 6px;
-        padding: 8px 10px;
+        padding: 9px 11px;
         border-radius: 6px;
         background: var(--bg-surface, #fff);
         border: 1px solid var(--signal-border, #e8a596);
@@ -1300,7 +1933,7 @@
         justify-content: space-between;
         gap: 8px;
         flex-wrap: wrap;
-        padding-top: 4px;
+        padding-top: 6px;
         border-top: 1px solid var(--line-hairline, #e2ddd2);
       }
       .sync-foot-group {
@@ -1394,8 +2027,12 @@
         }
         .sync-grid,
         .sync-top-controls,
-        .sync-restore-list {
+        .sync-restore-list,
+        .gdrive-config-row {
           grid-template-columns: minmax(0, 1fr);
+        }
+        .gdrive-auto-label {
+          justify-self: start;
         }
       }
       @media (max-width: 480px) {
@@ -1418,137 +2055,173 @@
     dialog.innerHTML = `
       <form id="form-cloud-sync" class="modal-inner" method="dialog">
         <div class="modal-head">
-          <h3 id="modal-sync-title" class="modal-title">Cloud sync, sign-in, reminders &amp; PC backup</h3>
+          <h3 id="modal-sync-title" class="modal-title">Google Drive Cloud Backup &amp; Sync</h3>
           <button class="icon-btn" type="button" id="btn-sync-close" aria-label="Close">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
           </button>
         </div>
-        <p class="modal-desc">Hybrid Neon Postgres sync + PC local backup (127.0.0.1:8787). Auth keys are never sent to the local backup server.</p>
+        <p class="modal-desc">Direct browser-to-Google-Drive sync (<code>drive.file</code> scope) — zero PC server, zero Render cold start. Only accesses files created by this app in your <strong>GATE_2028_Hub</strong> folder.</p>
 
-        <div class="sync-top-controls">
-          <label class="toggle-row" style="display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:6px;background:var(--bg-paper);border:1px solid var(--line-hairline);font-size:0.82rem;cursor:pointer;min-height:38px;">
-            <input id="sync-enabled" type="checkbox">
-            <span><strong>Enable cloud sync</strong> (Neon)</span>
-          </label>
-          <label class="field" style="margin:0;">
-            <span class="field-label" style="font-size:0.74rem;">Backend API URL (HTTPS for remote)</span>
-            <input id="sync-api-base" class="input" type="url" style="height:34px;font-size:0.82rem;" placeholder="https://gate-2028-hub-api.onrender.com">
-          </label>
-        </div>
+        <!-- PRIMARY: Google Drive Cloud Sync & Backup -->
+        <section class="sync-section sync-section-primary" aria-label="Google Drive Cloud Sync">
+          <div class="sync-section-head">
+            <h4 class="sync-section-title">Google Drive Backup &amp; Sync (drive.file)</h4>
+            <span id="gdrive-status-badge" class="sync-pill">Not connected</span>
+          </div>
 
-        <div class="sync-grid">
-          <!-- Section 1: Google Sign-In -->
-          <section class="sync-section" aria-label="Google Sign-In">
-            <div class="sync-section-head">
-              <h4 class="sync-section-title">Google Sign-In (HttpOnly Session)</h4>
-              <span id="sync-google-badge" class="sync-pill">Setup needed</span>
-            </div>
-            <div id="sync-google-signed-out">
-              <div id="sync-gis-btn" class="sync-gis-slot" hidden></div>
-              <p id="sync-google-note" class="sync-hint">Add GOOGLE_CLIENT_ID in Render to enable Google Sign-In.</p>
-            </div>
-            <div id="sync-google-signed-in" hidden>
-              <div class="sync-profile">
-                <img id="sync-google-avatar" class="sync-avatar" alt="" hidden>
-                <div class="sync-profile-meta">
-                  <span id="sync-google-name" class="sync-profile-name"></span>
-                  <span id="sync-google-email" class="sync-profile-email"></span>
-                </div>
-              </div>
-              <div class="sync-row" style="margin-top:6px;">
-                <button id="btn-google-migrate" class="btn btn-secondary sync-btn-sm" type="button">Migrate legacy data</button>
-                <button id="btn-google-signout" class="btn btn-ghost sync-btn-sm" type="button">Sign out</button>
-              </div>
-            </div>
-          </section>
-
-          <!-- Section 2: Legacy Sync Key Fallback -->
-          <section class="sync-section" aria-label="Legacy Sync Key">
-            <div class="sync-section-head">
-              <h4 class="sync-section-title">Legacy Sync Key (X-Sync-Key)</h4>
-              <span id="sync-legacy-badge" class="sync-pill">Fallback ready</span>
-            </div>
+          <div class="gdrive-config-row">
             <label class="field" style="margin:0;">
-              <span class="field-label" style="font-size:0.74rem;">Sync Access Key (also for legacy migration)</span>
-              <input id="sync-access-key" class="input" type="password" autocomplete="off" style="height:34px;font-size:0.82rem;" placeholder="Your server SYNC_ACCESS_KEY">
+              <span class="field-label" style="font-size:0.73rem;">Google OAuth Web Client ID</span>
+              <input id="gdrive-client-id" class="input" type="text" autocomplete="off" spellcheck="false" style="height:34px;font-size:0.8rem;" placeholder="123456789-abcdef.apps.googleusercontent.com">
             </label>
-          </section>
+            <label class="gdrive-auto-label" title="Auto-upload 2.5s after edits while connected">
+              <input id="gdrive-auto-sync" type="checkbox" checked>
+              <span>Auto-sync</span>
+            </label>
+          </div>
 
-          <!-- Section 3: Web Push Reminders -->
-          <section class="sync-section sync-section-wide" aria-label="Push Reminders">
-            <div class="sync-section-head">
-              <h4 class="sync-section-title">Push Reminders (VAPID Web Push)</h4>
-              <span id="sync-push-badge" class="sync-pill">Off</span>
-            </div>
-            <div class="sync-push-grid">
-              <div class="sync-row" style="gap:14px;">
-                <label style="display:flex;align-items:center;gap:6px;font-size:0.8rem;cursor:pointer;">
-                  <input id="push-enabled-toggle" type="checkbox">
-                  <span><strong>Enable Reminders</strong></span>
-                </label>
-                <label style="display:flex;align-items:center;gap:6px;font-size:0.79rem;cursor:pointer;">
-                  <input id="push-faceprep-toggle" type="checkbox" checked>
-                  <span>Sat FacePrep 10 AM</span>
-                </label>
-              </div>
-              <div class="sync-row">
-                <select id="push-reminder-hour" class="input sync-hour-select" aria-label="Daily reminder hour (IST)">
-                  ${hourOptions}
-                </select>
-                <button id="btn-push-test" class="btn btn-secondary sync-btn-sm" type="button">Send Test</button>
-              </div>
-            </div>
-            <p class="sync-hint"><span id="sync-push-meta"></span> iOS 16.4+: Share → <strong>Add to Home Screen</strong> first. Render Free sleeps after 15 min idle.</p>
-          </section>
+          <p id="gdrive-status-meta" class="sync-hint">Paste your free Google OAuth Web Client ID and click Connect Google Drive. OAuth token stays in memory only — never saved to browser storage.</p>
 
-          <!-- Section 4: PC Local Backup (Hybrid) -->
-          <section class="sync-section sync-section-wide" aria-label="PC Local Backup">
-            <div class="sync-section-head">
-              <h4 class="sync-section-title">PC Local Backup (Hybrid · 127.0.0.1:8787)</h4>
-              <span id="sync-local-badge" class="sync-pill">PC backup offline</span>
-            </div>
-            <div class="sync-push-grid">
-              <label style="display:flex;align-items:center;gap:7px;font-size:0.8rem;cursor:pointer;">
-                <input id="local-backup-enabled" type="checkbox" checked>
-                <span><strong>Auto-backup to my PC</strong> (silent best-effort; never blocks cloud sync)</span>
-              </label>
-              <span id="sync-local-meta" class="sync-hint">Checking local backup daemon...</span>
-            </div>
+          <div class="sync-row">
+            <button id="btn-gdrive-connect" class="btn btn-primary sync-btn-sm" type="button">Connect Google Drive</button>
+            <button id="btn-gdrive-backup-now" class="btn btn-secondary sync-btn-sm" type="button" disabled>Backup to Drive Now</button>
+            <button id="btn-gdrive-restore-now" class="btn btn-secondary sync-btn-sm" type="button" disabled>Restore from Drive</button>
+            <button id="btn-gdrive-disconnect" class="btn btn-ghost sync-btn-sm" type="button" hidden>Disconnect</button>
+          </div>
+
+          <div class="gdrive-local-bar">
+            <span class="gdrive-local-label">Manual file:</span>
+            <button id="btn-full-backup-download" class="btn btn-secondary sync-btn-sm" type="button">Download Full Backup (.json)</button>
+            <button id="btn-full-backup-restore" class="btn btn-secondary sync-btn-sm" type="button">Restore Full Backup (.json)</button>
+            <button id="btn-restore-undo" class="btn btn-ghost sync-btn-sm" type="button" hidden>Undo Last Restore</button>
+            <input id="input-full-backup-file" type="file" accept=".json,application/json" hidden>
+          </div>
+
+          <div id="sync-restore-preview" class="sync-restore-preview" hidden>
+            <strong id="sync-restore-heading">Preview backup before restoring</strong>
+            <ul id="sync-restore-list" class="sync-restore-list"></ul>
+            <p id="sync-restore-checksum" class="sync-hint"></p>
             <div class="sync-row">
-              <button id="btn-local-backup-all" class="btn btn-secondary sync-btn-sm" type="button">Backup All (PC)</button>
-              <button id="btn-full-backup-download" class="btn btn-secondary sync-btn-sm" type="button">Download Full Backup (.json)</button>
-              <button id="btn-full-backup-restore" class="btn btn-secondary sync-btn-sm" type="button">Restore Full Backup (.json)</button>
-              <button id="btn-restore-undo" class="btn btn-ghost sync-btn-sm" type="button" hidden>Undo Last Restore</button>
-              <input id="input-full-backup-file" type="file" accept=".json,application/json" hidden>
+              <button id="btn-restore-confirm" class="btn btn-primary sync-btn-sm" type="button">Confirm Restore</button>
+              <button id="btn-restore-cancel" class="btn btn-ghost sync-btn-sm" type="button">Cancel</button>
             </div>
-            <div id="sync-restore-preview" class="sync-restore-preview" hidden>
-              <strong id="sync-restore-heading">Preview backup before restoring</strong>
-              <ul id="sync-restore-list" class="sync-restore-list"></ul>
-              <p id="sync-restore-checksum" class="sync-hint"></p>
-              <div class="sync-row">
-                <button id="btn-restore-confirm" class="btn btn-primary sync-btn-sm" type="button">Confirm Restore</button>
-                <button id="btn-restore-cancel" class="btn btn-ghost sync-btn-sm" type="button">Cancel</button>
+          </div>
+
+          <details id="sync-history-details" class="sync-history-details">
+            <summary class="sync-history-summary">
+              <span class="sync-history-summary-left">Browse Drive Daily Snapshots</span>
+              <span id="sync-history-count" class="sync-history-count">Last 14 days</span>
+            </summary>
+            <div class="sync-history-body">
+              <div class="sync-history-bar">
+                <span class="sync-hint">Folder: <code>GATE_2028_Hub/snapshots/</code> (1 rolling file/day, max 14)</span>
+                <button id="btn-history-refresh" class="btn btn-ghost sync-btn-sm" type="button">Refresh</button>
+              </div>
+              <div id="sync-history-list" class="sync-history-list" aria-live="polite">
+                <div class="sync-history-empty">Connect Google Drive and expand to browse daily snapshots.</div>
               </div>
             </div>
-            <details id="sync-history-details" class="sync-history-details">
-              <summary class="sync-history-summary">
-                <span class="sync-history-summary-left">Browse PC Snapshot History</span>
-                <span id="sync-history-count" class="sync-history-count"></span>
-              </summary>
-              <div class="sync-history-body">
-                <div class="sync-history-bar">
-                  <div id="sync-history-filters" class="sync-filter-pills" role="group" aria-label="Filter snapshots by app">
-                    ${HISTORY_FILTERS.map((k) => `<button type="button" class="sync-filter-pill${k === "all" ? " is-active" : ""}" data-history-filter="${k}" aria-pressed="${k === "all" ? "true" : "false"}">${k === "all" ? "All" : k}</button>`).join("")}
+          </details>
+
+          <details id="gdrive-setup-details" class="sync-history-details">
+            <summary class="sync-history-summary">
+              <span class="sync-history-summary-left">3-Step Free Setup Guide (no credit card)</span>
+              <span class="sync-history-count">~2 min once</span>
+            </summary>
+            <ol class="sync-setup-steps">
+              <li>Open <strong>Google Cloud Console</strong>, create/select a project, and enable the <strong>Google Drive API</strong> (free).</li>
+              <li>Go to <strong>Credentials → Create Credentials → OAuth client ID → Web application</strong>. Add Authorized JavaScript origin <code>https://gate-2028-hub.vercel.app</code> (and <code>http://127.0.0.1:8088</code> if testing locally).</li>
+              <li>Under <strong>OAuth consent screen / Audience</strong>, add your Gmail as a <strong>Test user</strong> (scope <code>drive.file</code>). Copy the Client ID ending in <code>.apps.googleusercontent.com</code> and paste it above — never share or paste a client secret.</li>
+            </ol>
+          </details>
+        </section>
+
+        <!-- SECONDARY (COLLAPSED): Optional Render / Neon Sync & Web Push Alerts -->
+        <details id="sync-optional-details" class="sync-optional-details">
+          <summary class="sync-optional-summary">
+            <span class="sync-optional-summary-left">Optional: Render/Neon Sync &amp; Web Push Alerts</span>
+            <span id="sync-optional-badge" class="sync-pill">Off</span>
+          </summary>
+          <div class="sync-optional-body">
+            <div class="sync-top-controls">
+              <label class="toggle-row" style="display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:6px;background:var(--bg-surface);border:1px solid var(--line-hairline);font-size:0.81rem;cursor:pointer;min-height:38px;">
+                <input id="sync-enabled" type="checkbox">
+                <span><strong>Enable Render/Neon sync</strong></span>
+              </label>
+              <label class="field" style="margin:0;">
+                <span class="field-label" style="font-size:0.73rem;">Backend API URL (HTTPS for remote)</span>
+                <input id="sync-api-base" class="input" type="url" style="height:34px;font-size:0.8rem;" placeholder="https://gate-2028-hub-api.onrender.com">
+              </label>
+            </div>
+
+            <div class="sync-grid">
+              <section class="sync-section" style="background:var(--bg-surface);" aria-label="Google Sign-In">
+                <div class="sync-section-head">
+                  <h4 class="sync-section-title">Google Sign-In (HttpOnly Session)</h4>
+                  <span id="sync-google-badge" class="sync-pill">Setup needed</span>
+                </div>
+                <div id="sync-google-signed-out">
+                  <div id="sync-gis-btn" class="sync-gis-slot" hidden></div>
+                  <p id="sync-google-note" class="sync-hint">Add GOOGLE_CLIENT_ID in Render to enable Google Sign-In.</p>
+                </div>
+                <div id="sync-google-signed-in" hidden>
+                  <div class="sync-profile">
+                    <img id="sync-google-avatar" class="sync-avatar" alt="" hidden>
+                    <div class="sync-profile-meta">
+                      <span id="sync-google-name" class="sync-profile-name"></span>
+                      <span id="sync-google-email" class="sync-profile-email"></span>
+                    </div>
                   </div>
-                  <button id="btn-history-refresh" class="btn btn-ghost sync-btn-sm" type="button">Refresh</button>
+                  <div class="sync-row" style="margin-top:6px;">
+                    <button id="btn-google-migrate" class="btn btn-secondary sync-btn-sm" type="button">Migrate legacy data</button>
+                    <button id="btn-google-signout" class="btn btn-ghost sync-btn-sm" type="button">Sign out</button>
+                  </div>
                 </div>
-                <div id="sync-history-list" class="sync-history-list" aria-live="polite">
-                  <div class="sync-history-empty">Expand to load snapshots from 127.0.0.1:8787.</div>
+              </section>
+
+              <section class="sync-section" style="background:var(--bg-surface);" aria-label="Legacy Sync Key">
+                <div class="sync-section-head">
+                  <h4 class="sync-section-title">Legacy Sync Key (X-Sync-Key)</h4>
+                  <span id="sync-legacy-badge" class="sync-pill">Fallback ready</span>
                 </div>
-              </div>
-            </details>
-          </section>
-        </div>
+                <label class="field" style="margin:0;">
+                  <span class="field-label" style="font-size:0.73rem;">Sync Access Key (never sent to Google)</span>
+                  <input id="sync-access-key" class="input" type="password" autocomplete="off" style="height:34px;font-size:0.8rem;" placeholder="Your server SYNC_ACCESS_KEY">
+                </label>
+              </section>
+
+              <section class="sync-section sync-section-wide" style="background:var(--bg-surface);" aria-label="Push Reminders">
+                <div class="sync-section-head">
+                  <h4 class="sync-section-title">Push Reminders (VAPID Web Push)</h4>
+                  <span id="sync-push-badge" class="sync-pill">Off</span>
+                </div>
+                <div class="sync-push-grid">
+                  <div class="sync-row" style="gap:14px;">
+                    <label style="display:flex;align-items:center;gap:6px;font-size:0.8rem;cursor:pointer;">
+                      <input id="push-enabled-toggle" type="checkbox">
+                      <span><strong>Enable Reminders</strong></span>
+                    </label>
+                    <label style="display:flex;align-items:center;gap:6px;font-size:0.79rem;cursor:pointer;">
+                      <input id="push-faceprep-toggle" type="checkbox" checked>
+                      <span>Sat FacePrep 10 AM</span>
+                    </label>
+                  </div>
+                  <div class="sync-row">
+                    <select id="push-reminder-hour" class="input sync-hour-select" aria-label="Daily reminder hour (IST)">
+                      ${hourOptions}
+                    </select>
+                    <button id="btn-push-test" class="btn btn-secondary sync-btn-sm" type="button">Send Test</button>
+                  </div>
+                </div>
+                <p class="sync-hint"><span id="sync-push-meta"></span> iOS 16.4+: Share → <strong>Add to Home Screen</strong> first. Render Free sleeps after 15 min idle.</p>
+              </section>
+            </div>
+
+            <div class="sync-row" style="justify-content:flex-end;">
+              <button id="btn-sync-now" class="btn btn-ghost sync-btn-sm" type="button">Sync Render now</button>
+            </div>
+          </div>
+        </details>
 
         <p id="sync-form-error" class="sync-error" role="alert" hidden></p>
         <p id="sync-form-ok" class="sync-ok" role="status" hidden></p>
@@ -1556,19 +2229,18 @@
         <div class="sync-foot-bar">
           <div class="sync-foot-group">
             <button id="btn-pwa-install" class="btn btn-secondary sync-btn-sm" type="button" hidden>Install on device</button>
-            <button id="btn-sync-now" class="btn btn-ghost sync-btn-sm" type="button">Sync now</button>
             <span id="sync-freshness-badge" class="sync-pill is-amber" hidden></span>
           </div>
           <div class="sync-foot-group">
-            <button class="btn btn-ghost sync-btn-sm" type="button" id="btn-sync-cancel">Cancel</button>
-            <button class="btn btn-primary sync-btn-sm" type="submit">Save sync settings</button>
+            <button class="btn btn-ghost sync-btn-sm" type="button" id="btn-sync-cancel">Close</button>
+            <button class="btn btn-primary sync-btn-sm" type="submit">Save settings</button>
           </div>
         </div>
       </form>
     `;
     document.body.appendChild(dialog);
 
-    // Visual 409 Conflict Resolver Modal (single shared instance)
+    // Unified Conflict Resolver Modal (supports both Google Drive bundle & Neon 409 conflicts)
     const conflictDialog = document.createElement("dialog");
     conflictDialog.id = "modal-sync-conflict";
     conflictDialog.className = "modal";
@@ -1581,11 +2253,11 @@
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
           </button>
         </div>
-        <p class="modal-desc">Your <strong id="conflict-app-label">data</strong> changed on both this device and the cloud. A safety backup of your local copy was saved automatically before showing this dialog.</p>
+        <p id="conflict-desc-text" class="modal-desc">Your <strong id="conflict-app-label">data</strong> changed in both places. A safety backup of your browser copy (<code>_conflict_bak</code>) was saved automatically before showing this dialog.</p>
         <div class="conflict-grid">
           <div class="conflict-card is-local">
             <div class="conflict-card-head">
-              <span class="conflict-card-title">Local version</span>
+              <span class="conflict-card-title">Browser version</span>
               <span class="sync-pill is-amber">This device</span>
             </div>
             <p id="conflict-local-summary" class="conflict-summary"></p>
@@ -1593,7 +2265,7 @@
           </div>
           <div class="conflict-card is-cloud">
             <div class="conflict-card-head">
-              <span class="conflict-card-title">Cloud version</span>
+              <span id="conflict-remote-title" class="conflict-card-title">Cloud version</span>
               <span id="conflict-cloud-ver" class="sync-pill">Server</span>
             </div>
             <p id="conflict-cloud-summary" class="conflict-summary"></p>
@@ -1603,12 +2275,12 @@
         <p id="conflict-feedback" class="sync-ok" role="status" hidden></p>
         <div class="conflict-actions">
           <div class="conflict-primary-row">
-            <button id="btn-conflict-keep-local" class="btn btn-primary" type="button">Keep Local (overwrite cloud)</button>
-            <button id="btn-conflict-keep-cloud" class="btn btn-secondary" type="button">Keep Cloud (use server)</button>
+            <button id="btn-conflict-keep-local" class="btn btn-primary" type="button">Keep Browser</button>
+            <button id="btn-conflict-keep-cloud" class="btn btn-secondary" type="button">Restore from Cloud</button>
           </div>
           <button id="btn-conflict-download" class="btn btn-ghost" type="button">Download Local Backup First (.json)</button>
         </div>
-        <p class="conflict-note">Closing without choosing keeps your local version safely and pauses auto-retry.</p>
+        <p class="conflict-note">Closing without choosing keeps your browser copy safely and pauses auto-upload.</p>
       </div>
     `;
     document.body.appendChild(conflictDialog);
@@ -1626,6 +2298,38 @@
       if (msg) errEl.hidden = true;
     };
 
+    // Also make sure .sync-optional-details & .sync-history-details triangles align cleanly
+    // (already styled via *-summary-left::before)
+    const gdriveBadge = dialog.querySelector("#gdrive-status-badge");
+    const gdriveClientInput = dialog.querySelector("#gdrive-client-id");
+    const gdriveAutoToggle = dialog.querySelector("#gdrive-auto-sync");
+    const gdriveMetaEl = dialog.querySelector("#gdrive-status-meta");
+    const btnGdriveConnect = dialog.querySelector("#btn-gdrive-connect");
+    const btnGdriveBackup = dialog.querySelector("#btn-gdrive-backup-now");
+    const btnGdriveRestore = dialog.querySelector("#btn-gdrive-restore-now");
+    const btnGdriveDisconnect = dialog.querySelector("#btn-gdrive-disconnect");
+
+    // Manual file backup / restore preview elements
+    const btnDownloadFull = dialog.querySelector("#btn-full-backup-download");
+    const btnRestoreFull = dialog.querySelector("#btn-full-backup-restore");
+    const btnRestoreUndo = dialog.querySelector("#btn-restore-undo");
+    const inputRestoreFile = dialog.querySelector("#input-full-backup-file");
+    const restorePreviewEl = dialog.querySelector("#sync-restore-preview");
+    const restoreHeadingEl = dialog.querySelector("#sync-restore-heading");
+    const restoreListEl = dialog.querySelector("#sync-restore-list");
+    const restoreChecksumEl = dialog.querySelector("#sync-restore-checksum");
+    const btnRestoreConfirm = dialog.querySelector("#btn-restore-confirm");
+    const btnRestoreCancel = dialog.querySelector("#btn-restore-cancel");
+    const freshnessBadge = dialog.querySelector("#sync-freshness-badge");
+
+    // Drive Daily Snapshots drawer
+    const historyDetails = dialog.querySelector("#sync-history-details");
+    const historyCountEl = dialog.querySelector("#sync-history-count");
+    const historyListEl = dialog.querySelector("#sync-history-list");
+    const btnHistoryRefresh = dialog.querySelector("#btn-history-refresh");
+
+    // Optional Render/Neon elements
+    const optionalBadge = dialog.querySelector("#sync-optional-badge");
     const googleBadge = dialog.querySelector("#sync-google-badge");
     const googleSignedOutEl = dialog.querySelector("#sync-google-signed-out");
     const googleSignedInEl = dialog.querySelector("#sync-google-signed-in");
@@ -1642,30 +2346,10 @@
     const pushMetaEl = dialog.querySelector("#sync-push-meta");
     const btnPushTest = dialog.querySelector("#btn-push-test");
 
-    // PC Local Backup elements
-    const localBadge = dialog.querySelector("#sync-local-badge");
-    const localEnabledToggle = dialog.querySelector("#local-backup-enabled");
-    const localMetaEl = dialog.querySelector("#sync-local-meta");
-    const btnLocalBackupAll = dialog.querySelector("#btn-local-backup-all");
-    const btnDownloadFull = dialog.querySelector("#btn-full-backup-download");
-    const btnRestoreFull = dialog.querySelector("#btn-full-backup-restore");
-    const btnRestoreUndo = dialog.querySelector("#btn-restore-undo");
-    const inputRestoreFile = dialog.querySelector("#input-full-backup-file");
-    const restorePreviewEl = dialog.querySelector("#sync-restore-preview");
-    const restoreHeadingEl = dialog.querySelector("#sync-restore-heading");
-    const restoreListEl = dialog.querySelector("#sync-restore-list");
-    const restoreChecksumEl = dialog.querySelector("#sync-restore-checksum");
-    const btnRestoreConfirm = dialog.querySelector("#btn-restore-confirm");
-    const btnRestoreCancel = dialog.querySelector("#btn-restore-cancel");
-    const freshnessBadge = dialog.querySelector("#sync-freshness-badge");
-    const historyDetails = dialog.querySelector("#sync-history-details");
-    const historyCountEl = dialog.querySelector("#sync-history-count");
-    const historyListEl = dialog.querySelector("#sync-history-list");
-    const historyFiltersEl = dialog.querySelector("#sync-history-filters");
-    const btnHistoryRefresh = dialog.querySelector("#btn-history-refresh");
-
     // Conflict modal elements
+    const conflictTitleEl = conflictDialog.querySelector("#modal-conflict-title");
     const conflictAppLabel = conflictDialog.querySelector("#conflict-app-label");
+    const conflictRemoteTitle = conflictDialog.querySelector("#conflict-remote-title");
     const conflictLocalSummary = conflictDialog.querySelector("#conflict-local-summary");
     const conflictLocalTime = conflictDialog.querySelector("#conflict-local-time");
     const conflictCloudVer = conflictDialog.querySelector("#conflict-cloud-ver");
@@ -1688,12 +2372,120 @@
       if (pill) {
         pill.classList.toggle("has-backup-stale", info.stale);
         pill.title = info.stale
-          ? `${info.title} — Click to configure cloud sync or PC backup`
-          : "Click to configure cloud sync, Google Sign-In, reminders, or PC backup";
+          ? `${info.title} — Click to open Google Drive Backup & Sync`
+          : "Click to configure Google Drive Cloud Backup & Sync";
       }
     }
     refreshFreshnessUI = updateFreshnessDisplay;
     updateFreshnessDisplay();
+
+    function renderRestorePreview(bundleInfo) {
+      pendingRestoreBundle = bundleInfo;
+      restoreHeadingEl.textContent = `Preview restore: ${bundleInfo.filename}`;
+      restoreListEl.textContent = "";
+      for (const ak of Object.keys(bundleInfo.data)) {
+        const li = document.createElement("li");
+        li.textContent = `${APP_LABELS[ak] || ak}: ${summarizeAppKey(ak, bundleInfo.data[ak])}`;
+        restoreListEl.appendChild(li);
+      }
+      restoreChecksumEl.textContent = bundleInfo.checksumMsg || "";
+      restoreChecksumEl.style.color = bundleInfo.checksumOk ? "var(--done-ink, #1a663d)" : "var(--warn-ink, #a12c1d)";
+      restorePreviewEl.hidden = false;
+      restorePreviewEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+
+    function renderGdriveSection() {
+      gdriveAutoToggle.checked = Boolean(gdriveConfig.autoSync);
+      btnRestoreUndo.hidden = !lastPreRestoreBackup;
+
+      // Auto-prefill publicConfig.googleClientId if user hasn't saved one yet
+      if (!gdriveClientInput.value.trim()) {
+        if (gdriveConfig.clientId) {
+          gdriveClientInput.value = gdriveConfig.clientId;
+        } else if (publicConfig.googleClientId && GDRIVE_CLIENT_ID_RE.test(publicConfig.googleClientId)) {
+          gdriveClientInput.placeholder = publicConfig.googleClientId;
+          gdriveClientInput.value = publicConfig.googleClientId;
+        }
+      }
+
+      const live = gdriveHasLiveToken();
+      if (gdriveState === "connected" && !live) {
+        gdriveState = "paused";
+        gdriveStatusNote = "Drive paused — reconnect (1 click)";
+      }
+
+      if (gdriveState === "syncing") {
+        gdriveBadge.textContent = "Uploading...";
+        gdriveBadge.className = "sync-pill is-busy";
+        btnGdriveConnect.disabled = true;
+        btnGdriveBackup.disabled = true;
+        btnGdriveRestore.disabled = true;
+        btnGdriveDisconnect.hidden = false;
+        gdriveMetaEl.textContent = gdriveStatusNote || "Syncing with GATE_2028_Hub on Google Drive...";
+      } else if (gdriveState === "connecting") {
+        gdriveBadge.textContent = "Connecting...";
+        gdriveBadge.className = "sync-pill is-busy";
+        btnGdriveConnect.disabled = true;
+        btnGdriveBackup.disabled = true;
+        btnGdriveRestore.disabled = true;
+        btnGdriveDisconnect.hidden = true;
+        gdriveMetaEl.textContent = "Waiting for Google Drive authorization...";
+      } else if (gdriveState === "connected" && live) {
+        gdriveBadge.textContent = "Drive synced";
+        gdriveBadge.className = "sync-pill is-ok";
+        btnGdriveConnect.textContent = "Reconnect Drive";
+        btnGdriveConnect.disabled = false;
+        btnGdriveBackup.disabled = false;
+        btnGdriveRestore.disabled = false;
+        btnGdriveDisconnect.hidden = false;
+        const lastTxt = gdriveConfig.lastSyncMs ? formatDateTimeShort(gdriveConfig.lastSyncMs) : "just connected";
+        gdriveMetaEl.textContent = gdriveStatusNote || `Folder: ${GDRIVE_FOLDER_NAME} · Last sync: ${lastTxt} · Token in memory only.`;
+      } else if (gdriveState === "paused") {
+        gdriveBadge.textContent = "Drive paused";
+        gdriveBadge.className = "sync-pill is-warn";
+        btnGdriveConnect.textContent = "Reconnect Google Drive";
+        btnGdriveConnect.disabled = false;
+        btnGdriveBackup.disabled = true;
+        btnGdriveRestore.disabled = true;
+        btnGdriveDisconnect.hidden = false;
+        gdriveMetaEl.textContent = gdriveStatusNote || "Drive paused — reconnect (1 click). Local data is completely safe.";
+      } else if (gdriveState === "conflict") {
+        gdriveBadge.textContent = "Conflict";
+        gdriveBadge.className = "sync-pill is-warn";
+        btnGdriveConnect.textContent = "Reconnect Google Drive";
+        btnGdriveConnect.disabled = false;
+        btnGdriveBackup.disabled = !live;
+        btnGdriveRestore.disabled = !live;
+        btnGdriveDisconnect.hidden = false;
+        gdriveMetaEl.textContent = "Choose Browser vs Google Drive copy in the conflict dialog.";
+      } else if (gdriveState === "error") {
+        gdriveBadge.textContent = "Attention";
+        gdriveBadge.className = "sync-pill is-warn";
+        btnGdriveConnect.textContent = live ? "Reconnect Drive" : "Connect Google Drive";
+        btnGdriveConnect.disabled = false;
+        btnGdriveBackup.disabled = !live;
+        btnGdriveRestore.disabled = !live;
+        btnGdriveDisconnect.hidden = !live;
+        gdriveMetaEl.textContent = gdriveStatusNote || "Could not reach Google Drive. Retry in a moment.";
+      } else {
+        gdriveBadge.textContent = "Not connected";
+        gdriveBadge.className = "sync-pill";
+        btnGdriveConnect.textContent = "Connect Google Drive";
+        btnGdriveConnect.disabled = false;
+        btnGdriveBackup.disabled = true;
+        btnGdriveRestore.disabled = true;
+        btnGdriveDisconnect.hidden = true;
+        gdriveMetaEl.textContent = gdriveConfig.lastSyncMs
+          ? `Last Drive sync: ${formatDateTimeShort(gdriveConfig.lastSyncMs)} · Click Connect Google Drive to resume.`
+          : "Paste your free Google OAuth Web Client ID and click Connect Google Drive. OAuth token stays in memory only.";
+      }
+
+      if (optionalBadge) {
+        optionalBadge.textContent = config.enabled ? "On" : "Off";
+        optionalBadge.className = config.enabled ? "sync-pill is-ok" : "sync-pill";
+      }
+    }
+    refreshGdriveUI = renderGdriveSection;
 
     function renderSnapshotHistoryEmpty(msg) {
       historyListEl.textContent = "";
@@ -1703,62 +2495,31 @@
       historyListEl.appendChild(empty);
     }
 
-    async function loadSnapshotHistory(filterKey = historyFilter) {
-      historyFilter = HISTORY_FILTERS.includes(filterKey) ? filterKey : "all";
-      historyFiltersEl.querySelectorAll("[data-history-filter]").forEach((btn) => {
-        const active = btn.dataset.historyFilter === historyFilter;
-        btn.classList.toggle("is-active", active);
-        btn.setAttribute("aria-pressed", active ? "true" : "false");
-      });
-
-      renderSnapshotHistoryEmpty("Loading snapshots from 127.0.0.1:8787...");
-      const qs = historyFilter !== "all"
-        ? `limit=50&appKey=${encodeURIComponent(historyFilter)}`
-        : "limit=50";
-
+    async function loadDriveSnapshots() {
+      if (!gdriveHasLiveToken()) {
+        historyCountEl.textContent = gdriveState === "paused" ? "paused" : "not connected";
+        renderSnapshotHistoryEmpty("Connect Google Drive to browse daily snapshots inside GATE_2028_Hub/snapshots/.");
+        return;
+      }
+      renderSnapshotHistoryEmpty("Loading daily snapshots from Google Drive...");
       try {
-        // Strictly read-only, omit credentials, NEVER send auth keys to localhost
-        const res = await fetchWithTimeout(
-          `${LOCAL_BACKUP_BASE}/api/backup/list?${qs}`,
-          { method: "GET", credentials: "omit", cache: "no-store" },
-          LOCAL_BACKUP_TIMEOUT_MS
-        );
-        if (!res.ok) {
-          historyCountEl.textContent = "";
-          renderSnapshotHistoryEmpty(`Could not load snapshot list (HTTP ${res.status}).`);
-          return;
-        }
-        const data = await res.json();
-        if (!data || !data.ok || !Array.isArray(data.snapshots)) {
-          historyCountEl.textContent = "";
-          renderSnapshotHistoryEmpty("Unexpected response from local backup server.");
-          return;
-        }
-        historyLoadedOnce = true;
-        localBackupOfflineUntil = 0;
-        const rows = data.snapshots;
-        historyCountEl.textContent = `${rows.length} shown`;
+        const folderId = await gdriveEnsureFolder();
+        const snapFolderId = await gdriveEnsureSnapshotsFolder(folderId);
+        const rows = await gdriveListDailySnapshots(snapFolderId);
+        gdriveSnapshotsLoadedOnce = true;
+        historyCountEl.textContent = `${rows.length} / ${GDRIVE_MAX_DAILY_SNAPSHOTS}`;
 
         if (!rows.length) {
-          renderSnapshotHistoryEmpty(
-            historyFilter === "all"
-              ? "No snapshots saved yet. Click Backup All (PC) to create one."
-              : `No "${historyFilter}" snapshots found.`
-          );
+          renderSnapshotHistoryEmpty("No daily snapshots yet. Click Backup to Drive Now to create today's snapshot.");
           return;
         }
 
         historyListEl.textContent = "";
-        for (const snap of rows) {
-          if (!snap || typeof snap !== "object") continue;
-          const snapId = String(snap.id ?? "");
-          if (!/^\d{1,12}$/.test(snapId)) continue;
-          const rawKey = typeof snap.appKey === "string" ? snap.appKey : "unknown";
-          const rawSrc = typeof snap.source === "string" ? snap.source.toLowerCase() : "manual";
-          const safeSrc = (rawSrc === "browser" || rawSrc === "cloud" || rawSrc === "manual") ? rawSrc : "manual";
-          const shaStr = typeof snap.sha256 === "string" && /^[0-9a-f]{8,64}$/i.test(snap.sha256)
-            ? `sha256:${snap.sha256.slice(0, 8)}…`
-            : "sha256:n/a";
+        for (const file of rows) {
+          const match = GDRIVE_SNAPSHOT_NAME_RE.exec(String(file.name || ""));
+          const dateLabel = match ? match[1] : String(file.name || "");
+          const safeId = String(file.id || "");
+          if (!GDRIVE_FILE_ID_RE.test(safeId)) continue;
 
           const rowEl = document.createElement("div");
           rowEl.className = "sync-history-row";
@@ -1768,154 +2529,221 @@
 
           const keyEl = document.createElement("span");
           keyEl.className = "sync-history-key";
-          keyEl.textContent = rawKey;
+          keyEl.textContent = dateLabel;
 
           const srcEl = document.createElement("span");
-          srcEl.className = `sync-history-src src-${safeSrc}`;
-          srcEl.textContent = safeSrc;
+          srcEl.className = "sync-history-src src-cloud";
+          srcEl.textContent = "drive";
 
-          const timeEl = document.createElement("span");
-          timeEl.className = "sync-history-time";
-          timeEl.textContent = formatDateTimeShort(snap.savedAt);
+          const nameEl = document.createElement("span");
+          nameEl.className = "sync-history-sha";
+          nameEl.textContent = String(file.name || "");
 
           const sizeEl = document.createElement("span");
           sizeEl.className = "sync-history-size";
-          sizeEl.textContent = formatBytes(snap.bytes);
+          sizeEl.textContent = formatBytes(file.size);
 
-          const shaEl = document.createElement("span");
-          shaEl.className = "sync-history-sha";
-          shaEl.title = typeof snap.sha256 === "string" ? snap.sha256 : "";
-          shaEl.textContent = shaStr;
+          const timeEl = document.createElement("span");
+          timeEl.className = "sync-history-time";
+          timeEl.textContent = formatDateTimeShort(file.modifiedTime);
 
           meta.appendChild(keyEl);
           meta.appendChild(srcEl);
-          meta.appendChild(timeEl);
+          meta.appendChild(nameEl);
           meta.appendChild(sizeEl);
-          meta.appendChild(shaEl);
+          meta.appendChild(timeEl);
 
           const restoreBtn = document.createElement("button");
           restoreBtn.type = "button";
           restoreBtn.className = "btn btn-secondary sync-btn-sm";
-          restoreBtn.dataset.restoreSnapId = snapId;
+          restoreBtn.dataset.restoreDriveId = safeId;
+          restoreBtn.dataset.restoreDriveName = String(file.name || dateLabel);
           restoreBtn.textContent = "Restore";
 
           rowEl.appendChild(meta);
           rowEl.appendChild(restoreBtn);
           historyListEl.appendChild(rowEl);
         }
-      } catch {
-        historyCountEl.textContent = "offline";
-        renderSnapshotHistoryEmpty("PC backup server offline on 127.0.0.1:8787. Start local-backup/start_backup.cmd to browse history.");
+      } catch (err) {
+        if (err && err.isAuthExpired) {
+          historyCountEl.textContent = "paused";
+          renderSnapshotHistoryEmpty("Drive paused — reconnect (1 click) to browse snapshots.");
+          return;
+        }
+        historyCountEl.textContent = "error";
+        renderSnapshotHistoryEmpty(err && err.message ? err.message : "Could not load Drive snapshots.");
       }
     }
 
-    async function previewSnapshotRestore(snapId) {
-      if (!/^\d{1,12}$/.test(String(snapId))) {
-        showErr("Invalid snapshot id.");
-        return;
-      }
+    async function previewDriveFileRestore(fileId, label, fromGdriveMain = false) {
       try {
         showErr("");
-        const res = await fetchWithTimeout(
-          `${LOCAL_BACKUP_BASE}/api/backup/restore?id=${encodeURIComponent(String(snapId))}`,
-          { method: "GET", credentials: "omit", cache: "no-store" },
-          LOCAL_BACKUP_TIMEOUT_MS
-        );
-        const rawText = await res.text().catch(() => "");
-        let data = null;
-        try { data = rawText ? JSON.parse(rawText) : null; } catch { data = null; }
-        if (!res.ok || !data || !data.ok) {
-          showErr((data && data.error) || `Could not fetch snapshot #${snapId} (HTTP ${res.status}).`);
-          return;
-        }
-        if (hasForbiddenKeyRecursive(data)) {
-          showErr("Rejected snapshot containing unsafe keys (__proto__, constructor, or prototype).");
-          return;
-        }
-        if (!data.payload || typeof data.payload !== "object" || Array.isArray(data.payload)) {
-          showErr("Snapshot payload is invalid.");
-          return;
-        }
-
-        const appKey = typeof data.appKey === "string" ? data.appKey : "";
-        let cleanData = {};
-        if (appKey === "bundle") {
-          const inner = (data.payload.data && typeof data.payload.data === "object" && !Array.isArray(data.payload.data))
-            ? data.payload.data
-            : data.payload;
-          for (const ak of Object.keys(KEY_MAP)) {
-            if (inner[ak] && typeof inner[ak] === "object" && !Array.isArray(inner[ak])) {
-              cleanData[ak] = inner[ak];
-            }
-          }
-        } else if (KEY_MAP[appKey]) {
-          cleanData[appKey] = data.payload;
-        } else {
-          showErr(`Snapshot appKey "${appKey}" is not recognized.`);
-          return;
-        }
-
-        if (!Object.keys(cleanData).length) {
-          showErr("No restorable study data found in this snapshot.");
-          return;
-        }
-
-        let checksumMsg = "No SHA-256 digest included.";
-        let checksumOk = true;
-        if (typeof data.sha256 === "string" && /^[0-9a-f]{64}$/i.test(data.sha256)) {
-          const expected = data.sha256.toLowerCase();
-          const computedCanon = await sha256Hex(canonicalJsonString(data.payload));
-          let matched = Boolean(computedCanon && computedCanon === expected);
-          if (!matched) {
-            const rawSlice = extractRawJsonField(rawText, "payload");
-            if (rawSlice) {
-              const computedRaw = await sha256Hex(rawSlice);
-              if (computedRaw && computedRaw === expected) matched = true;
-            }
-          }
-          if (matched) {
-            checksumMsg = `SHA-256 verified (sha256:${expected.slice(0, 8)}…) · ${formatDateTimeShort(data.savedAt)}`;
-          } else if (computedCanon) {
-            checksumOk = false;
-            checksumMsg = `WARNING: SHA-256 mismatch against server digest (expected ${expected.slice(0, 8)}…).`;
-          } else {
-            checksumMsg = `Server SHA-256: ${expected.slice(0, 8)}… (WebCrypto unavailable to re-verify)`;
-          }
-        }
-
-        pendingRestoreBundle = {
-          data: cleanData,
-          checksumOk,
-          filename: `PC Snapshot #${snapId} (${appKey})`,
-        };
-        restoreHeadingEl.textContent = `Preview restore: PC Snapshot #${snapId} (${appKey})`;
-        restoreListEl.textContent = "";
-        for (const ak of Object.keys(cleanData)) {
-          const li = document.createElement("li");
-          li.textContent = `${APP_LABELS[ak] || ak}: ${summarizeAppKey(ak, cleanData[ak])}`;
-          restoreListEl.appendChild(li);
-        }
-        restoreChecksumEl.textContent = checksumMsg;
-        restoreChecksumEl.style.color = checksumOk ? "var(--done-ink, #1a663d)" : "var(--warn-ink, #a12c1d)";
-        restorePreviewEl.hidden = false;
-        restorePreviewEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        const { value, strippedKeys } = await gdriveDownloadJsonFile(fileId);
+        const bundleInfo = await verifyAndSummarizeBundle(value, strippedKeys, label);
+        bundleInfo.fromGdriveMain = fromGdriveMain;
+        renderRestorePreview(bundleInfo);
         showOk("");
-      } catch {
-        showErr("PC backup server offline on 127.0.0.1:8787 while loading snapshot.");
+      } catch (err) {
+        showErr(err && err.message ? err.message : "Could not load backup from Google Drive.");
       }
     }
 
+    async function connectAndReconcileDrive() {
+      const clientId = gdriveClientInput.value.trim();
+      if (!GDRIVE_CLIENT_ID_RE.test(clientId)) {
+        showErr("Please enter a valid Google OAuth Web Client ID ending in .apps.googleusercontent.com (never a client secret).");
+        gdriveClientInput.focus();
+        return;
+      }
+
+      gdriveConfig.clientId = clientId;
+      saveGdriveConfig();
+      gdriveState = "connecting";
+      gdriveStatusNote = "";
+      renderGdriveSection();
+      showErr("");
+      showOk("");
+
+      try {
+        await requestDriveAccessToken(clientId);
+        gdriveState = "syncing";
+        gdriveStatusNote = "Checking GATE_2028_Hub folder on Google Drive...";
+        renderGdriveSection();
+
+        const folderId = await gdriveEnsureFolder();
+        const remoteMeta = await gdriveFindMainBackup(folderId);
+        const browserHasData = hasAnyUserStudyData();
+
+        if (!remoteMeta) {
+          if (browserHasData) {
+            const res = await uploadToGoogleDrive({ reason: "initial" });
+            if (res.ok) {
+              showOk(`Connected! Created GATE_2028_Hub/${GDRIVE_BACKUP_FILENAME} (${res.modules} modules).`);
+              if (historyDetails.open) loadDriveSnapshots();
+            } else if (!res.authExpired) {
+              showErr(res.error || "Could not upload initial backup to Drive.");
+            }
+          } else {
+            gdriveState = "connected";
+            gdriveStatusNote = "Connected — no Drive backup yet. Start studying or upload a backup.";
+            setStatus("Drive synced", "ok");
+            renderGdriveSection();
+            showOk("Connected to Google Drive (GATE_2028_Hub folder ready).");
+          }
+          return;
+        }
+
+        // Drive has an existing backup file
+        const { value, strippedKeys } = await gdriveDownloadJsonFile(remoteMeta.id);
+        const driveBundle = await verifyAndSummarizeBundle(value, strippedKeys, GDRIVE_BACKUP_FILENAME);
+
+        if (!browserHasData) {
+          // Cleared browser data or fresh phone — offer clean 1-click restore preview!
+          gdriveState = "connected";
+          gdriveStatusNote = "Existing Drive backup found — review preview below to restore.";
+          setStatus("Drive backup found", "busy");
+          renderGdriveSection();
+          driveBundle.fromGdriveMain = true;
+          driveBundle.driveModifiedTime = remoteMeta.modifiedTime || "";
+          renderRestorePreview(driveBundle);
+          showOk("Found your existing Google Drive backup! Review counts below and click Confirm Restore.");
+          if (historyDetails.open) loadDriveSnapshots();
+          return;
+        }
+
+        // BOTH browser and Drive have data — compare checksum & modifiedTime
+        const localData = collectLocalBundleData();
+        const localSha = await sha256Hex(canonicalJsonString(localData));
+        const driveSha = driveBundle.computedSha || "";
+
+        if (localSha && driveSha && localSha === driveSha) {
+          const nowMs = Date.now();
+          gdriveConfig.fileId = remoteMeta.id;
+          gdriveConfig.lastModifiedTime = remoteMeta.modifiedTime || "";
+          gdriveConfig.lastSyncMs = nowMs;
+          gdriveConfig.lastChecksum = localSha;
+          saveGdriveConfig();
+          recordBackupSuccess(nowMs);
+          gdriveState = "connected";
+          gdriveStatusNote = `Up to date · ${formatDateTimeShort(nowMs)}`;
+          setStatus("Drive synced", "ok");
+          renderGdriveSection();
+          showOk("Connected to Google Drive — browser and Drive backups already match.");
+          if (historyDetails.open) loadDriveSnapshots();
+          return;
+        }
+
+        if (gdriveConfig.lastModifiedTime && remoteMeta.modifiedTime === gdriveConfig.lastModifiedTime) {
+          // Drive unchanged since our last sync; browser has newer local edits -> upload
+          const res = await uploadToGoogleDrive({ reason: "reconnect-push" });
+          if (res.ok) {
+            showOk("Connected and synced your newer browser edits to Google Drive.");
+            if (historyDetails.open) loadDriveSnapshots();
+          }
+          return;
+        }
+
+        // Conflict: Drive modifiedTime differs (or fresh browser with existing data) AND checksum differs
+        saveConflictBackupsAllKeys();
+        gdriveState = "conflict";
+        setStatus("Drive conflict", "warn");
+        renderGdriveSection();
+
+        const localLatestTs = Object.keys(KEY_MAP).reduce((max, k) => Math.max(max, getLocalTs(k)), 0) || Date.now();
+        const driveTs = driveBundle.exportedAtMs || (remoteMeta.modifiedTime ? new Date(remoteMeta.modifiedTime).getTime() : 0);
+
+        openConflictResolver({
+          source: "gdrive",
+          appKey: "bundle",
+          localBundleData: localData,
+          localTs: localLatestTs,
+          remoteBundle: driveBundle,
+          remoteMeta,
+          remoteTs: driveTs,
+        });
+      } catch (err) {
+        if (err && err.isAuthExpired) {
+          showErr("Drive paused — reconnect (1 click).");
+          return;
+        }
+        gdriveState = "error";
+        gdriveStatusNote = err && err.message ? err.message : "Could not connect to Google Drive.";
+        renderGdriveSection();
+        showErr(gdriveStatusNote);
+      }
+    }
+
+    // ---- Conflict Resolver Modal ----
     function showNextConflict() {
       if (activeConflict || conflictQueue.length === 0) return;
       const entry = conflictQueue.shift();
       activeConflict = entry;
-      const label = APP_LABELS[entry.appKey] || entry.appKey;
-      conflictAppLabel.textContent = label;
-      conflictLocalSummary.textContent = summarizeAppKey(entry.appKey, entry.localPayload);
-      conflictLocalTime.textContent = `Updated: ${formatDateTimeShort(entry.localTs)}`;
-      conflictCloudVer.textContent = entry.remoteVer !== null ? `v${entry.remoteVer}` : "Server";
-      conflictCloudSummary.textContent = summarizeAppKey(entry.appKey, entry.remotePayload);
-      conflictCloudTime.textContent = `Updated: ${formatDateTimeShort(entry.remoteTs)}`;
+
+      if (entry.source === "gdrive") {
+        conflictTitleEl.textContent = "Google Drive backup conflict";
+        conflictAppLabel.textContent = "study data";
+        conflictRemoteTitle.textContent = "Google Drive";
+        conflictCloudVer.textContent = "Drive backup";
+        conflictLocalSummary.textContent = summarizeBundleInline(entry.localBundleData);
+        conflictLocalTime.textContent = `Updated: ${formatDateTimeShort(entry.localTs)}`;
+        conflictCloudSummary.textContent = summarizeBundleInline(entry.remoteBundle.data);
+        conflictCloudTime.textContent = `Modified: ${formatDateTimeShort(entry.remoteTs)}`;
+        btnConflictKeepLocal.textContent = "Keep Browser (upload to Drive)";
+        btnConflictKeepCloud.textContent = "Restore from Drive";
+      } else {
+        const label = APP_LABELS[entry.appKey] || entry.appKey;
+        conflictTitleEl.textContent = "Sync conflict detected";
+        conflictAppLabel.textContent = label;
+        conflictRemoteTitle.textContent = "Cloud version";
+        conflictCloudVer.textContent = entry.remoteVer !== null ? `v${entry.remoteVer}` : "Server";
+        conflictLocalSummary.textContent = summarizeAppKey(entry.appKey, entry.localPayload);
+        conflictLocalTime.textContent = `Updated: ${formatDateTimeShort(entry.localTs)}`;
+        conflictCloudSummary.textContent = summarizeAppKey(entry.appKey, entry.remotePayload);
+        conflictCloudTime.textContent = `Updated: ${formatDateTimeShort(entry.remoteTs)}`;
+        btnConflictKeepLocal.textContent = "Keep Browser (overwrite cloud)";
+        btnConflictKeepCloud.textContent = "Keep Cloud (use server)";
+      }
+
       conflictFeedback.hidden = true;
       conflictFeedback.textContent = "";
       if (!conflictDialog.open) {
@@ -1924,17 +2752,12 @@
     }
 
     openConflictResolver = (entry) => {
-      if (activeConflict && activeConflict.appKey === entry.appKey) {
-        // Update in place instead of stacking duplicate modal
+      const key = entry.source === "gdrive" ? "gdrive:bundle" : `neon:${entry.appKey}`;
+      if (activeConflict && (activeConflict.source === "gdrive" ? "gdrive:bundle" : `neon:${activeConflict.appKey}`) === key) {
         activeConflict = entry;
-        conflictLocalSummary.textContent = summarizeAppKey(entry.appKey, entry.localPayload);
-        conflictLocalTime.textContent = `Updated: ${formatDateTimeShort(entry.localTs)}`;
-        conflictCloudVer.textContent = entry.remoteVer !== null ? `v${entry.remoteVer}` : "Server";
-        conflictCloudSummary.textContent = summarizeAppKey(entry.appKey, entry.remotePayload);
-        conflictCloudTime.textContent = `Updated: ${formatDateTimeShort(entry.remoteTs)}`;
         return;
       }
-      const existingIdx = conflictQueue.findIndex((c) => c.appKey === entry.appKey);
+      const existingIdx = conflictQueue.findIndex((c) => (c.source === "gdrive" ? "gdrive:bundle" : `neon:${c.appKey}`) === key);
       if (existingIdx >= 0) {
         conflictQueue[existingIdx] = entry;
       } else {
@@ -1955,24 +2778,41 @@
 
     btnConflictDownload.addEventListener("click", async () => {
       if (!activeConflict) return;
-      const { appKey, localPayload } = activeConflict;
-      const dataMap = { [appKey]: localPayload };
-      const sha256 = await sha256Hex(canonicalJsonString(dataMap));
       const dateStr = new Date().toISOString().slice(0, 10);
-      downloadJsonFile(`gate-2028-${appKey}-local-conflict-${dateStr}.json`, {
-        format: BACKUP_FORMAT,
-        exportedAt: new Date().toISOString(),
-        source: "conflict-safety",
-        sha256,
-        data: dataMap,
-      });
-      conflictFeedback.textContent = "Local safety backup downloaded. Now pick Keep Local or Keep Cloud.";
+      if (activeConflict.source === "gdrive") {
+        const bundle = await buildVerifiedBundleObject("conflict-safety");
+        downloadJsonFile(`gate-2028-browser-conflict-${dateStr}.json`, bundle);
+        conflictFeedback.textContent = "Local browser backup downloaded. Now pick Keep Browser or Restore from Drive.";
+      } else {
+        const { appKey, localPayload } = activeConflict;
+        const dataMap = { [appKey]: localPayload };
+        const sha256 = await sha256Hex(canonicalJsonString(dataMap));
+        downloadJsonFile(`gate-2028-${appKey}-local-conflict-${dateStr}.json`, {
+          format: BACKUP_FORMAT,
+          exportedAt: new Date().toISOString(),
+          source: "conflict-safety",
+          sha256,
+          data: dataMap,
+        });
+        conflictFeedback.textContent = "Local safety backup downloaded. Now pick Keep Browser or Keep Cloud.";
+      }
       conflictFeedback.hidden = false;
     });
 
     btnConflictKeepLocal.addEventListener("click", async () => {
       const c = finishActiveConflict();
       if (!c) return;
+      if (c.source === "gdrive") {
+        const res = await uploadToGoogleDrive({ reason: "conflict-keep-local" });
+        if (res.ok) {
+          showOk("Kept browser data and updated Google Drive backup.");
+          notifyUser("Kept browser data & updated Drive");
+          if (historyDetails.open) loadDriveSnapshots();
+        } else if (!res.authExpired) {
+          showErr(res.error || "Could not upload to Google Drive.");
+        }
+        return;
+      }
       if (c.remoteVer !== null) setVersion(c.appKey, c.remoteVer);
       pendingPayloads[c.appKey] = c.localPayload;
       const ok = await pushNow(c.appKey, c.localPayload, true);
@@ -1984,9 +2824,26 @@
     btnConflictKeepCloud.addEventListener("click", () => {
       const c = finishActiveConflict();
       if (!c) return;
+      if (c.source === "gdrive") {
+        const appliedKeys = applyBundleDataToLocal(c.remoteBundle.data, c.remoteBundle.timestamps);
+        const nowMs = Date.now();
+        gdriveConfig.fileId = c.remoteMeta && c.remoteMeta.id ? c.remoteMeta.id : gdriveConfig.fileId;
+        gdriveConfig.lastModifiedTime = c.remoteMeta && c.remoteMeta.modifiedTime ? c.remoteMeta.modifiedTime : gdriveConfig.lastModifiedTime;
+        gdriveConfig.lastSyncMs = nowMs;
+        gdriveConfig.lastChecksum = c.remoteBundle.computedSha || "";
+        saveGdriveConfig();
+        recordBackupSuccess(nowMs);
+        gdriveState = "connected";
+        gdriveStatusNote = `Restored from Drive · ${formatDateTimeShort(nowMs)}`;
+        setStatus("Drive synced", "ok");
+        renderGdriveSection();
+        showOk(`Restored ${appliedKeys.join(", ")} from Google Drive. Previous data saved for Undo.`);
+        notifyUser(`Restored ${appliedKeys.length} modules from Drive`);
+        return;
+      }
       const storageKey = KEY_MAP[c.appKey];
       if (!storageKey || hasForbiddenKeyRecursive(c.remotePayload)) {
-        setStatus("Sync conflict — backup saved locally", "warn");
+        setStatus("Sync conflict", "warn");
         return;
       }
       const ser = JSON.stringify(c.remotePayload);
@@ -2005,8 +2862,15 @@
     const dismissConflictSafely = () => {
       const c = finishActiveConflict();
       if (!c) return;
+      if (c.source === "gdrive") {
+        gdriveState = gdriveHasLiveToken() ? "connected" : "paused";
+        gdriveStatusNote = "Conflict dismissed — browser copy kept safely (_conflict_bak saved).";
+        setStatus("Drive paused", "warn");
+        renderGdriveSection();
+        return;
+      }
       clearRetry(c.appKey);
-      setStatus("Sync conflict — backup saved locally", "warn");
+      setStatus("Sync conflict", "warn");
     };
 
     btnConflictClose.addEventListener("click", dismissConflictSafely);
@@ -2015,50 +2879,204 @@
       dismissConflictSafely();
     });
 
-    historyDetails.addEventListener("toggle", () => {
-      if (historyDetails.open) {
-        loadSnapshotHistory(historyFilter);
+    // ---- Google Drive Event Handlers ----
+    gdriveClientInput.addEventListener("change", () => {
+      const val = gdriveClientInput.value.trim();
+      if (!val) {
+        gdriveConfig.clientId = "";
+        saveGdriveConfig();
+        return;
+      }
+      if (!GDRIVE_CLIENT_ID_RE.test(val)) {
+        // Defer error banner to Connect/Save click so mid-click blur never shifts the centered modal
+        return;
+      }
+      gdriveConfig.clientId = val;
+      saveGdriveConfig();
+    });
+
+    gdriveAutoToggle.addEventListener("change", () => {
+      gdriveConfig.autoSync = gdriveAutoToggle.checked;
+      saveGdriveConfig();
+      if (gdriveConfig.autoSync) {
+        showOk("Google Drive auto-sync ON (uploads 2.5s after edits while connected).");
+      } else {
+        clearTimeout(gdriveUploadTimer);
+        showOk("Google Drive auto-sync paused (manual backups still work).");
+      }
+      renderGdriveSection();
+    });
+
+    btnGdriveConnect.addEventListener("click", connectAndReconcileDrive);
+
+    btnGdriveBackup.addEventListener("click", async () => {
+      if (!hasAnyUserStudyData()) {
+        showErr("No study data found in this browser yet to back up.");
+        return;
+      }
+      const res = await uploadToGoogleDrive({ reason: "manual" });
+      if (res.ok) {
+        const shortSha = res.sha256 ? res.sha256.slice(0, 10) : "verified";
+        showOk(`Backed up ${res.modules} modules to Google Drive (SHA-256 ${shortSha}…)${res.snapshotCreated ? " + daily snapshot." : "."}`);
+        if (historyDetails.open || gdriveSnapshotsLoadedOnce) {
+          loadDriveSnapshots();
+        }
+      } else if (!res.authExpired && !res.busy) {
+        showErr(res.error || "Google Drive backup failed.");
       }
     });
 
-    historyFiltersEl.addEventListener("click", (e) => {
-      const btn = e.target.closest("[data-history-filter]");
-      if (!btn) return;
-      loadSnapshotHistory(btn.dataset.historyFilter || "all");
+    btnGdriveRestore.addEventListener("click", async () => {
+      if (!gdriveHasLiveToken()) {
+        gdriveMarkPaused();
+        showErr("Drive paused — click Reconnect Google Drive first.");
+        return;
+      }
+      try {
+        const folderId = await gdriveEnsureFolder();
+        const remoteMeta = await gdriveFindMainBackup(folderId);
+        if (!remoteMeta) {
+          showErr(`No ${GDRIVE_BACKUP_FILENAME} found in GATE_2028_Hub yet.`);
+          return;
+        }
+        await previewDriveFileRestore(remoteMeta.id, `Google Drive (${GDRIVE_BACKUP_FILENAME})`, true);
+      } catch (err) {
+        showErr(err && err.message ? err.message : "Could not read backup from Google Drive.");
+      }
+    });
+
+    btnGdriveDisconnect.addEventListener("click", () => {
+      clearTimeout(gdriveUploadTimer);
+      gdriveUploadTimer = null;
+      gdrivePendingAutoUpload = false;
+      gdriveAccessToken = "";
+      gdriveTokenExpiresAtMs = 0;
+      gdriveState = "disconnected";
+      gdriveStatusNote = "";
+      gdriveSnapshotsLoadedOnce = false;
+      historyDetails.open = false;
+      setStatus(config.enabled ? "Cloud synced" : "Saved locally", config.enabled ? "ok" : "muted");
+      renderGdriveSection();
+      showOk("Disconnected Google Drive (in-memory token cleared; browser data untouched).");
+    });
+
+    historyDetails.addEventListener("toggle", () => {
+      if (historyDetails.open) {
+        loadDriveSnapshots();
+      }
     });
 
     btnHistoryRefresh.addEventListener("click", () => {
-      loadSnapshotHistory(historyFilter);
+      loadDriveSnapshots();
     });
 
     historyListEl.addEventListener("click", (e) => {
-      const btn = e.target.closest("[data-restore-snap-id]");
+      const btn = e.target.closest("[data-restore-drive-id]");
       if (!btn) return;
-      previewSnapshotRestore(btn.dataset.restoreSnapId);
+      previewDriveFileRestore(btn.dataset.restoreDriveId, `Drive Snapshot: ${btn.dataset.restoreDriveName || "backup"}`, false);
     });
 
-    function renderLocalBackupSection() {
-      localEnabledToggle.checked = isLocalBackupEnabled();
-      btnRestoreUndo.hidden = !lastPreRestoreBackup;
-      if (!localBackupStatus.checked) {
-        localBadge.textContent = "Checking...";
-        localBadge.className = "sync-pill";
-        localMetaEl.textContent = "Checking 127.0.0.1:8787...";
+    // ---- Manual Local File Backup / Restore ----
+    btnDownloadFull.addEventListener("click", async () => {
+      const bundle = await buildVerifiedBundleObject("gate-2028-hub-web");
+      const dateStr = getLocalDateKey();
+      downloadJsonFile(`gate-2028-full-backup-${dateStr}.json`, bundle);
+      recordBackupSuccess();
+      const shortSha = bundle.sha256 ? bundle.sha256.slice(0, 10) : "ready";
+      showOk(`Downloaded full backup (${Object.keys(bundle.data).length} modules · SHA-256 ${shortSha}…).`);
+    });
+
+    btnRestoreFull.addEventListener("click", () => {
+      inputRestoreFile.value = "";
+      inputRestoreFile.click();
+    });
+
+    inputRestoreFile.addEventListener("change", async () => {
+      const file = inputRestoreFile.files && inputRestoreFile.files[0];
+      if (!file) return;
+      if (file.size > MAX_BACKUP_FILE_BYTES) {
+        showErr("Backup file is too large (> 4 MB).");
         return;
       }
-      if (localBackupStatus.online) {
-        localBadge.textContent = localBackupStatus.integrity === "ok" ? "PC connected" : "Integrity alert";
-        localBadge.className = localBackupStatus.integrity === "ok" ? "sync-pill is-ok" : "sync-pill is-warn";
-        localMetaEl.textContent = localBackupStatus.totalSnapshots > 0
-          ? `${localBackupStatus.totalSnapshots} snapshots · last ${formatShortTime(localBackupStatus.lastBackupAt)}`
-          : "0 snapshots yet · ready";
-      } else {
-        localBadge.textContent = "PC backup offline";
-        localBadge.className = "sync-pill";
-        localMetaEl.textContent = "Run local-backup/start_backup.cmd on your PC to enable auto-backup.";
+      let parsedRes;
+      try {
+        parsedRes = parseSafeJson(await file.text());
+      } catch {
+        showErr("Selected file is not valid JSON.");
+        return;
       }
-    }
+      if (!parsedRes.value || typeof parsedRes.value !== "object" || Array.isArray(parsedRes.value)) {
+        showErr("Backup file must contain a JSON object.");
+        return;
+      }
+      try {
+        const bundleInfo = await verifyAndSummarizeBundle(parsedRes.value, parsedRes.strippedKeys, file.name);
+        renderRestorePreview(bundleInfo);
+        showErr("");
+        showOk("");
+      } catch (err) {
+        showErr(err && err.message ? err.message : "Could not read backup file.");
+      }
+    });
 
+    btnRestoreCancel.addEventListener("click", () => {
+      pendingRestoreBundle = null;
+      restorePreviewEl.hidden = true;
+    });
+
+    btnRestoreConfirm.addEventListener("click", () => {
+      if (!pendingRestoreBundle || !pendingRestoreBundle.data) return;
+      const appliedKeys = applyBundleDataToLocal(pendingRestoreBundle.data, pendingRestoreBundle.timestamps);
+      const fromMain = Boolean(pendingRestoreBundle.fromGdriveMain);
+      const restoredSha = pendingRestoreBundle.computedSha || "";
+      const restoredModTime = pendingRestoreBundle.driveModifiedTime || "";
+      pendingRestoreBundle = null;
+      restorePreviewEl.hidden = true;
+      btnRestoreUndo.hidden = false;
+
+      if (fromMain) {
+        const nowMs = Date.now();
+        if (restoredModTime) gdriveConfig.lastModifiedTime = restoredModTime;
+        gdriveConfig.lastSyncMs = nowMs;
+        if (restoredSha) gdriveConfig.lastChecksum = restoredSha;
+        saveGdriveConfig();
+        recordBackupSuccess(nowMs);
+        gdriveState = gdriveHasLiveToken() ? "connected" : gdriveState;
+        gdriveStatusNote = `Restored from Drive · ${formatDateTimeShort(nowMs)}`;
+        setStatus("Drive synced", "ok");
+        renderGdriveSection();
+      }
+
+      showOk(`Restored ${appliedKeys.join(", ")}. Previous data saved for Undo.`);
+      notifyUser(`Restored ${appliedKeys.length} modules from backup`);
+    });
+
+    btnRestoreUndo.addEventListener("click", () => {
+      if (!lastPreRestoreBackup) return;
+      const nowMs = Date.now();
+      for (const [ak, entry] of Object.entries(lastPreRestoreBackup)) {
+        if (!KEY_MAP[ak]) continue;
+        if (entry && entry.existed && typeof entry.raw === "string") {
+          localStorage.setItem(KEY_MAP[ak], entry.raw);
+          setLocalTs(ak, nowMs);
+          if (typeof onRemoteHandlers[ak] === "function") {
+            try { onRemoteHandlers[ak](JSON.parse(entry.raw)); } catch {}
+          }
+        } else {
+          localStorage.removeItem(KEY_MAP[ak]);
+          localStorage.removeItem(TS_PREFIX + ak);
+          if (typeof onRemoteHandlers[ak] === "function") {
+            onRemoteHandlers[ak](null);
+          }
+        }
+      }
+      lastPreRestoreBackup = null;
+      btnRestoreUndo.hidden = true;
+      showOk("Undid last restore and recovered previous local state.");
+      notifyUser("Undid last restore");
+    });
+
+    // ---- Optional Render / Neon + Google Sign-In + Web Push ----
     function renderGoogleSection() {
       if (publicConfig.loaded) {
         legacyBadge.textContent = publicConfig.legacySyncKeyEnabled ? "Active on server" : "Disabled on server";
@@ -2182,6 +3200,7 @@
         dialog.querySelector("#sync-enabled").checked = true;
         saveConfig(config);
         renderGoogleSection();
+        renderGdriveSection();
         await fetchPushStatus(base);
         renderPushSection();
         showOk(`Signed in as ${googleUser.email || googleUser.name}. Syncing...`);
@@ -2221,46 +3240,54 @@
 
     async function refreshModalRemoteState() {
       const base = dialog.querySelector("#sync-api-base").value.trim().replace(/\/+$/, "") || config.apiBase;
-      probeLocalBackupHealth().then(() => renderLocalBackupSection());
       if (!base || !isValidApiBase(base)) {
+        renderGdriveSection();
         renderGoogleSection();
         renderPushSection();
         return;
       }
       await fetchPublicConfig(base);
+      renderGdriveSection(); // auto-prefill publicConfig.googleClientId if present
       await fetchCurrentUser(base);
       await fetchPushStatus(base);
       renderGoogleSection();
       renderPushSection();
     }
 
+    openSyncModalFn = () => {
+      document.getElementById("sync-enabled").checked = config.enabled;
+      document.getElementById("sync-api-base").value = config.apiBase;
+      document.getElementById("sync-access-key").value = config.accessKey;
+      document.getElementById("btn-pwa-install").hidden = !deferredInstallPrompt;
+      gdriveClientInput.value = gdriveConfig.clientId || (
+        publicConfig.googleClientId && GDRIVE_CLIENT_ID_RE.test(publicConfig.googleClientId)
+          ? publicConfig.googleClientId
+          : ""
+      );
+      pendingRestoreBundle = null;
+      restorePreviewEl.hidden = true;
+      historyDetails.open = false;
+      dialog.querySelector("#sync-optional-details").open = false;
+      showErr("");
+      showOk("");
+      updateFreshnessDisplay();
+      renderGdriveSection();
+      renderGoogleSection();
+      renderPushSection();
+      if (!dialog.open) dialog.showModal();
+      refreshModalRemoteState();
+    };
+
     const indicator = document.getElementById("save-indicator");
     if (indicator) {
-      indicator.title = "Click to configure cloud sync, Google Sign-In, reminders, or PC backup";
+      indicator.title = "Click to configure Google Drive Cloud Backup & Sync";
       indicator.setAttribute("role", "button");
       indicator.tabIndex = 0;
-      const openModal = () => {
-        document.getElementById("sync-enabled").checked = config.enabled;
-        document.getElementById("sync-api-base").value = config.apiBase;
-        document.getElementById("sync-access-key").value = config.accessKey;
-        document.getElementById("btn-pwa-install").hidden = !deferredInstallPrompt;
-        pendingRestoreBundle = null;
-        restorePreviewEl.hidden = true;
-        historyDetails.open = false;
-        showErr("");
-        showOk("");
-        updateFreshnessDisplay();
-        renderGoogleSection();
-        renderPushSection();
-        renderLocalBackupSection();
-        dialog.showModal();
-        refreshModalRemoteState();
-      };
-      indicator.addEventListener("click", openModal);
+      indicator.addEventListener("click", openSyncModalFn);
       indicator.addEventListener("keydown", (e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
-          openModal();
+          openSyncModalFn();
         }
       });
     }
@@ -2367,7 +3394,7 @@
       );
       const data = await res.json().catch(() => null);
       if (!res.ok) {
-        throw new Error((data && data.error) || "Could not save push subscription (sign in or check sync key).");
+        throw new Error((data && data.error) || "Could not save push subscription.");
       }
       await fetchPushStatus(base);
       renderPushSection();
@@ -2447,169 +3474,6 @@
       }
     });
 
-    localEnabledToggle.addEventListener("change", () => {
-      setLocalBackupEnabled(localEnabledToggle.checked);
-      if (localEnabledToggle.checked) {
-        localBackupOfflineUntil = 0;
-        probeLocalBackupHealth().then(() => renderLocalBackupSection());
-        showOk("PC auto-backup enabled (silent best-effort when daemon is running).");
-      } else {
-        showOk("PC auto-backup paused.");
-      }
-    });
-
-    btnLocalBackupAll.addEventListener("click", async () => {
-      const bundle = await buildVerifiedBundleObject();
-      if (!Object.keys(bundle.data).length) {
-        showErr("No local study data found to back up yet.");
-        return;
-      }
-      const res = await pushLocalBackupSnapshot("bundle", bundle, "manual", true);
-      renderLocalBackupSection();
-      if (res && res.ok) {
-        const shortSha = typeof res.sha256 === "string" ? res.sha256.slice(0, 10) : "verified";
-        showOk(`Backed up all ${Object.keys(bundle.data).length} modules to PC (SHA-256 ${shortSha}…).`);
-        if (historyDetails.open || historyLoadedOnce) {
-          loadSnapshotHistory(historyFilter);
-        }
-      } else if (res && res.offline) {
-        showErr("PC backup server offline on 127.0.0.1:8787. Start local-backup/start_backup.cmd or use Download Full Backup (.json).");
-      } else {
-        showErr(`PC backup failed${res && res.status ? ` (HTTP ${res.status})` : ""}.`);
-      }
-    });
-
-    btnDownloadFull.addEventListener("click", async () => {
-      const bundle = await buildVerifiedBundleObject();
-      const dateStr = new Date().toISOString().slice(0, 10);
-      downloadJsonFile(`gate-2028-full-backup-${dateStr}.json`, bundle);
-      recordBackupSuccess();
-      const shortSha = bundle.sha256 ? bundle.sha256.slice(0, 10) : "ready";
-      showOk(`Downloaded full backup (${Object.keys(bundle.data).length} modules · SHA-256 ${shortSha}…).`);
-    });
-
-    btnRestoreFull.addEventListener("click", () => {
-      inputRestoreFile.value = "";
-      inputRestoreFile.click();
-    });
-
-    inputRestoreFile.addEventListener("change", async () => {
-      const file = inputRestoreFile.files && inputRestoreFile.files[0];
-      if (!file) return;
-      if (file.size > 4 * 1024 * 1024) {
-        showErr("Backup file is too large (> 4 MB).");
-        return;
-      }
-      let parsed;
-      try {
-        parsed = JSON.parse(await file.text());
-      } catch {
-        showErr("Selected file is not valid JSON.");
-        return;
-      }
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        showErr("Backup file must contain a JSON object.");
-        return;
-      }
-      if (hasForbiddenKeyRecursive(parsed)) {
-        showErr("Rejected unsafe JSON keys (__proto__, constructor, or prototype).");
-        return;
-      }
-
-      const rawData = (parsed.data && typeof parsed.data === "object" && !Array.isArray(parsed.data))
-        ? parsed.data
-        : parsed;
-      const cleanData = {};
-      for (const ak of Object.keys(KEY_MAP)) {
-        if (rawData[ak] && typeof rawData[ak] === "object" && !Array.isArray(rawData[ak])) {
-          cleanData[ak] = rawData[ak];
-        }
-      }
-      if (!Object.keys(cleanData).length) {
-        showErr("No recognized GATE 2028 keys (planner, tracker, syllabus, mocks) found in file.");
-        return;
-      }
-
-      let checksumMsg = "No embedded SHA-256 checksum in file.";
-      let checksumOk = true;
-      if (typeof parsed.sha256 === "string" && /^[0-9a-f]{64}$/.test(parsed.sha256)) {
-        const computed = await sha256Hex(canonicalJsonString(cleanData));
-        if (computed && computed === parsed.sha256) {
-          checksumMsg = `SHA-256 verified (${parsed.sha256.slice(0, 12)}…)`;
-        } else if (computed) {
-          checksumOk = false;
-          checksumMsg = "WARNING: SHA-256 checksum mismatch! File may be edited or corrupted.";
-        }
-      }
-
-      pendingRestoreBundle = { data: cleanData, checksumOk, filename: file.name };
-      restoreHeadingEl.textContent = `Preview restore: ${file.name}`;
-      restoreListEl.textContent = "";
-      for (const ak of Object.keys(cleanData)) {
-        const li = document.createElement("li");
-        li.textContent = `${ak}: ${summarizeAppKey(ak, cleanData[ak])}`;
-        restoreListEl.appendChild(li);
-      }
-      restoreChecksumEl.textContent = checksumMsg;
-      restoreChecksumEl.style.color = checksumOk ? "var(--done-ink, #1a663d)" : "var(--warn-ink, #a12c1d)";
-      restorePreviewEl.hidden = false;
-      showErr("");
-      showOk("");
-    });
-
-    btnRestoreCancel.addEventListener("click", () => {
-      pendingRestoreBundle = null;
-      restorePreviewEl.hidden = true;
-    });
-
-    btnRestoreConfirm.addEventListener("click", () => {
-      if (!pendingRestoreBundle || !pendingRestoreBundle.data) return;
-      const snapshot = {};
-      for (const [ak, storageKey] of Object.entries(KEY_MAP)) {
-        const prev = localStorage.getItem(storageKey);
-        if (prev !== null) {
-          snapshot[ak] = prev;
-          try { localStorage.setItem(`${storageKey}_pre_restore_bak`, prev); } catch {}
-        }
-      }
-      lastPreRestoreBackup = snapshot;
-
-      const appliedKeys = [];
-      const nowMs = Date.now();
-      for (const [ak, obj] of Object.entries(pendingRestoreBundle.data)) {
-        if (!KEY_MAP[ak] || hasForbiddenKeyRecursive(obj)) continue;
-        const ser = JSON.stringify(obj);
-        localStorage.setItem(KEY_MAP[ak], ser);
-        try { localStorage.setItem(`${KEY_MAP[ak]}_bak`, ser); } catch {}
-        setLocalTs(ak, nowMs);
-        appliedKeys.push(ak);
-        if (typeof onRemoteHandlers[ak] === "function") {
-          onRemoteHandlers[ak](obj);
-        }
-      }
-      pendingRestoreBundle = null;
-      restorePreviewEl.hidden = true;
-      btnRestoreUndo.hidden = false;
-      showOk(`Restored ${appliedKeys.join(", ")}. Previous data saved for Undo.`);
-      notifyUser(`Restored ${appliedKeys.length} modules from backup`);
-    });
-
-    btnRestoreUndo.addEventListener("click", () => {
-      if (!lastPreRestoreBackup) return;
-      const nowMs = Date.now();
-      for (const [ak, raw] of Object.entries(lastPreRestoreBackup)) {
-        if (!KEY_MAP[ak]) continue;
-        localStorage.setItem(KEY_MAP[ak], raw);
-        setLocalTs(ak, nowMs);
-        if (typeof onRemoteHandlers[ak] === "function") {
-          try { onRemoteHandlers[ak](JSON.parse(raw)); } catch {}
-        }
-      }
-      lastPreRestoreBackup = null;
-      btnRestoreUndo.hidden = true;
-      showOk("Undid last restore and recovered previous local state.");
-    });
-
     dialog.querySelector("#btn-sync-close").addEventListener("click", () => dialog.close());
     dialog.querySelector("#btn-sync-cancel").addEventListener("click", () => dialog.close());
 
@@ -2630,6 +3494,12 @@
 
     dialog.querySelector("#form-cloud-sync").addEventListener("submit", async (e) => {
       e.preventDefault();
+      const rawClientId = gdriveClientInput.value.trim();
+      if (rawClientId && !GDRIVE_CLIENT_ID_RE.test(rawClientId)) {
+        showErr("Google OAuth Client ID must end in .apps.googleusercontent.com (never a client secret).");
+        return;
+      }
+
       const enabled = document.getElementById("sync-enabled").checked;
       const apiBase = document.getElementById("sync-api-base").value.trim().replace(/\/+$/, "");
       const accessKey = document.getElementById("sync-access-key").value.trim();
@@ -2640,6 +3510,10 @@
       }
 
       showErr("");
+      gdriveConfig.clientId = rawClientId;
+      gdriveConfig.autoSync = gdriveAutoToggle.checked;
+      saveGdriveConfig();
+
       authFailed = false;
       config = { enabled, apiBase, accessKey };
       saveConfig(config);
@@ -2650,6 +3524,10 @@
         for (const appKey of Object.keys(onRemoteHandlers)) {
           await pullAndReconcile(appKey, true);
         }
+      } else if (gdriveState === "connected" && gdriveHasLiveToken()) {
+        setStatus("Drive synced", "ok");
+      } else if (gdriveState === "paused") {
+        setStatus("Drive paused", "warn");
       } else {
         setStatus("Saved locally", "muted");
       }
@@ -2657,6 +3535,9 @@
   }
 
   window.addEventListener("online", () => {
+    if (gdriveState === "connected" && gdriveHasLiveToken() && gdriveConfig.autoSync) {
+      scheduleGdriveUpload();
+    }
     if (!config.enabled || authFailed) return;
     for (const appKey of Object.keys(pendingPayloads)) {
       retryCounts[appKey] = 0;
