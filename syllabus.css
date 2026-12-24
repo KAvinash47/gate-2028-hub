@@ -1154,3 +1154,404 @@ select {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Wave 4A: Formula Notes inside Chapter Drawer & Formula Vault */
+.mock-link-badge {
+  font-size: 0.66rem;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background-color: var(--tier2-bg);
+  color: var(--tier2-ink);
+  white-space: nowrap;
+}
+
+.formula-count-pill {
+  font-size: 0.66rem;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background-color: var(--signal-soft);
+  color: var(--signal-text);
+  white-space: nowrap;
+}
+
+.formula-drawer-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line-hairline);
+}
+
+.formula-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.formula-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.formula-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-surface);
+  border: 1px solid var(--line-hairline);
+}
+
+.formula-item.is-pinned {
+  border-color: var(--signal-border, var(--line-strong));
+  border-left: 3px solid var(--signal);
+}
+
+.formula-item-body {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.formula-item-label-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.formula-item-label {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.formula-pyq-ref {
+  font-size: 0.67rem;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background-color: var(--bg-inset);
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.formula-pin-tag {
+  font-size: 0.65rem;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background-color: var(--signal-soft);
+  color: var(--signal-text);
+  white-space: nowrap;
+}
+
+.formula-item-content {
+  font-size: 0.81rem;
+  color: var(--ink-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.formula-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.formula-add-form {
+  display: grid;
+  grid-template-columns: minmax(110px, 1fr) minmax(150px, 2fr) minmax(88px, 0.7fr) auto auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.formula-add-form .input {
+  height: 34px;
+  padding: 0 8px;
+  font-size: 0.8rem;
+}
+
+.formula-pin-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+/* Formula Vault View */
+.print-booklet-header {
+  display: none;
+}
+
+.vault-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.vault-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--line-hairline);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+}
+
+.vault-filters {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.vault-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.vault-subject-group {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--line-hairline);
+  border-radius: var(--radius-lg);
+  padding: 16px 18px;
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.vault-subject-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-bottom: 1px solid var(--line-hairline);
+  padding-bottom: 8px;
+}
+
+.vault-subject-title {
+  font-family: var(--font-display);
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.vault-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.vault-card {
+  padding: 11px 12px;
+  border-radius: var(--radius-md);
+  background-color: var(--bg-paper);
+  border: 1px solid var(--line-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  break-inside: avoid;
+}
+
+.vault-card.is-pinned {
+  border-left: 3px solid var(--signal);
+}
+
+.vault-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.vault-card-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 0.72rem;
+  color: var(--ink-tertiary);
+}
+
+.vault-chapter-jump {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 0.73rem;
+  font-weight: 600;
+  color: var(--tier2-ink);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.vault-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 900px) {
+  .formula-add-form {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .vault-cards-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 660px) {
+  .formula-add-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .formula-add-form .input,
+  .formula-add-form .btn,
+  .vault-card-actions .icon-btn,
+  .formula-item-actions .icon-btn {
+    min-height: 40px;
+  }
+  .vault-card-actions .icon-btn,
+  .formula-item-actions .icon-btn {
+    min-width: 40px;
+  }
+}
+
+/* Ink-Friendly Revision Booklet Print Stylesheet */
+@media print {
+  :root,
+  :root[data-theme="dark"] {
+    color-scheme: light !important;
+    --bg-paper: #ffffff !important;
+    --bg-surface: #ffffff !important;
+    --bg-inset: #f3f3f3 !important;
+    --ink-primary: #111111 !important;
+    --ink-secondary: #333333 !important;
+    --ink-tertiary: #555555 !important;
+    --line-hairline: #d4d4d4 !important;
+    --line-strong: #999999 !important;
+    --signal: #222222 !important;
+    --signal-text: #111111 !important;
+    --signal-soft: #f0f0f0 !important;
+    --signal-border: #888888 !important;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #111111 !important;
+    padding: 0 !important;
+    font-size: 11pt !important;
+  }
+
+  .app-header,
+  .kpi-strip,
+  .controls-bar,
+  .priority-bar,
+  .app-footer,
+  .vault-toolbar,
+  .vault-card-actions,
+  .formula-item-actions,
+  .formula-add-form,
+  .level-popover,
+  .toast,
+  .mobile-bottom-nav,
+  .faceprep-pill,
+  .cmdk-modal,
+  dialog,
+  .skip-link,
+  #btn-print-booklet {
+    display: none !important;
+  }
+
+  .container {
+    max-width: 100% !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  .main-layout {
+    padding: 0 !important;
+    gap: 10px !important;
+  }
+
+  .print-booklet-header {
+    display: block !important;
+    border-bottom: 2px solid #111111;
+    padding-bottom: 8px;
+    margin-bottom: 12px;
+  }
+
+  .print-booklet-title {
+    font-family: var(--font-display);
+    font-size: 18pt;
+    font-weight: 800;
+    color: #111111;
+    margin: 0 0 2px;
+  }
+
+  .print-booklet-meta {
+    font-size: 9pt;
+    color: #444444;
+  }
+
+  .vault-subject-group {
+    border: none !important;
+    box-shadow: none !important;
+    padding: 6px 0 12px !important;
+  }
+
+  .vault-subject-head {
+    border-bottom: 1.5px solid #222222 !important;
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+
+  .vault-cards-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 8px !important;
+  }
+
+  .vault-card {
+    border: 1px solid #c5c5c5 !important;
+    background: #ffffff !important;
+    padding: 7px 9px !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .vault-card.is-pinned {
+    border-left: 3px solid #111111 !important;
+  }
+
+  .vault-chapter-jump {
+    text-decoration: none !important;
+    color: #444444 !important;
+  }
+
+  .formula-item-content {
+    font-size: 9pt !important;
+    color: #111111 !important;
+  }
+}

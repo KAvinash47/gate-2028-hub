@@ -72,6 +72,9 @@
 
   const SR_INTERVALS = [1, 3, 7, 16, 35];
   const SAFE_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+  const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+  const MAX_FORMULAS_PER_CH = 30;
+  const MAX_LINKED_MOCKS = 50;
 
   function ch(id, title, level = "red") {
     return {
@@ -83,7 +86,34 @@
       notes: false,
       pyq: false,
       note: "",
+      formulaNotes: [],
+      linkedMockIds: [],
+      needsReview: false,
+      mockMistakeCount: 0,
+      completedAt: "",
       srs: null,
+    };
+  }
+
+  function sanitizeFormulaNote(raw, idx = 0) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    for (const k of Object.keys(raw)) {
+      if (FORBIDDEN_KEYS.has(k)) return null;
+    }
+    const label = typeof raw.label === "string" ? raw.label.trim().slice(0, 80) : "";
+    const content = typeof raw.content === "string" ? raw.content.trim().slice(0, 400) : "";
+    if (!label && !content) return null;
+    const rawId = typeof raw.id === "string" ? raw.id.trim().slice(0, 64) : "";
+    const id = rawId && !FORBIDDEN_KEYS.has(rawId) && SAFE_ID_RE.test(rawId)
+      ? rawId
+      : `fn-${Date.now()}-${idx}`;
+    const pyqRef = typeof raw.pyqRef === "string" ? raw.pyqRef.trim().slice(0, 40) : "";
+    return {
+      id,
+      label,
+      content,
+      pyqRef,
+      pinned: Boolean(raw.pinned),
     };
   }
 
@@ -122,11 +152,26 @@
   }
 
   function isChapterDue(c, tk) {
-    return Boolean(c.srs && c.srs.nextReview && c.srs.nextReview <= tk);
+    return Boolean(c.needsReview || (c.srs && c.srs.nextReview && c.srs.nextReview <= tk));
   }
 
   function isChapterWeak(c) {
-    return Boolean(c.srs && ((c.srs.lapses || 0) + (c.srs.hardCount || 0) >= 2));
+    return Boolean(
+      c.needsReview
+      || (Array.isArray(c.linkedMockIds) && c.linkedMockIds.length > 0)
+      || (c.srs && ((c.srs.lapses || 0) + (c.srs.hardCount || 0) >= 2))
+    );
+  }
+
+  function countVaultItems() {
+    let total = 0;
+    for (const sub of state.subjects) {
+      for (const c of sub.chapters || []) {
+        if (Array.isArray(c.formulaNotes)) total += c.formulaNotes.length;
+        if (typeof c.note === "string" && c.note.trim()) total += 1;
+      }
+    }
+    return total;
   }
 
   function createDefaultState() {
@@ -444,6 +489,17 @@
                 const lvl = LEVELS[item.level]
                   ? item.level
                   : (defaultLevels[item.id] || (item.tag === "dropped" ? "grey" : "red"));
+                const rawFormulas = Array.isArray(item.formulaNotes) ? item.formulaNotes.slice(0, MAX_FORMULAS_PER_CH) : [];
+                const formulaNotes = [];
+                for (let fi = 0; fi < rawFormulas.length; fi++) {
+                  const cleanFn = sanitizeFormulaNote(rawFormulas[fi], fi);
+                  if (cleanFn) formulaNotes.push(cleanFn);
+                }
+                const rawLinked = Array.isArray(item.linkedMockIds) ? item.linkedMockIds : [];
+                const linkedMockIds = [...new Set(
+                  rawLinked.filter((mid) => typeof mid === "string" && !FORBIDDEN_KEYS.has(mid) && SAFE_ID_RE.test(mid))
+                )].slice(-MAX_LINKED_MOCKS);
+                const mmc = Number(item.mockMistakeCount);
                 return {
                   id: item.id,
                   title: item.title.slice(0, 140),
@@ -453,6 +509,11 @@
                   notes: Boolean(item.notes),
                   pyq: Boolean(item.pyq),
                   note: typeof item.note === "string" ? item.note.slice(0, 500) : "",
+                  formulaNotes,
+                  linkedMockIds,
+                  needsReview: Boolean(item.needsReview),
+                  mockMistakeCount: Number.isFinite(mmc) ? Math.max(0, Math.min(99, Math.round(mmc))) : linkedMockIds.length,
+                  completedAt: typeof item.completedAt === "string" && SAFE_DATE_RE.test(item.completedAt) ? item.completedAt : "",
                   srs: sanitizeSrs(item.srs),
                 };
               })
@@ -484,6 +545,8 @@
   let activeLevelFilter = "all";
   let activeSort = "roadmap";
   let searchQuery = "";
+  let vaultSubjectFilter = "all";
+  let vaultPinnedOnly = false;
   let toastTimer = null;
   let popoverTargetChapter = null;
   let openNoteIds = new Set();
@@ -512,6 +575,9 @@
     levelPopover: document.getElementById("level-popover"),
     btnExpandAll: document.getElementById("btn-expand-all"),
     btnCollapseAll: document.getElementById("btn-collapse-all"),
+    btnPrintBooklet: document.getElementById("btn-print-booklet"),
+    printBookletHeader: document.getElementById("print-booklet-header"),
+    formulaVaultSection: document.getElementById("formula-vault-section"),
     subjectsList: document.getElementById("subjects-list"),
     saveIndicator: document.getElementById("save-indicator"),
     footerEcho: document.getElementById("footer-echo"),
@@ -585,6 +651,7 @@
     }
     srs.box = nextBox;
     srs.lastReviewed = tk;
+    chapter.needsReview = false;
     const waitDays = rating === "again" ? 1 : rating === "hard" ? Math.max(1, Math.round(SR_INTERVALS[nextBox] * 0.7)) : SR_INTERVALS[nextBox];
     srs.nextReview = addDaysKey(tk, waitDays);
     saveState();
@@ -749,6 +816,8 @@
     if (dueTab) dueTab.textContent = `Due Today (${dueCount})`;
     const weakTab = document.querySelector('.filter-tab[data-filter="weak"]');
     if (weakTab) weakTab.textContent = `Weak Spots (${weakCount})`;
+    const vaultTab = document.querySelector('.filter-tab[data-filter="vault"]');
+    if (vaultTab) vaultTab.textContent = `Formula Vault (${countVaultItems()})`;
 
     const overallPct = totalChecks > 0 ? Math.round((doneChecks / totalChecks) * 100) : 0;
     const lecPct = totalChapters > 0 ? Math.round((lecDone / totalChapters) * 100) : 0;
@@ -910,6 +979,10 @@
         const hrsHtml = chAct && chAct.hours > 0 ? `<span class="age-badge age-fresh">${fmtNum(chAct.hours)}h</span>` : "";
         const dueHtml = due ? `<span class="srs-badge">Due</span>` : "";
         const weakHtml = weak ? `<span class="weak-badge">Weak</span>` : "";
+        const mockLinkCount = Array.isArray(c.linkedMockIds) ? c.linkedMockIds.length : 0;
+        const mockBadgeHtml = mockLinkCount > 0 ? `<span class="mock-link-badge" title="Linked from Mock FLTs">Mock &times;${mockLinkCount}</span>` : "";
+        const fNotes = Array.isArray(c.formulaNotes) ? c.formulaNotes : [];
+        const formulaBadgeHtml = fNotes.length > 0 ? `<span class="formula-count-pill" title="${fNotes.length} formula(s) saved">${fNotes.length}f</span>` : "";
 
         const row = document.createElement("div");
         row.className = `chapter-row lvl-row-${lvl}${done ? " is-done" : ""}`;
@@ -926,12 +999,48 @@
             </div>`
           : "";
 
+        const formulasListHtml = fNotes.length > 0
+          ? `<div class="formula-list">${fNotes.map((fn) => `
+              <div class="formula-item${fn.pinned ? " is-pinned" : ""}" data-formula-id="${escapeHtml(fn.id)}">
+                <div class="formula-item-body">
+                  <div class="formula-item-label-row">
+                    ${fn.pinned ? `<span class="formula-pin-tag">Pinned</span>` : ""}
+                    <span class="formula-item-label">${escapeHtml(fn.label || "Formula / Rule")}</span>
+                    ${fn.pyqRef ? `<span class="formula-pyq-ref">${escapeHtml(fn.pyqRef)}</span>` : ""}
+                  </div>
+                  ${fn.content ? `<div class="formula-item-content">${escapeHtml(fn.content)}</div>` : ""}
+                </div>
+                <div class="formula-item-actions">
+                  <button type="button" class="icon-btn" data-action="toggle-formula-pin" data-formula-id="${escapeHtml(fn.id)}" title="${fn.pinned ? "Unpin" : "Pin to top"}" aria-label="${fn.pinned ? "Unpin" : "Pin"} ${escapeHtml(fn.label || "formula")}">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="${fn.pinned ? "currentColor" : "none"}" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 17v5"></path><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path></svg>
+                  </button>
+                  <button type="button" class="icon-btn" data-action="del-formula" data-formula-id="${escapeHtml(fn.id)}" title="Delete formula" aria-label="Delete ${escapeHtml(fn.label || "formula")}">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+                  </button>
+                </div>
+              </div>
+            `).join("")}</div>`
+          : "";
+
         const drawerHtml = drawerOpen
           ? `<div class="chapter-sub-drawer">
               ${srsBarHtml}
               <div class="mistake-note-wrap">
-                <label class="field-label" style="font-size:0.72rem;">PYQ Mistake Log &amp; Notes (${(c.note || "").length}/500)</label>
+                <label class="field-label" style="font-size:0.72rem;">PYQ Mistake Log &amp; Short Notes (${(c.note || "").length}/500)</label>
                 <textarea class="mistake-note-input" data-action="mistake-note" maxlength="500" placeholder="Trap formulas, GATE year refs, common mistakes...">${escapeHtml(c.note || "")}</textarea>
+              </div>
+              <div class="formula-drawer-block">
+                <div class="formula-drawer-head">
+                  <span class="field-label" style="font-size:0.72rem;">Formula Vault &amp; Trap Rules (${fNotes.length}/${MAX_FORMULAS_PER_CH})</span>
+                </div>
+                ${formulasListHtml}
+                <form class="formula-add-form" data-action="add-formula-form" data-subject-id="${escapeHtml(sub.id)}" data-chapter-id="${escapeHtml(c.id)}">
+                  <input type="text" class="input" name="fLabel" maxlength="80" placeholder="Label (e.g. GBN Eff)">
+                  <input type="text" class="input" name="fContent" maxlength="400" placeholder="Formula / trap rule...">
+                  <input type="text" class="input" name="fPyq" maxlength="40" placeholder="PYQ ref">
+                  <label class="formula-pin-check"><input type="checkbox" name="fPinned" checked> Pin</label>
+                  <button type="submit" class="btn btn-secondary">Add</button>
+                </form>
               </div>
             </div>`
           : "";
@@ -946,7 +1055,7 @@
                   <span class="prio-dot ${meta.dot}" aria-hidden="true"></span>
                   <span>${meta.short}</span>
                 </button>
-                ${dueHtml}${weakHtml}${hrsHtml}${ageHtml}
+                ${dueHtml}${weakHtml}${mockBadgeHtml}${formulaBadgeHtml}${hrsHtml}${ageHtml}
               </div>
             </div>
           </div>
@@ -960,7 +1069,7 @@
             <button type="button" class="mini-check${c.pyq ? " is-checked" : ""}" data-action="toggle-check" data-field="pyq" aria-label="PYQs done: ${escapeHtml(c.title)}" aria-pressed="${c.pyq}">${c.pyq ? checkIconSvg() : ""}</button>
           </div>
           <div class="check-cell" style="gap:2px;">
-            <button type="button" class="icon-btn btn-note-toggle${c.note ? " has-note" : ""}" data-action="toggle-note" title="Mistake log & notes" aria-label="Notes for ${escapeHtml(c.title)}" aria-expanded="${drawerOpen}">
+            <button type="button" class="icon-btn btn-note-toggle${(c.note || fNotes.length > 0) ? " has-note" : ""}" data-action="toggle-note" title="Mistake log & formula vault" aria-label="Notes & formulas for ${escapeHtml(c.title)}" aria-expanded="${drawerOpen}">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="8" y1="13" x2="16" y2="13"></line><line x1="8" y1="17" x2="13" y2="17"></line></svg>
             </button>
             <button type="button" class="icon-btn btn-del-ch" data-action="del-ch" title="Remove chapter" aria-label="Remove ${escapeHtml(c.title)}">
@@ -1011,10 +1120,161 @@
     els.modalSubject.showModal();
   }
 
+  function renderFormulaVault() {
+    if (!els.formulaVaultSection) return;
+    const q = searchQuery.trim().toLowerCase();
+    const groups = [];
+    const subjectsWithItems = [];
+    let totalItems = 0;
+
+    state.subjects.forEach((sub) => {
+      const items = [];
+      (sub.chapters || []).forEach((c) => {
+        const fNotes = Array.isArray(c.formulaNotes) ? c.formulaNotes : [];
+        fNotes.forEach((fn) => {
+          items.push({
+            kind: "formula",
+            subId: sub.id,
+            subName: sub.name,
+            chId: c.id,
+            chTitle: c.title,
+            id: fn.id,
+            label: fn.label || "Formula / Rule",
+            content: fn.content || "",
+            pyqRef: fn.pyqRef || "",
+            pinned: Boolean(fn.pinned),
+          });
+        });
+        if (typeof c.note === "string" && c.note.trim()) {
+          items.push({
+            kind: "mistake-log",
+            subId: sub.id,
+            subName: sub.name,
+            chId: c.id,
+            chTitle: c.title,
+            id: `note-${c.id}`,
+            label: "PYQ Mistake Log",
+            content: c.note.trim(),
+            pyqRef: "",
+            pinned: false,
+          });
+        }
+      });
+
+      if (items.length > 0) {
+        subjectsWithItems.push({ id: sub.id, name: sub.name, count: items.length });
+      }
+      if (vaultSubjectFilter !== "all" && sub.id !== vaultSubjectFilter) return;
+
+      const filtered = items.filter((it) => {
+        if (vaultPinnedOnly && !it.pinned) return false;
+        if (!q) return true;
+        const hay = `${it.subName} ${it.chTitle} ${it.label} ${it.content} ${it.pyqRef}`.toLowerCase();
+        return hay.includes(q);
+      });
+      filtered.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
+      if (filtered.length > 0) {
+        groups.push({ sub, items: filtered });
+        totalItems += filtered.length;
+      }
+    });
+
+    if (els.printBookletHeader) {
+      const todayFormatted = new Date().toLocaleDateString("en-IN", { day: "numeric", month: "long", year: "numeric" });
+      els.printBookletHeader.innerHTML = `
+        <h1 class="print-booklet-title">GATE 2028 CS — Formula &amp; Mistake Revision Booklet</h1>
+        <p class="print-booklet-meta">Generated ${escapeHtml(todayFormatted)} &middot; ${totalItems} entr${totalItems === 1 ? "y" : "ies"} across ${groups.length} subject${groups.length === 1 ? "" : "s"}${vaultPinnedOnly ? " (Pinned only)" : ""}</p>
+      `;
+    }
+
+    const chipButtons = [
+      `<button type="button" class="prio-chip${vaultSubjectFilter === "all" ? " is-active" : ""}" data-vault-sub="all">All subjects (${subjectsWithItems.reduce((a, x) => a + x.count, 0)})</button>`,
+      ...subjectsWithItems.map((s) => `<button type="button" class="prio-chip${vaultSubjectFilter === s.id ? " is-active" : ""}" data-vault-sub="${escapeHtml(s.id)}">${escapeHtml(s.name.replace(/\s*\(.*\)\s*$/, ""))} (${s.count})</button>`),
+    ].join("");
+
+    const toolbarHtml = `
+      <div class="vault-toolbar">
+        <div class="vault-filters">${chipButtons}</div>
+        <div class="vault-actions">
+          <button type="button" class="prio-chip${vaultPinnedOnly ? " is-active" : ""}" id="btn-vault-pinned">${vaultPinnedOnly ? "Pinned only: ON" : "Pinned only"}</button>
+          <button type="button" class="btn btn-primary" id="btn-vault-print">Print / Save PDF Cheatsheet</button>
+        </div>
+      </div>
+    `;
+
+    if (groups.length === 0) {
+      els.formulaVaultSection.innerHTML = `${toolbarHtml}
+        <div class="panel empty-state">
+          <p style="font-weight:700;color:var(--ink-primary);margin-bottom:6px;">Your Formula Vault is ready</p>
+          <p>Open any chapter's note icon in the Syllabus view to save formulas, trap rules, and GATE PYQ references. Saved notes also appear in global <strong>Ctrl+K</strong> search and print cleanly as a PDF revision booklet.</p>
+        </div>`;
+    } else {
+      const groupsHtml = groups.map((g) => `
+        <article class="vault-subject-group">
+          <div class="vault-subject-head">
+            <h2 class="vault-subject-title">${escapeHtml(g.sub.name)}</h2>
+            <span class="marks-badge marks-${escapeHtml(g.sub.tier)}">${fmtNum(g.sub.marks)}m &middot; ${g.items.length} note${g.items.length === 1 ? "" : "s"}</span>
+          </div>
+          <div class="vault-cards-grid">
+            ${g.items.map((it) => `
+              <div class="vault-card${it.pinned ? " is-pinned" : ""}">
+                <div class="vault-card-top">
+                  <div class="formula-item-label-row">
+                    ${it.pinned ? `<span class="formula-pin-tag">Pinned</span>` : ""}
+                    <span class="formula-item-label">${escapeHtml(it.label)}</span>
+                    ${it.pyqRef ? `<span class="formula-pyq-ref">${escapeHtml(it.pyqRef)}</span>` : ""}
+                    ${it.kind === "mistake-log" ? `<span class="formula-pyq-ref">Mistake log</span>` : ""}
+                  </div>
+                  ${it.kind === "formula" ? `
+                    <div class="vault-card-actions">
+                      <button type="button" class="icon-btn" data-vault-pin="${escapeHtml(it.id)}" data-sub-id="${escapeHtml(it.subId)}" data-ch-id="${escapeHtml(it.chId)}" title="${it.pinned ? "Unpin" : "Pin"}" aria-label="${it.pinned ? "Unpin" : "Pin"} ${escapeHtml(it.label)}">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="${it.pinned ? "currentColor" : "none"}" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 17v5"></path><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path></svg>
+                      </button>
+                      <button type="button" class="icon-btn" data-vault-del="${escapeHtml(it.id)}" data-sub-id="${escapeHtml(it.subId)}" data-ch-id="${escapeHtml(it.chId)}" title="Delete" aria-label="Delete ${escapeHtml(it.label)}">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+                      </button>
+                    </div>
+                  ` : ""}
+                </div>
+                <div class="formula-item-content">${escapeHtml(it.content)}</div>
+                <div class="vault-card-meta">
+                  <button type="button" class="vault-chapter-jump" data-jump-sub="${escapeHtml(it.subId)}" data-jump-ch="${escapeHtml(it.chId)}">${escapeHtml(it.chTitle)}</button>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        </article>
+      `).join("");
+      els.formulaVaultSection.innerHTML = `${toolbarHtml}${groupsHtml}`;
+    }
+  }
+
+  function switchFilterTab(filterKey) {
+    activeFilter = filterKey;
+    document.querySelectorAll(".filter-tab").forEach((t) => {
+      const a = t.dataset.filter === filterKey;
+      t.classList.toggle("is-active", a);
+      t.setAttribute("aria-selected", a ? "true" : "false");
+    });
+  }
+
   function render() {
     renderKPIs();
     renderPriorityBar();
-    renderSubjects();
+    const isVault = activeFilter === "vault";
+    if (els.formulaVaultSection) els.formulaVaultSection.hidden = !isVault;
+    if (els.subjectsList) els.subjectsList.hidden = isVault;
+    const prioBar = document.querySelector(".priority-bar");
+    if (prioBar) prioBar.hidden = isVault;
+    if (els.sortSelect) els.sortSelect.hidden = isVault;
+    if (els.btnExpandAll) els.btnExpandAll.hidden = isVault;
+    if (els.btnCollapseAll) els.btnCollapseAll.hidden = isVault;
+    if (els.btnPrintBooklet) els.btnPrintBooklet.hidden = isVault;
+    if (isVault) {
+      renderFormulaVault();
+    } else {
+      renderSubjects();
+    }
   }
 
   // Events
@@ -1024,20 +1284,86 @@
 
   els.searchInput.addEventListener("input", () => {
     searchQuery = els.searchInput.value;
-    renderSubjects();
+    if (activeFilter === "vault") renderFormulaVault();
+    else renderSubjects();
   });
 
   document.querySelectorAll(".filter-tab").forEach((tab) => {
     tab.addEventListener("click", () => {
-      activeFilter = tab.dataset.filter;
-      document.querySelectorAll(".filter-tab").forEach((t) => {
-        const a = t === tab;
-        t.classList.toggle("is-active", a);
-        t.setAttribute("aria-selected", a ? "true" : "false");
-      });
-      renderSubjects();
+      switchFilterTab(tab.dataset.filter);
+      render();
     });
   });
+
+  if (els.btnPrintBooklet) {
+    els.btnPrintBooklet.addEventListener("click", () => {
+      if (activeFilter !== "vault") {
+        switchFilterTab("vault");
+        render();
+      }
+      setTimeout(() => window.print(), 60);
+    });
+  }
+
+  if (els.formulaVaultSection) {
+    els.formulaVaultSection.addEventListener("click", (e) => {
+      const subBtn = e.target.closest("[data-vault-sub]");
+      if (subBtn) {
+        vaultSubjectFilter = subBtn.dataset.vaultSub || "all";
+        renderFormulaVault();
+        return;
+      }
+      if (e.target.closest("#btn-vault-pinned")) {
+        vaultPinnedOnly = !vaultPinnedOnly;
+        renderFormulaVault();
+        return;
+      }
+      if (e.target.closest("#btn-vault-print")) {
+        window.print();
+        return;
+      }
+      const pinBtn = e.target.closest("[data-vault-pin]");
+      if (pinBtn) {
+        const { chapter } = findChapterById(pinBtn.dataset.subId, pinBtn.dataset.chId);
+        const fn = chapter?.formulaNotes?.find((x) => x.id === pinBtn.dataset.vaultPin);
+        if (fn) {
+          pushUndo(`Toggle pin ${fn.label || "formula"}`);
+          fn.pinned = !fn.pinned;
+          saveState();
+          renderFormulaVault();
+        }
+        return;
+      }
+      const delBtn = e.target.closest("[data-vault-del]");
+      if (delBtn) {
+        const { chapter } = findChapterById(delBtn.dataset.subId, delBtn.dataset.chId);
+        if (chapter && Array.isArray(chapter.formulaNotes)) {
+          const idx = chapter.formulaNotes.findIndex((x) => x.id === delBtn.dataset.vaultDel);
+          if (idx !== -1) {
+            const removed = chapter.formulaNotes[idx];
+            pushUndo(`Delete ${removed.label || "formula"}`);
+            chapter.formulaNotes.splice(idx, 1);
+            saveState();
+            render();
+            undoMgr.showUndoToast("Formula removed.");
+          }
+        }
+        return;
+      }
+      const jumpBtn = e.target.closest("[data-jump-sub]");
+      if (jumpBtn) {
+        const subId = jumpBtn.dataset.jumpSub;
+        const chId = jumpBtn.dataset.jumpCh;
+        const sub = state.subjects.find((s) => s.id === subId);
+        if (sub) sub.open = true;
+        openNoteIds.add(chId);
+        switchFilterTab("all");
+        render();
+        const targetRow = els.subjectsList.querySelector(`.chapter-row[data-chapter-id="${chId}"]`);
+        if (targetRow) targetRow.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    });
+  }
 
   els.sortSelect.addEventListener("change", () => {
     activeSort = els.sortSelect.value;
@@ -1133,6 +1459,11 @@
         const field = actionEl.dataset.field;
         pushUndo(`Toggle ${field}`);
         chapter[field] = !chapter[field];
+        if (chapter.lec && chapter.notes && chapter.pyq) {
+          if (!chapter.completedAt) chapter.completedAt = todayKey();
+        } else {
+          chapter.completedAt = "";
+        }
         if (field === "pyq" && chapter.pyq && !chapter.srs) {
           chapter.srs = {
             box: 0,
@@ -1145,6 +1476,33 @@
         }
         saveState();
         render();
+        return;
+      }
+
+      if (action === "toggle-formula-pin") {
+        const fId = actionEl.dataset.formulaId;
+        const fn = (chapter.formulaNotes || []).find((x) => x.id === fId);
+        if (fn) {
+          pushUndo(`Toggle pin ${fn.label || "formula"}`);
+          fn.pinned = !fn.pinned;
+          saveState();
+          render();
+        }
+        return;
+      }
+
+      if (action === "del-formula") {
+        const fId = actionEl.dataset.formulaId;
+        if (Array.isArray(chapter.formulaNotes)) {
+          const idx = chapter.formulaNotes.findIndex((x) => x.id === fId);
+          if (idx !== -1) {
+            pushUndo(`Delete formula`);
+            chapter.formulaNotes.splice(idx, 1);
+            saveState();
+            render();
+            undoMgr.showUndoToast("Formula deleted.");
+          }
+        }
         return;
       }
 
@@ -1194,6 +1552,36 @@
   });
 
   els.subjectsList.addEventListener("submit", (e) => {
+    const formulaForm = e.target.closest(".formula-add-form");
+    if (formulaForm) {
+      e.preventDefault();
+      const { chapter } = findChapterById(formulaForm.dataset.subjectId, formulaForm.dataset.chapterId);
+      if (!chapter) return;
+      if (!Array.isArray(chapter.formulaNotes)) chapter.formulaNotes = [];
+      if (chapter.formulaNotes.length >= MAX_FORMULAS_PER_CH) {
+        showToast(`Max ${MAX_FORMULAS_PER_CH} formulas per chapter.`);
+        return;
+      }
+      const cleanFn = sanitizeFormulaNote({
+        id: `fn-${Date.now()}`,
+        label: formulaForm.elements.fLabel?.value || "",
+        content: formulaForm.elements.fContent?.value || "",
+        pyqRef: formulaForm.elements.fPyq?.value || "",
+        pinned: Boolean(formulaForm.elements.fPinned?.checked),
+      });
+      if (!cleanFn) {
+        showToast("Enter a formula label or rule.");
+        return;
+      }
+      pushUndo(`Add formula ${cleanFn.label || "note"}`);
+      chapter.formulaNotes.push(cleanFn);
+      openNoteIds.add(chapter.id);
+      saveState();
+      render();
+      undoMgr.showUndoToast(`Saved to Formula Vault: ${cleanFn.label || "Rule"}.`);
+      return;
+    }
+
     const form = e.target.closest(".add-chapter-form");
     if (!form) return;
     e.preventDefault();
@@ -1314,6 +1702,14 @@
 
   const qp = new URLSearchParams(location.search);
   const initialQ = (qp.get("q") || "").trim().slice(0, 80);
+  const initialVault = qp.get("vault") === "1";
+  const initialPrint = qp.get("print") === "1";
+  const initialFilter = (qp.get("filter") || "").trim();
+  if (initialVault) {
+    switchFilterTab("vault");
+  } else if (["due", "weak", "pending", "done", "core"].includes(initialFilter)) {
+    switchFilterTab(initialFilter);
+  }
   if (initialQ) {
     searchQuery = initialQ;
     if (els.searchInput) els.searchInput.value = initialQ;
@@ -1323,10 +1719,13 @@
       const chMatch = (s.chapters || []).some((c) => c.title.toLowerCase().includes(ql));
       if (subMatch || chMatch) s.open = true;
     }
-    if (window.history && window.history.replaceState) {
-      window.history.replaceState({}, document.title, location.pathname);
-    }
+  }
+  if ((initialQ || initialVault || initialPrint || initialFilter) && window.history && window.history.replaceState) {
+    window.history.replaceState({}, document.title, location.pathname);
   }
 
   render();
+  if (initialPrint) {
+    setTimeout(() => window.print(), 120);
+  }
 })();

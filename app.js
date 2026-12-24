@@ -856,8 +856,19 @@
     if (!els.nbaRoadmapStrip || !window.GateShared) return;
     const nba = window.GateShared.computeNextBestAction(state);
     const readiness = window.GateShared.computeReadinessScore();
+    const proj = typeof window.GateShared.computeProjectedFinish === "function"
+      ? window.GateShared.computeProjectedFinish(null, null, state)
+      : null;
+    const pacePillHtml = proj
+      ? `<a href="tracker.html#roi-card" class="pace-pill is-${escapeAttr(proj.status)}" title="Projected syllabus finish vs Oct–Nov 2027 target (${escapeAttr(proj.basis)})">${escapeHtml(proj.status === "baseline" ? "Pace: Add logs" : proj.status === "done" ? "Syllabus complete" : `${proj.statusLabel} · ${proj.projectedLabel}`)}</a>`
+      : "";
     if (!nba) {
-      els.nbaRoadmapStrip.hidden = true;
+      if (pacePillHtml) {
+        els.nbaRoadmapStrip.hidden = false;
+        els.nbaRoadmapStrip.innerHTML = `<div class="nba-slim-left"><span class="nba-slim-badge">Pace</span><span class="nba-slim-text">Track Marks ROI &amp; syllabus finish velocity</span></div><div class="nba-slim-right">${pacePillHtml}</div>`;
+      } else {
+        els.nbaRoadmapStrip.hidden = true;
+      }
       return;
     }
     els.nbaRoadmapStrip.hidden = false;
@@ -867,6 +878,7 @@
         <span class="nba-slim-text" title="${escapeAttr(`${nba.subjectName}: ${nba.chapterTitle} (${nba.step})`)}">${escapeHtml(nba.trackerSubject)} — ${escapeHtml(nba.chapterTitle)} · ${escapeHtml(nba.step)} (~${nba.estMin}m)</span>
       </div>
       <div class="nba-slim-right">
+        ${pacePillHtml}
         <span class="readiness-pill" title="Weighted by marks × completion × freshness">Readiness <strong>${readiness.score}%</strong></span>
         <a class="btn btn-primary btn-sm" href="${escapeAttr(nba.url)}">Start session</a>
       </div>

@@ -152,6 +152,7 @@
         <button class="filter-tab is-active" type="button" data-filter="all" role="tab" aria-selected="true">All</button>
         <button class="filter-tab" type="button" data-filter="due" role="tab" aria-selected="false">Due Today (0)</button>
         <button class="filter-tab" type="button" data-filter="weak" role="tab" aria-selected="false">Weak Spots (0)</button>
+        <button class="filter-tab" type="button" data-filter="vault" role="tab" aria-selected="false">Formula Vault (0)</button>
         <button class="filter-tab" type="button" data-filter="pending" role="tab" aria-selected="false">Remaining</button>
         <button class="filter-tab" type="button" data-filter="done" role="tab" aria-selected="false">Completed</button>
         <button class="filter-tab" type="button" data-filter="core" role="tab" aria-selected="false">GATE '27 core</button>
@@ -166,6 +167,10 @@
           <option value="pct-desc">Most complete first</option>
           <option value="name-asc">Name A to Z</option>
         </select>
+        <button id="btn-print-booklet" class="btn btn-secondary" type="button" title="Print or save PDF revision booklet">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg>
+          <span>Print PDF</span>
+        </button>
         <button id="btn-expand-all" class="btn btn-secondary" type="button">Expand all</button>
         <button id="btn-collapse-all" class="btn btn-ghost" type="button">Collapse all</button>
       </div>
@@ -176,6 +181,12 @@
       <span class="priority-hint">Click any chapter's color pill to change its GATE level:</span>
       <div id="priority-filters" class="priority-filters"></div>
     </section>
+
+    <!-- Print-Only Revision Booklet Header -->
+    <div id="print-booklet-header" class="print-booklet-header" aria-hidden="true"></div>
+
+    <!-- Formula Vault & Revision Booklet View -->
+    <section id="formula-vault-section" class="vault-section" aria-label="Formula vault and short notes" hidden></section>
 
     <!-- Subject Cards Container -->
     <section id="subjects-list" class="subjects-list" aria-label="Subjects and chapters"></section>

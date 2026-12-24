@@ -137,6 +137,15 @@
         </div>
         <span id="kpi-trend-note" class="stat-note">Need 2+ mocks for delta</span>
       </div>
+
+      <div class="stat-block">
+        <span class="stat-label">Avg neg marks</span>
+        <div class="stat-value-row">
+          <span id="kpi-neg-avg" class="stat-value">—</span>
+          <span class="stat-unit">/ FLT</span>
+        </div>
+        <span id="kpi-neg-note" class="stat-note">Target &rarr; 0.00 / FLT</span>
+      </div>
     </section>
 
     <!-- Chart + Error Breakdown Row -->
@@ -202,6 +211,15 @@
             </div>
             <span class="error-row-val"><strong id="err-time-count">0</strong> <span id="err-time-pct" class="stat-note">(0%)</span></span>
           </div>
+        </div>
+
+        <div class="neg-trend-box">
+          <div class="neg-trend-head">
+            <span class="neg-trend-title">Negative marks leak trend</span>
+            <span id="neg-trend-pill" class="neg-trend-pill">Target &rarr; 0</span>
+          </div>
+          <svg id="neg-sparkline" class="neg-sparkline" viewBox="0 0 320 66" role="img" aria-label="Negative marks per mock trend sparkline"></svg>
+          <p id="neg-trend-note" class="neg-trend-note">Log negative marks per FLT to drive leaks toward 0.</p>
         </div>
 
         <div id="error-cue" class="error-cue">
@@ -329,7 +347,7 @@
         </label>
       </div>
 
-      <div class="field-row-3">
+      <div class="field-row-4">
         <label class="field">
           <span class="field-label">Concept errors</span>
           <input id="mock-err-concept" class="input num-input" type="number" min="0" max="65" step="1" value="0">
@@ -341,6 +359,36 @@
         <label class="field">
           <span class="field-label">Time errors</span>
           <input id="mock-err-time" class="input num-input" type="number" min="0" max="65" step="1" value="0">
+        </label>
+        <label class="field">
+          <span class="field-label">Neg marks lost</span>
+          <input id="mock-neg-marks" class="input num-input" type="number" min="0" max="100" step="0.01" value="0" placeholder="0.00">
+        </label>
+      </div>
+
+      <div class="tag-mistakes-box">
+        <div class="tag-mistakes-head">
+          <span class="field-label">Tag weak chapters &rarr; Syllabus queue</span>
+          <span id="tag-mistakes-count" class="stat-note">0 tagged</span>
+        </div>
+        <div class="tag-add-grid">
+          <select id="tag-subject-select" class="input compact-select" aria-label="Subject for weak chapter tag"></select>
+          <select id="tag-chapter-select" class="input compact-select" aria-label="Chapter for weak chapter tag"></select>
+          <select id="tag-reason-select" class="input compact-select" aria-label="Mistake reason">
+            <option value="concept">Concept gap</option>
+            <option value="silly">Silly mistake</option>
+            <option value="time">Time pressure</option>
+            <option value="guess">Wild guess</option>
+          </select>
+        </div>
+        <div class="tag-note-row">
+          <input id="tag-note-input" class="input" type="text" maxlength="200" placeholder="Optional mistake note (e.g. missed B+ tree split edge case)">
+          <button id="btn-add-tag" class="btn btn-secondary" type="button">+ Tag</button>
+        </div>
+        <div id="tagged-mistakes-list" class="tagged-mistakes-list"></div>
+        <label class="autolink-toggle">
+          <input id="mock-autolink-syllabus" type="checkbox" checked>
+          <span>Auto-link tagged chapters into Syllabus <strong>Due Today</strong> &amp; <strong>Weak Spots</strong> (preserves checked boxes)</span>
         </label>
       </div>
 

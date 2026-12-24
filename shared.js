@@ -475,6 +475,7 @@
     action: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>',
     subject: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path></svg>',
     chapter: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 11 12 14 22 4"></polyline><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg>',
+    formula: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"></path><path d="M9 3h6"></path><path d="M10 7l-3 14"></path><path d="M15 11l5 5"></path><path d="M20 11l-5 5"></path></svg>',
   };
 
   function getCommandItems() {
@@ -548,6 +549,30 @@
           const ind = document.getElementById("save-indicator");
           if (ind) ind.click();
         },
+      },
+      {
+        group: "Quick Actions",
+        icon: "action",
+        label: "Open Formula Vault",
+        subtitle: "Saved formulas, trap rules & PYQ refs",
+        keywords: "formula vault cheatsheet short notes trap rules revision",
+        run: () => { location.href = "syllabus.html?vault=1"; },
+      },
+      {
+        group: "Quick Actions",
+        icon: "action",
+        label: "Marks ROI & Finish Projection",
+        subtitle: "Study time share vs GATE marks weightage",
+        keywords: "roi marks weightage projection finish date pace velocity",
+        run: () => { location.href = "tracker.html#roi-card"; },
+      },
+      {
+        group: "Quick Actions",
+        icon: "action",
+        label: "Print Revision Booklet (PDF)",
+        subtitle: "Clean ink-friendly formula & notes cheatsheet",
+        keywords: "print pdf booklet cheatsheet export formula vault",
+        run: () => { location.href = "syllabus.html?vault=1&print=1"; },
       },
       {
         group: "Quick Actions",
@@ -635,6 +660,28 @@
               location.href = `tracker.html?${qp.toString()}`;
             },
           });
+          if (Array.isArray(ch.formulaNotes)) {
+            for (const fn of ch.formulaNotes) {
+              if (!fn || typeof fn !== "object") continue;
+              const fLabel = typeof fn.label === "string" ? fn.label.trim() : "";
+              const fContent = typeof fn.content === "string" ? fn.content.trim() : "";
+              if (!fLabel && !fContent) continue;
+              const fRef = typeof fn.pyqRef === "string" ? fn.pyqRef.trim() : "";
+              const displayLabel = fLabel || fContent.slice(0, 48);
+              const metaBits = [subShort, title, fRef, fn.pinned ? "Pinned" : ""].filter(Boolean);
+              items.push({
+                group: "Formulas",
+                icon: "formula",
+                label: displayLabel,
+                subtitle: metaBits.join(" · "),
+                keywords: `formula vault trap rule ${subName} ${title} ${fLabel} ${fContent} ${fRef}`,
+                run: () => {
+                  const qp = new URLSearchParams({ vault: "1", q: fLabel || fContent.slice(0, 40) });
+                  location.href = `syllabus.html?${qp.toString()}`;
+                },
+              });
+            }
+          }
         }
       }
     }
@@ -752,7 +799,7 @@
         if (!groups.has(it.group)) groups.set(it.group, []);
         groups.get(it.group).push({ it, idx });
       });
-      const order = ["Pages", "Quick Actions", "Subjects", "Chapters"];
+      const order = ["Pages", "Quick Actions", "Formulas", "Subjects", "Chapters"];
       const parts = [];
       let flatIdx = 0;
       const flatOrder = [];
@@ -934,6 +981,328 @@
     initSharedDOM();
   }
 
+  // ---- Wave 4A: Marks ROI & Projected Syllabus Finish Date ----
+  function resolvePlannerTargetDate(planner) {
+    // Prefer Oct–Nov 2027 target (before Nov/Dec 2027 ESE exams in default plan)
+    if (planner && Array.isArray(planner.months)) {
+      let lastStudyYm = "";
+      for (const m of planner.months) {
+        if (!m || !Array.isArray(m.slots)) continue;
+        const ym = m.id && /^m-\d{4}-\d{2}$/.test(m.id) ? m.id.slice(2) : parseMonthLabelToYm(m.label);
+        if (!ym) continue;
+        const hasCoreSlot = m.slots.some((sid) => sid && sid !== "rev-mock");
+        if (hasCoreSlot && ym > lastStudyYm) lastStudyYm = ym;
+      }
+      if (/^\d{4}-\d{2}$/.test(lastStudyYm)) {
+        const [y, mo] = lastStudyYm.split("-").map(Number);
+        const end = new Date(y, mo, 0);
+        return { startKey: `${lastStudyYm}-01`, endKey: toDateKey(end), label: end.toLocaleDateString("en-IN", { month: "short", year: "numeric" }) };
+      }
+    }
+    return { startKey: "2027-10-01", endKey: "2027-11-30", label: "Oct–Nov 2027" };
+  }
+
+  function matchTrackerSubjectToSyllabusId(rawSubject, syllabus, planner) {
+    const norm = normalizeTitle(rawSubject);
+    if (!norm) return "";
+    // 1. Direct planner subject name -> planner id -> syllabus id
+    if (planner && Array.isArray(planner.subjects)) {
+      for (const ps of planner.subjects) {
+        if (!ps || typeof ps.name !== "string") continue;
+        if (normalizeTitle(ps.name) === norm) {
+          const sylIds = getSyllabusIdsForPlannerId(ps.id);
+          if (sylIds.length > 0) return sylIds[0];
+        }
+      }
+    }
+    // 2. Direct syllabus subject match
+    if (syllabus && Array.isArray(syllabus.subjects)) {
+      for (const ss of syllabus.subjects) {
+        if (!ss || typeof ss.name !== "string") continue;
+        const ssNorm = normalizeTitle(ss.name);
+        const ssShort = normalizeTitle(ss.name.replace(/\s*\(.*\)\s*$/, ""));
+        if (ssNorm === norm || ssShort === norm) return ss.id;
+      }
+      for (const ss of syllabus.subjects) {
+        if (!ss || typeof ss.name !== "string") continue;
+        const ssShort = normalizeTitle(ss.name.replace(/\s*\(.*\)\s*$/, ""));
+        if (ssShort && (norm.includes(ssShort) || ssShort.includes(norm))) return ss.id;
+      }
+    }
+    // 3. Common aliases
+    if (norm.includes("c prog") || norm.includes("data struct")) return "cds";
+    if (norm.includes("network")) return "cn";
+    if (norm.includes("discrete")) return "dm";
+    if (norm.includes("engineering math")) return "em";
+    if (norm.includes("algorithm")) return "algo";
+    if (norm.includes("digital logic")) return "dl";
+    if (norm.includes("dbms") || norm.includes("database")) return "dbms";
+    if (norm.includes("coa") || norm.includes("computer org")) return "coa";
+    if (norm.includes("theory of comp") || norm === "toc") return "toc";
+    if (norm.includes("compiler")) return "cd";
+    if (norm.includes("operating sys") || norm === "os") return "os";
+    if (norm.includes("english") || norm.includes("verbal")) return "eng";
+    if (norm.includes("aptitude") || norm === "ga") return "ga";
+    return "";
+  }
+
+  function computeSubjectRoi(plannerOverride, trackerOverride, syllabusOverride) {
+    const planner = plannerOverride || readPlannerState();
+    const tracker = trackerOverride || readTrackerState();
+    const syllabus = syllabusOverride || readSyllabusState();
+
+    // Build subject rows anchored to syllabus subjects (or planner fallback)
+    const rowsMap = new Map();
+    if (syllabus && Array.isArray(syllabus.subjects)) {
+      for (const ss of syllabus.subjects) {
+        if (!ss || typeof ss.id !== "string" || FORBIDDEN_KEYS.has(ss.id)) continue;
+        const chapters = (ss.chapters || []).filter((c) => c.level !== "grey");
+        const doneCh = chapters.filter((c) => c.lec && c.notes && c.pyq).length;
+        rowsMap.set(ss.id, {
+          id: ss.id,
+          name: ss.name.replace(/\s*\(.*\)\s*$/, ""),
+          fullName: ss.name,
+          marks: Math.max(0, Number(ss.marks) || 0),
+          hours: 0,
+          doneCh,
+          totalCh: chapters.length,
+        });
+      }
+    }
+
+    // Override marks from planner when available (reflects user's official GATE weightage edits)
+    if (planner && Array.isArray(planner.subjects)) {
+      const groupedMarks = {};
+      for (const ps of planner.subjects) {
+        if (!ps || ps.id === "rev-mock" || FORBIDDEN_KEYS.has(ps.id)) continue;
+        const sylIds = getSyllabusIdsForPlannerId(ps.id);
+        if (sylIds.length === 1) {
+          groupedMarks[sylIds[0]] = (groupedMarks[sylIds[0]] || 0) + Math.max(0, Number(ps.marks) || 0);
+        } else if (sylIds.length === 0 && !rowsMap.has(ps.id) && Number(ps.marks) > 0) {
+          rowsMap.set(ps.id, {
+            id: ps.id,
+            name: ps.name,
+            fullName: ps.name,
+            marks: Math.max(0, Number(ps.marks) || 0),
+            hours: 0,
+            doneCh: 0,
+            totalCh: 0,
+          });
+        }
+      }
+      for (const [sid, marksSum] of Object.entries(groupedMarks)) {
+        if (rowsMap.has(sid) && marksSum > 0) {
+          rowsMap.get(sid).marks = marksSum;
+        }
+      }
+    }
+
+    // Sum tracker session hours by subject
+    let totalSessionHours = 0;
+    let unattributedHours = 0;
+    if (tracker && tracker.logs && typeof tracker.logs === "object") {
+      for (const key of Object.keys(tracker.logs)) {
+        if (FORBIDDEN_KEYS.has(key) || !SAFE_DATE_RE.test(key)) continue;
+        const entry = tracker.logs[key];
+        if (!entry || typeof entry !== "object") continue;
+        const manual = Math.max(0, Number(entry.manualHours) || 0);
+        if (manual > 0) unattributedHours += manual;
+        if (!Array.isArray(entry.sessions)) continue;
+        for (const s of entry.sessions) {
+          if (!s || typeof s !== "object") continue;
+          const hrs = Math.max(0, Number(s.hours) || 0);
+          if (hrs <= 0) continue;
+          const sid = matchTrackerSubjectToSyllabusId(s.subject, syllabus, planner);
+          if (sid && rowsMap.has(sid)) {
+            rowsMap.get(sid).hours += hrs;
+            totalSessionHours += hrs;
+          } else {
+            unattributedHours += hrs;
+          }
+        }
+      }
+    }
+
+    const rows = [...rowsMap.values()].filter((r) => r.marks > 0 || r.hours > 0);
+    const totalMarks = rows.reduce((a, r) => a + r.marks, 0);
+
+    const enriched = rows.map((r) => {
+      const marksShare = totalMarks > 0 ? (r.marks / totalMarks) * 100 : 0;
+      const timeShare = totalSessionHours > 0 ? (r.hours / totalSessionHours) * 100 : 0;
+      const gap = marksShare - timeShare;
+      let status = "starter";
+      let statusLabel = "No logs";
+      if (totalSessionHours > 0) {
+        if (gap >= 4 && r.doneCh < r.totalCh) {
+          status = "gap";
+          statusLabel = "High-ROI gap";
+        } else if (gap <= -6) {
+          status = "over";
+          statusLabel = "Over-invested";
+        } else {
+          status = "balanced";
+          statusLabel = "Balanced";
+        }
+      }
+      return {
+        ...r,
+        marksShare,
+        timeShare,
+        gap,
+        status,
+        statusLabel,
+        chPct: r.totalCh > 0 ? Math.round((r.doneCh / r.totalCh) * 100) : 0,
+      };
+    });
+
+    enriched.sort((a, b) => b.marks - a.marks || b.hours - a.hours);
+    const topGap = enriched.find((r) => r.status === "gap") || null;
+
+    return {
+      rows: enriched,
+      totalMarks,
+      totalSessionHours,
+      unattributedHours,
+      topGap,
+    };
+  }
+
+  function computeProjectedFinish(syllabusOverride, trackerOverride, plannerOverride) {
+    const syl = syllabusOverride || readSyllabusState();
+    const tracker = trackerOverride || readTrackerState();
+    const planner = plannerOverride || readPlannerState();
+    const todayKey = toDateKey();
+    const key7 = addDaysToKey(todayKey, -6);
+    const key30 = addDaysToKey(todayKey, -29);
+    const target = resolvePlannerTargetDate(planner);
+
+    let totalCh = 0;
+    let doneCh = 0;
+    let done7 = 0;
+    let done30 = 0;
+
+    if (syl && Array.isArray(syl.subjects)) {
+      for (const sub of syl.subjects) {
+        for (const c of sub.chapters || []) {
+          if (c.level === "grey") continue;
+          totalCh++;
+          if (c.lec && c.notes && c.pyq) {
+            doneCh++;
+            const dt = (SAFE_DATE_RE.test(c.completedAt || "") ? c.completedAt : "")
+              || (c.srs && SAFE_DATE_RE.test(c.srs.lastReviewed || "") ? c.srs.lastReviewed : "");
+            if (dt && dt >= key30 && dt <= todayKey) done30++;
+            if (dt && dt >= key7 && dt <= todayKey) done7++;
+          }
+        }
+      }
+    }
+
+    let hours7 = 0;
+    let hours30 = 0;
+    if (tracker && tracker.logs && typeof tracker.logs === "object") {
+      for (const key of Object.keys(tracker.logs)) {
+        if (FORBIDDEN_KEYS.has(key) || !SAFE_DATE_RE.test(key)) continue;
+        if (key < key30 || key > todayKey) continue;
+        const entry = tracker.logs[key];
+        if (!entry || typeof entry !== "object") continue;
+        let hrs = Math.max(0, Number(entry.manualHours) || 0);
+        if (Array.isArray(entry.sessions)) {
+          for (const s of entry.sessions) hrs += Math.max(0, Number(s.hours) || 0);
+        }
+        hours30 += hrs;
+        if (key >= key7) hours7 += hrs;
+      }
+    }
+
+    const remainingCh = Math.max(0, totalCh - doneCh);
+    if (totalCh > 0 && remainingCh === 0) {
+      return {
+        status: "done",
+        statusLabel: "Syllabus complete",
+        projectedKey: todayKey,
+        projectedLabel: "Done",
+        targetLabel: "Oct–Nov 2027",
+        basis: `${doneCh}/${totalCh} chapters done`,
+        velocityPerWeek: 0,
+        remainingCh: 0,
+        doneCh,
+        totalCh,
+        done7,
+        done30,
+        hours7,
+        hours30,
+      };
+    }
+
+    let chPerDay = 0;
+    let basis = "";
+    if (done30 >= 1) {
+      const v30 = done30 / 30;
+      const v7 = done7 / 7;
+      chPerDay = done7 > 0 ? v7 * 0.5 + v30 * 0.5 : v30;
+      basis = `7d/30d chapter pace (${done7} in 7d · ${done30} in 30d)`;
+    } else if (hours30 >= 0.5) {
+      const avgHrsPerDay = hours7 >= 0.5 ? (hours7 / 7) * 0.5 + (hours30 / 30) * 0.5 : hours30 / 30;
+      chPerDay = avgHrsPerDay / 4.5; // ~4.5h per GATE chapter (lec + notes + PYQs)
+      basis = `Estimate from study-hours pace (${fmtHrs(hours30)} / 30d · ~4.5h/ch)`;
+    } else {
+      return {
+        status: "baseline",
+        statusLabel: "Add baseline logs to project",
+        projectedKey: "",
+        projectedLabel: "—",
+        targetLabel: "Oct–Nov 2027",
+        basis: `Log sessions or complete chapters (${remainingCh} ch remaining)`,
+        velocityPerWeek: 0,
+        remainingCh,
+        doneCh,
+        totalCh,
+        done7,
+        done30,
+        hours7,
+        hours30,
+      };
+    }
+
+    const daysNeeded = Math.max(1, Math.min(1825, Math.ceil(remainingCh / chPerDay)));
+    const projectedKey = addDaysToKey(todayKey, daysNeeded);
+    const projectedDate = parseDateKey(projectedKey);
+    const projectedLabel = projectedDate.toLocaleDateString("en-IN", { month: "short", year: "numeric" });
+    const projectedShort = projectedDate.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
+    const octEnd = "2027-10-31";
+    const novEnd = "2027-11-30";
+
+    let status = "ontrack";
+    let statusLabel = "On track";
+    if (projectedKey > novEnd) {
+      status = "behind";
+      statusLabel = "Slightly behind";
+    } else if (projectedKey > octEnd && projectedKey <= novEnd) {
+      status = "tight";
+      statusLabel = "On track (Nov buffer)";
+    }
+
+    return {
+      status,
+      statusLabel,
+      projectedKey,
+      projectedLabel,
+      projectedShort,
+      targetLabel: "Oct–Nov 2027",
+      targetEndKey: target.endKey,
+      basis,
+      velocityPerWeek: Math.round(chPerDay * 7 * 10) / 10,
+      remainingCh,
+      doneCh,
+      totalCh,
+      done7,
+      done30,
+      hours7,
+      hours30,
+      daysNeeded,
+    };
+  }
+
   window.GateShared = {
     STORAGE_KEYS,
     PLANNER_ID_MAP,
@@ -957,6 +1326,8 @@
     computeChapterActivityMap,
     computeReadinessScore,
     computeNextBestAction,
+    computeSubjectRoi,
+    computeProjectedFinish,
     normalizeTitle,
     createUndoManager,
   };

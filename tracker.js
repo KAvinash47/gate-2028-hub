@@ -1417,6 +1417,88 @@
     els.modalSnapshot.showModal();
   }
 
+  function renderRoiCard() {
+    const barsEl = document.getElementById("roi-bars-list");
+    const statusPill = document.getElementById("roi-status-pill");
+    const starterHint = document.getElementById("roi-starter-hint");
+    const footNote = document.getElementById("roi-foot-note");
+    const projDateVal = document.getElementById("proj-date-value");
+    const projStatusBadge = document.getElementById("proj-status-badge");
+    const projTargetLine = document.getElementById("proj-target-line");
+    const projV7 = document.getElementById("proj-v7");
+    const projV30 = document.getElementById("proj-v30");
+    const projRem = document.getElementById("proj-rem");
+    const projWk = document.getElementById("proj-wk");
+    const projBasis = document.getElementById("proj-basis-note");
+    const gapBox = document.getElementById("roi-top-gap-box");
+    if (!barsEl || !window.GateShared || typeof window.GateShared.computeSubjectRoi !== "function") return;
+
+    const roi = window.GateShared.computeSubjectRoi(null, state, null);
+    const proj = window.GateShared.computeProjectedFinish(null, state, null);
+
+    if (starterHint) starterHint.hidden = roi.totalSessionHours > 0;
+    const maxShare = Math.max(15, ...roi.rows.map((r) => Math.max(r.marksShare, r.timeShare)));
+    const barWidth = (pct) => (pct <= 0 ? 0 : Math.max(2, Math.round((pct / maxShare) * 100)));
+
+    if (roi.rows.length === 0) {
+      barsEl.innerHTML = `<p class="stat-note">Open the Syllabus or Roadmap page to load subject weightages.</p>`;
+    } else {
+      barsEl.innerHTML = roi.rows.map((r) => `
+        <div class="roi-row">
+          <div class="roi-row-label">
+            <span class="roi-sub-name" title="${escapeHtml(r.fullName)}">${escapeHtml(r.name)}</span>
+            <span class="roi-sub-meta">${Math.round(r.marks)}m · ${fmtHrs(r.hours)}${r.totalCh > 0 ? ` · ${r.doneCh}/${r.totalCh} ch` : ""}</span>
+          </div>
+          <div class="roi-dual-tracks" aria-label="${escapeHtml(r.name)}: ${r.marksShare.toFixed(1)}% marks vs ${r.timeShare.toFixed(1)}% study time">
+            <div class="roi-track-line">
+              <div class="roi-track"><div class="roi-fill roi-fill-marks" style="width:${barWidth(r.marksShare)}%"></div></div>
+              <span class="roi-track-pct">${r.marksShare.toFixed(0)}%</span>
+            </div>
+            <div class="roi-track-line">
+              <div class="roi-track"><div class="roi-fill roi-fill-time" style="width:${barWidth(r.timeShare)}%"></div></div>
+              <span class="roi-track-pct">${r.timeShare.toFixed(0)}%</span>
+            </div>
+          </div>
+          <span class="roi-state-badge roi-state-${escapeHtml(r.status)}">${escapeHtml(r.statusLabel)}</span>
+        </div>
+      `).join("");
+    }
+
+    if (footNote) {
+      const parts = [`${fmtHrs(roi.totalSessionHours)} subject-tagged`, `${Math.round(roi.totalMarks)} total marks`];
+      if (roi.unattributedHours >= 0.1) parts.push(`${fmtHrs(roi.unattributedHours)} untagged/manual`);
+      footNote.textContent = parts.join(" · ");
+    }
+
+    const paceCls = `pace-pill is-${proj.status}`;
+    if (statusPill) {
+      statusPill.className = paceCls;
+      statusPill.textContent = proj.projectedLabel && proj.projectedLabel !== "—" && proj.status !== "done"
+        ? `${proj.statusLabel} · ${proj.projectedLabel}`
+        : proj.statusLabel;
+    }
+    if (projDateVal) projDateVal.textContent = proj.projectedShort || proj.projectedLabel || "—";
+    if (projStatusBadge) {
+      projStatusBadge.className = paceCls;
+      projStatusBadge.textContent = proj.statusLabel;
+    }
+    if (projTargetLine) projTargetLine.textContent = `Target: ${proj.targetLabel} (before ESE exams)`;
+    if (projV7) projV7.textContent = proj.done7 > 0 ? `${proj.done7} ch` : fmtHrs(proj.hours7);
+    if (projV30) projV30.textContent = proj.done30 > 0 ? `${proj.done30} ch` : fmtHrs(proj.hours30);
+    if (projRem) projRem.textContent = `${proj.remainingCh} / ${proj.totalCh} ch`;
+    if (projWk) projWk.textContent = proj.velocityPerWeek > 0 ? `${proj.velocityPerWeek} ch/wk` : "—";
+    if (projBasis) projBasis.textContent = proj.basis;
+
+    if (gapBox) {
+      if (roi.topGap) {
+        gapBox.hidden = false;
+        gapBox.innerHTML = `<strong>Top High-ROI gap:</strong> ${escapeHtml(roi.topGap.name)} carries <strong>${roi.topGap.marksShare.toFixed(1)}%</strong> of GATE marks (${Math.round(roi.topGap.marks)}m) vs <strong>${roi.topGap.timeShare.toFixed(1)}%</strong> of your logged study time. Consider shifting your next focus block here.`;
+      } else {
+        gapBox.hidden = true;
+      }
+    }
+  }
+
   function render() {
     const metrics = computeMetrics();
     renderNextBestActionAndBanners(metrics);
@@ -1425,6 +1507,7 @@
     renderHeatmap(metrics);
     renderChart(metrics);
     renderBreakdown(metrics);
+    renderRoiCard();
   }
 
   function escapeHtml(str) {
@@ -1819,6 +1902,9 @@
   window.addEventListener("storage", (e) => {
     if (e.key === PLANNER_STORAGE_KEY) {
       populateSubjectSelects();
+      renderRoiCard();
+    } else if (e.key === "gate_2028_syllabus_v1") {
+      renderRoiCard();
     } else if (e.key === STORAGE_KEY && e.newValue) {
       try {
         const clean = sanitizeTrackerState(JSON.parse(e.newValue));

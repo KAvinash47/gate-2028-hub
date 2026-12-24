@@ -370,6 +370,62 @@
         </div>
       </div>
     </section>
+
+    <!-- Wave 4A: Marks ROI & Projected Syllabus Finish Date -->
+    <section id="roi-card" class="panel roi-panel" aria-label="Marks ROI and projected finish date">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">Marks ROI &amp; Projected Finish</h2>
+          <p class="panel-subtitle">% study time invested vs official GATE marks weightage, plus rolling syllabus pace</p>
+        </div>
+        <span id="roi-status-pill" class="pace-pill is-baseline">Add baseline logs</span>
+      </div>
+
+      <div class="roi-layout">
+        <div class="roi-chart-col">
+          <div class="roi-legend-row">
+            <span class="legend-item"><span class="legend-swatch swatch-marks"></span>GATE marks share (%)</span>
+            <span class="legend-item"><span class="legend-swatch swatch-time"></span>Study time share (%)</span>
+          </div>
+          <div id="roi-starter-hint" class="roi-starter-hint" hidden>
+            Log timed or subject-tagged study sessions to compare your % time invested against official GATE marks weightage.
+          </div>
+          <div id="roi-bars-list" class="roi-bars-list"></div>
+          <p id="roi-foot-note" class="stat-note"></p>
+        </div>
+
+        <aside class="roi-projection-col" aria-label="Projected syllabus finish date">
+          <div class="proj-card">
+            <span class="stat-label">Projected syllabus finish</span>
+            <div class="proj-date-row">
+              <strong id="proj-date-value" class="proj-date-value">—</strong>
+              <span id="proj-status-badge" class="pace-pill is-baseline">Add baseline logs</span>
+            </div>
+            <p id="proj-target-line" class="stat-note">Target window: Oct–Nov 2027 (before ESE exams)</p>
+            <div class="proj-stats-grid">
+              <div class="proj-stat">
+                <span class="proj-stat-label">7d velocity</span>
+                <strong id="proj-v7" class="proj-stat-val">0 ch</strong>
+              </div>
+              <div class="proj-stat">
+                <span class="proj-stat-label">30d velocity</span>
+                <strong id="proj-v30" class="proj-stat-val">0 ch</strong>
+              </div>
+              <div class="proj-stat">
+                <span class="proj-stat-label">Remaining</span>
+                <strong id="proj-rem" class="proj-stat-val">0 ch</strong>
+              </div>
+              <div class="proj-stat">
+                <span class="proj-stat-label">Weekly pace</span>
+                <strong id="proj-wk" class="proj-stat-val">—</strong>
+              </div>
+            </div>
+            <p id="proj-basis-note" class="proj-basis-note"></p>
+          </div>
+          <div id="roi-top-gap-box" class="roi-gap-box" hidden></div>
+        </aside>
+      </div>
+    </section>
   </main>
 
   <footer class="app-footer">
