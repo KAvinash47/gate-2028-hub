@@ -23,7 +23,83 @@
 
   // Direct Google Drive Cloud Sync & Backup (drive.file scope — zero PC server, zero Render cold start)
   const GDRIVE_CONFIG_KEY = "gate_2028_gdrive_config_v1";
+  const GDRIVE_OAUTH_STATE_KEY = "gate_2028_gdrive_oauth_state_v1";
   const GDRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
+  let gdrivePendingReconcile = false;
+  let gdriveRedirectError = "";
+
+  function makeRandomStateHex(bytesLen = 16) {
+    const arr = new Uint8Array(bytesLen);
+    if (window.crypto && window.crypto.getRandomValues) {
+      window.crypto.getRandomValues(arr);
+    } else {
+      for (let i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);
+    }
+    return Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  function consumeGdriveRedirectToken() {
+    const rawHash = window.location.hash || "";
+    if (!rawHash || rawHash.length < 2) return;
+    if (!rawHash.includes("access_token=") && !rawHash.includes("error=")) return;
+    const params = new URLSearchParams(rawHash.slice(1));
+    const returnedState = params.get("state") || "";
+    let savedState = "";
+    try {
+      const raw = sessionStorage.getItem(GDRIVE_OAUTH_STATE_KEY);
+      sessionStorage.removeItem(GDRIVE_OAUTH_STATE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.state === "string" && Date.now() - Number(parsed.createdAtMs || 0) < 15 * 60 * 1000) {
+          savedState = parsed.state;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    // Always scrub token fragment from address bar & history immediately
+    try {
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+    } catch {
+      window.location.hash = "";
+    }
+    if (!savedState || !returnedState || savedState !== returnedState) {
+      return; // Ignore unsolicited or mismatched fragments (CSRF defense)
+    }
+    const err = params.get("error");
+    if (err) {
+      gdriveRedirectError = params.get("error_description") || `Google Drive sign-in error: ${err}`;
+      return;
+    }
+    const token = params.get("access_token");
+    if (!token) return;
+    const expiresInSec = Number(params.get("expires_in")) || 3500;
+    gdriveAccessToken = String(token);
+    gdriveTokenExpiresAtMs = Date.now() + expiresInSec * 1000;
+    gdrivePendingReconcile = true;
+  }
+
+  function startDriveRedirectOAuth(clientId) {
+    if (!GDRIVE_CLIENT_ID_RE.test(clientId)) {
+      throw new Error("Enter a valid Google OAuth Web Client ID ending in .apps.googleusercontent.com.");
+    }
+    const stateHex = makeRandomStateHex(16);
+    try {
+      sessionStorage.setItem(GDRIVE_OAUTH_STATE_KEY, JSON.stringify({ state: stateHex, createdAtMs: Date.now() }));
+    } catch {
+      throw new Error("Could not store OAuth state in sessionStorage.");
+    }
+    const redirectUri = `${window.location.origin}/`;
+    const authUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+    authUrl.searchParams.set("client_id", clientId);
+    authUrl.searchParams.set("redirect_uri", redirectUri);
+    authUrl.searchParams.set("response_type", "token");
+    authUrl.searchParams.set("scope", GDRIVE_SCOPE);
+    authUrl.searchParams.set("include_granted_scopes", "true");
+    authUrl.searchParams.set("prompt", "select_account");
+    authUrl.searchParams.set("state", stateHex);
+    window.location.assign(authUrl.toString());
+  }
   const GDRIVE_API_BASE = "https://www.googleapis.com/drive/v3";
   const GDRIVE_UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3";
   const GDRIVE_FOLDER_NAME = "GATE_2028_Hub";
@@ -2105,6 +2181,7 @@
 
           <div class="sync-row">
             <button id="btn-gdrive-connect" class="btn btn-primary sync-btn-sm" type="button">Connect Google Drive</button>
+            <button id="btn-gdrive-redirect" class="btn btn-secondary sync-btn-sm" type="button" title="Sign in inside this tab — bypasses popup blockers &amp; works on mobile PWAs">Same-tab login</button>
             <button id="btn-gdrive-backup-now" class="btn btn-secondary sync-btn-sm" type="button" disabled>Backup to Drive Now</button>
             <button id="btn-gdrive-restore-now" class="btn btn-secondary sync-btn-sm" type="button" disabled>Restore from Drive</button>
             <button id="btn-gdrive-disconnect" class="btn btn-ghost sync-btn-sm" type="button" hidden>Disconnect</button>
@@ -2326,6 +2403,7 @@
     const gdriveAutoToggle = dialog.querySelector("#gdrive-auto-sync");
     const gdriveMetaEl = dialog.querySelector("#gdrive-status-meta");
     const btnGdriveConnect = dialog.querySelector("#btn-gdrive-connect");
+    const btnGdriveRedirect = dialog.querySelector("#btn-gdrive-redirect");
     const btnGdriveBackup = dialog.querySelector("#btn-gdrive-backup-now");
     const btnGdriveRestore = dialog.querySelector("#btn-gdrive-restore-now");
     const btnGdriveDisconnect = dialog.querySelector("#btn-gdrive-disconnect");
@@ -2609,28 +2687,14 @@
       }
     }
 
-    async function connectAndReconcileDrive() {
-      const clientId = gdriveClientInput.value.trim();
-      if (!GDRIVE_CLIENT_ID_RE.test(clientId)) {
-        showErr("Please enter a valid Google OAuth Web Client ID ending in .apps.googleusercontent.com (never a client secret).");
-        gdriveClientInput.focus();
-        return;
-      }
-
-      gdriveConfig.clientId = clientId;
-      saveGdriveConfig();
-      gdriveState = "connecting";
-      gdriveStatusNote = "";
+    async function reconcileDriveWithActiveToken() {
+      gdriveState = "syncing";
+      gdriveStatusNote = "Checking GATE_2028_Hub folder on Google Drive...";
       renderGdriveSection();
       showErr("");
       showOk("");
 
       try {
-        await requestDriveAccessToken(clientId);
-        gdriveState = "syncing";
-        gdriveStatusNote = "Checking GATE_2028_Hub folder on Google Drive...";
-        renderGdriveSection();
-
         const folderId = await gdriveEnsureFolder();
         const remoteMeta = await gdriveFindMainBackup(folderId);
         const browserHasData = hasAnyUserStudyData();
@@ -2722,6 +2786,37 @@
           remoteMeta,
           remoteTs: driveTs,
         });
+      } catch (err) {
+        if (err && err.isAuthExpired) {
+          showErr("Drive paused — reconnect (1 click).");
+          return;
+        }
+        gdriveState = "error";
+        gdriveStatusNote = err && err.message ? err.message : "Could not connect to Google Drive.";
+        renderGdriveSection();
+        showErr(gdriveStatusNote);
+      }
+    }
+
+    async function connectAndReconcileDrive() {
+      const clientId = gdriveClientInput.value.trim();
+      if (!GDRIVE_CLIENT_ID_RE.test(clientId)) {
+        showErr("Please enter a valid Google OAuth Web Client ID ending in .apps.googleusercontent.com (never a client secret).");
+        gdriveClientInput.focus();
+        return;
+      }
+
+      gdriveConfig.clientId = clientId;
+      saveGdriveConfig();
+      gdriveState = "connecting";
+      gdriveStatusNote = "";
+      renderGdriveSection();
+      showErr("");
+      showOk("");
+
+      try {
+        await requestDriveAccessToken(clientId);
+        await reconcileDriveWithActiveToken();
       } catch (err) {
         if (err && err.isAuthExpired) {
           showErr("Drive paused — reconnect (1 click).");
@@ -2929,6 +3024,24 @@
     });
 
     btnGdriveConnect.addEventListener("click", connectAndReconcileDrive);
+
+    btnGdriveRedirect.addEventListener("click", () => {
+      const clientId = gdriveClientInput.value.trim();
+      if (!GDRIVE_CLIENT_ID_RE.test(clientId)) {
+        showErr("Please enter a valid Google OAuth Web Client ID ending in .apps.googleusercontent.com (never a client secret).");
+        gdriveClientInput.focus();
+        return;
+      }
+      gdriveConfig.clientId = clientId;
+      saveGdriveConfig();
+      showErr("");
+      showOk("Opening Google Drive sign-in in this tab...");
+      try {
+        startDriveRedirectOAuth(clientId);
+      } catch (err) {
+        showErr(err && err.message ? err.message : "Could not start Google Drive sign-in.");
+      }
+    });
 
     btnGdriveBackup.addEventListener("click", async () => {
       if (!hasAnyUserStudyData()) {
@@ -3554,6 +3667,18 @@
         setStatus("Saved locally", "muted");
       }
     });
+
+    if (gdrivePendingReconcile && gdriveHasLiveToken()) {
+      gdrivePendingReconcile = false;
+      if (!dialog.open) dialog.showModal();
+      loadGoogleIdentityScript();
+      reconcileDriveWithActiveToken();
+    } else if (gdriveRedirectError) {
+      const msg = gdriveRedirectError;
+      gdriveRedirectError = "";
+      if (!dialog.open) dialog.showModal();
+      showErr(msg);
+    }
   }
 
   window.addEventListener("online", () => {
@@ -3608,6 +3733,8 @@
     const btn = document.getElementById("btn-pwa-install");
     if (btn) btn.hidden = false;
   });
+
+  consumeGdriveRedirectToken();
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", injectSyncUI);
