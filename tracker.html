@@ -106,17 +106,36 @@
     <section class="today-band" aria-label="Today's study controls">
       <div class="panel timer-panel">
         <div class="timer-head">
-          <div>
-            <h2 class="panel-title" id="today-heading">Today's session</h2>
+          <div class="timer-head-left">
+            <div class="timer-title-row">
+              <h2 class="panel-title" id="today-heading">Today's session</h2>
+              <span id="focus-quality-badge" class="focus-quality-badge" hidden></span>
+            </div>
             <p class="panel-subtitle" id="today-goal-label">Target: 3.0 hrs</p>
           </div>
-          <button id="btn-skip-today" class="btn btn-exempt" type="button">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="12" cy="12" r="9"></circle>
-              <line x1="8" y1="12" x2="16" y2="12"></line>
-            </svg>
-            <span id="skip-today-label">Can't study today (Off / Tour)</span>
-          </button>
+          <div class="timer-head-actions">
+            <button id="btn-pip-timer" class="icon-tool-btn" type="button" aria-label="Pop-out mini timer" title="Pop-out mini timer (always on top)" hidden>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="2" y="3" width="20" height="14" rx="2"></rect>
+                <rect x="12" y="10" width="8" height="5" rx="1" fill="currentColor" stroke="none"></rect>
+              </svg>
+            </button>
+            <button id="btn-zen-mode" class="icon-tool-btn" type="button" aria-label="Open Zen focus mode" title="Zen focus mode">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="15 3 21 3 21 9"></polyline>
+                <polyline points="9 21 3 21 3 15"></polyline>
+                <line x1="21" y1="3" x2="14" y2="10"></line>
+                <line x1="3" y1="21" x2="10" y2="14"></line>
+              </svg>
+            </button>
+            <button id="btn-skip-today" class="btn btn-exempt" type="button">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9"></circle>
+                <line x1="8" y1="12" x2="16" y2="12"></line>
+              </svg>
+              <span id="skip-today-label">Can't study today (Off / Tour)</span>
+            </button>
+          </div>
         </div>
 
         <div class="timer-mode-row">
@@ -126,25 +145,61 @@
             <button type="button" class="mode-tab" data-mode="pomo50" role="tab" aria-selected="false">50/10</button>
           </div>
           <div class="focus-tools-row">
+            <span id="wakelock-indicator" class="wakelock-indicator" title="Screen kept awake while timer runs" hidden>
+              <span class="wakelock-dot" aria-hidden="true"></span>
+              <span>Screen awake</span>
+            </span>
             <select id="focus-audio-select" class="input audio-select" aria-label="Focus ambient sound">
               <option value="off">Sound: Off</option>
               <option value="brown">Brown Noise</option>
               <option value="rain">Soft Rain</option>
             </select>
-            <button id="btn-distraction" type="button" class="btn-distraction" title="Log a focus intrusion" hidden>Distraction (+1) · 0</button>
+            <button id="btn-distraction" type="button" class="btn-distraction" title="Log a focus intrusion (D)" hidden>Distraction (+1) · 0</button>
+          </div>
+        </div>
+
+        <div id="long-run-banner" class="timer-inline-banner is-warn-banner" role="alert" hidden>
+          <span class="timer-inline-text"><strong>Running for 3h+</strong> — still studying or forgot to pause?</span>
+          <div class="timer-inline-actions">
+            <button id="btn-longrun-keep" type="button" class="btn-micro">Keep going</button>
+            <button id="btn-longrun-trim2" type="button" class="btn-micro">Trim to 2h &amp; Pause</button>
+            <button id="btn-longrun-trim3" type="button" class="btn-micro">Trim to 3h &amp; Pause</button>
+          </div>
+        </div>
+
+        <div id="break-done-banner" class="timer-inline-banner is-break-banner" role="status" hidden>
+          <span class="timer-inline-text"><strong>Break done</strong> — ready for the next block!</span>
+          <div class="timer-inline-actions">
+            <button id="btn-break-done-resume" type="button" class="btn-micro">Resume study</button>
+            <button id="btn-break-done-dismiss" type="button" class="btn-micro">Dismiss</button>
           </div>
         </div>
 
         <div class="timer-body">
           <div class="clock-block">
-            <span id="timer-display" class="timer-display" aria-live="off">00:00:00</span>
-            <span id="timer-state-text" class="timer-state-text">Auto mode ready</span>
-            <span id="earned-break-note" class="earned-break-note" hidden></span>
+            <div id="timer-ring-wrap" class="timer-ring-wrap">
+              <svg class="timer-ring-svg" viewBox="0 0 220 220" aria-hidden="true">
+                <circle class="timer-ring-track" cx="110" cy="110" r="98"></circle>
+                <circle id="timer-ring-progress" class="timer-ring-progress" cx="110" cy="110" r="98" stroke-dasharray="615.75" stroke-dashoffset="615.75"></circle>
+              </svg>
+              <div class="timer-ring-center">
+                <span id="timer-display" class="timer-display" aria-live="off">00:00:00</span>
+                <span id="timer-state-text" class="timer-state-text">Flowtime ready</span>
+              </div>
+            </div>
+            <p id="timer-intent-display" class="timer-intent-display" hidden></p>
+            <div class="break-action-wrap">
+              <button id="btn-take-break" type="button" class="btn-break-pill" hidden>Take 5m break</button>
+              <button id="btn-skip-break" type="button" class="btn-break-pill is-active-break" hidden>Back to study</button>
+              <span id="earned-break-note" class="earned-break-note" hidden></span>
+            </div>
           </div>
 
           <div class="timer-controls">
             <select id="timer-subject" class="input select-subject" aria-label="Subject for this study session"></select>
-            <input id="timer-chapter" class="input timer-chapter-input" type="text" maxlength="120" placeholder="Chapter / topic (optional)" aria-label="Chapter or topic for this session">
+            <input id="timer-chapter" class="input timer-chapter-input" type="text" list="timer-chapter-list" maxlength="120" placeholder="Chapter / topic (autocomplete from Syllabus)" aria-label="Chapter or topic for this session" autocomplete="off">
+            <datalist id="timer-chapter-list"></datalist>
+            <input id="timer-intent" class="input timer-intent-input" type="text" maxlength="90" placeholder="Session intent (e.g. Finish IPv4 + 10 PYQs)" aria-label="Optional session intent or micro-goal" autocomplete="off">
             <div class="timer-btns">
               <button id="btn-timer-toggle" class="btn btn-primary btn-lg" type="button">
                 <svg id="timer-toggle-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -165,7 +220,11 @@
           </div>
           <p class="panel-subtitle">Write 1–2 key takeaways without looking to lock in recall.</p>
           <textarea id="brain-dump-text" class="brain-dump-textarea" maxlength="400" placeholder="e.g. Go-Back-N sender window max is 2^k - 1; SR is 2^(k-1)..."></textarea>
-          <div style="display:flex;justify-content:flex-end;gap:8px;">
+          <div class="brain-dump-footer">
+            <label id="brain-dump-pin-wrap" class="brain-dump-pin-toggle" hidden>
+              <input id="brain-dump-pin-syllabus" type="checkbox" checked>
+              <span id="brain-dump-pin-label">Also pin takeaway to Syllabus Formula/Notes</span>
+            </label>
             <button type="button" id="btn-dump-save" class="btn btn-primary">Save takeaway</button>
           </div>
         </div>
@@ -178,6 +237,7 @@
           <div class="meter-track" aria-hidden="true">
             <div id="today-meter" class="meter-fill meter-fill-done"></div>
           </div>
+          <p class="timer-kbd-hint" aria-hidden="true">Shortcuts: <kbd>Space</kbd> play/pause · <kbd>D</kbd> distraction · <kbd>S</kbd> save</p>
         </div>
       </div>
 
@@ -635,6 +695,58 @@
         <button class="btn btn-primary" type="submit">Reset backlog</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- Modal: Fullscreen Zen Focus Mode -->
+  <dialog id="modal-zen-timer" class="zen-dialog" aria-label="Zen focus mode">
+    <div class="zen-shell">
+      <div class="zen-top-bar">
+        <div class="zen-meta-left">
+          <span id="zen-subject-badge" class="zen-subject-badge">Computer Networks</span>
+          <span id="zen-wakelock-dot" class="zen-wakelock-pill" hidden>
+            <span class="wakelock-dot" aria-hidden="true"></span>
+            <span>Screen awake</span>
+          </span>
+        </div>
+        <button id="btn-zen-close" class="zen-exit-btn" type="button" aria-label="Exit Zen mode">
+          <span>Exit Zen</span>
+          <kbd class="zen-esc-kbd">Esc</kbd>
+        </button>
+      </div>
+
+      <div class="zen-center">
+        <div id="zen-ring-wrap" class="zen-ring-wrap">
+          <svg class="zen-ring-svg" viewBox="0 0 300 300" aria-hidden="true">
+            <circle class="zen-ring-track" cx="150" cy="150" r="134"></circle>
+            <circle id="zen-ring-progress" class="zen-ring-progress" cx="150" cy="150" r="134" stroke-dasharray="841.95" stroke-dashoffset="841.95"></circle>
+          </svg>
+          <div class="zen-ring-center">
+            <span id="zen-mode-label" class="zen-mode-label">Flowtime</span>
+            <span id="zen-display" class="zen-display">00:00:00</span>
+            <span id="zen-state-text" class="zen-state-text">Ready to focus</span>
+          </div>
+        </div>
+        <p id="zen-chapter-text" class="zen-chapter-text" hidden></p>
+        <p id="zen-intent-text" class="zen-intent-text" hidden></p>
+
+        <div class="zen-controls">
+          <button id="btn-zen-toggle" class="zen-btn zen-btn-primary" type="button">Start timer</button>
+          <button id="btn-zen-skip-break" class="zen-btn zen-btn-break" type="button" hidden>Back to study</button>
+          <button id="btn-zen-take-break" class="zen-btn zen-btn-ghost" type="button" hidden>Take break</button>
+          <button id="btn-zen-distraction" class="zen-btn zen-btn-ghost" type="button" hidden>Distraction (+1) · 0</button>
+          <button id="btn-zen-save" class="zen-btn zen-btn-secondary" type="button" disabled>Save</button>
+        </div>
+      </div>
+
+      <div class="zen-bottom-bar">
+        <select id="zen-audio-select" class="zen-audio-select" aria-label="Zen ambient sound">
+          <option value="off">Sound: Off</option>
+          <option value="brown">Brown Noise</option>
+          <option value="rain">Soft Rain</option>
+        </select>
+        <span class="zen-kbd-hint"><kbd>Space</kbd> play/pause · <kbd>D</kbd> distraction · <kbd>S</kbd> save · <kbd>Esc</kbd> exit</span>
+      </div>
+    </div>
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>

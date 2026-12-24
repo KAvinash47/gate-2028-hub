@@ -4,6 +4,15 @@
   const STORAGE_KEY = "gate_2028_daily_tracker_v1";
   const BACKUP_KEY = "gate_2028_daily_tracker_v1_bak";
   const PLANNER_STORAGE_KEY = "gate_2028_planner_state_v1";
+  const SYLLABUS_STORAGE_KEY = "gate_2028_syllabus_v1";
+  const SYLLABUS_BACKUP_KEY = "gate_2028_syllabus_v1_bak";
+  const DEFAULT_PAGE_TITLE = document.title || "Daily Consistency Tracker — GATE 2028";
+  const TIMER_RING_CIRC = 2 * Math.PI * 98;
+  const ZEN_RING_CIRC = 2 * Math.PI * 134;
+  const MAX_SPLIT_MS = 16 * 3600 * 1000;
+  const LONG_RUN_MS = 3 * 3600 * 1000;
+  const LONG_RUN_SNOOZE_MS = 60 * 60 * 1000;
+  const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
   const DEFAULT_SUBJECTS = [
     "Computer Networks",
@@ -56,6 +65,23 @@
     const m = Math.floor((totalSec % 3600) / 60);
     const s = totalSec % 60;
     return [h, m, s].map((v) => String(v).padStart(2, "0")).join(":");
+  }
+
+  function fmtClockShort(ms) {
+    const totalSec = Math.max(0, Math.floor(ms / 1000));
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+
+  function getShortSubjectLabel(subject) {
+    if (window.GateShared && typeof window.GateShared.getShortSubjectLabel === "function") {
+      return window.GateShared.getShortSubjectLabel(subject);
+    }
+    const clean = String(subject || "Study").replace(/\s*\(.*\)\s*$/, "").trim();
+    return (clean.split(/\s+/)[0] || "Study").slice(0, 12);
   }
 
   function fmtShortDate(key) {
@@ -112,11 +138,17 @@
       timer: {
         running: false,
         startedAt: null,
+        runStartedAt: null,
         accumulatedMs: 0,
         subject: DEFAULT_SUBJECTS[0],
         chapter: "",
+        chapterId: "",
+        intent: "",
         mode: "flow",
         distractions: 0,
+        breakUntilMs: null,
+        breakDurationMs: 0,
+        longRunSnoozeUntilMs: null,
       },
     };
   }
@@ -158,6 +190,8 @@
             hours: Number.isFinite(hrs) ? Math.max(0, Math.min(24, hrs)) : 0,
             subject: typeof s.subject === "string" ? s.subject.slice(0, 64) : "General / Revision",
             chapter: typeof s.chapter === "string" ? s.chapter.slice(0, 120) : "",
+            chapterId: typeof s.chapterId === "string" && !FORBIDDEN_KEYS.has(s.chapterId) && SAFE_ID_RE.test(s.chapterId) ? s.chapterId : "",
+            intent: typeof s.intent === "string" ? s.intent.slice(0, 90) : "",
             note: typeof s.note === "string" ? s.note.slice(0, 120) : "",
             brainDump: typeof s.brainDump === "string" ? s.brainDump.slice(0, 400) : "",
             distractions: Number.isFinite(dist) ? Math.max(0, Math.min(999, Math.round(dist))) : 0,
@@ -213,12 +247,18 @@
       },
       timer: {
         running: Boolean(parsed.timer?.running),
-        startedAt: Number.isFinite(Number(parsed.timer?.startedAt)) ? Number(parsed.timer.startedAt) : null,
+        startedAt: Number.isFinite(Number(parsed.timer?.startedAt)) && Number(parsed.timer.startedAt) > 0 ? Number(parsed.timer.startedAt) : null,
+        runStartedAt: Number.isFinite(Number(parsed.timer?.runStartedAt)) && Number(parsed.timer.runStartedAt) > 0 ? Number(parsed.timer.runStartedAt) : null,
         accumulatedMs: Number.isFinite(Number(parsed.timer?.accumulatedMs)) ? Math.max(0, Number(parsed.timer.accumulatedMs)) : 0,
         subject: typeof parsed.timer?.subject === "string" ? parsed.timer.subject.slice(0, 64) : DEFAULT_SUBJECTS[0],
         chapter: typeof parsed.timer?.chapter === "string" ? parsed.timer.chapter.slice(0, 120) : "",
+        chapterId: typeof parsed.timer?.chapterId === "string" && !FORBIDDEN_KEYS.has(parsed.timer.chapterId) && SAFE_ID_RE.test(parsed.timer.chapterId) ? parsed.timer.chapterId : "",
+        intent: typeof parsed.timer?.intent === "string" ? parsed.timer.intent.slice(0, 90) : "",
         mode: VALID_TIMER_MODES.has(parsed.timer?.mode) ? parsed.timer.mode : "flow",
         distractions: Number.isFinite(rawDist) ? Math.max(0, Math.min(999, Math.round(rawDist))) : 0,
+        breakUntilMs: Number.isFinite(Number(parsed.timer?.breakUntilMs)) && Number(parsed.timer.breakUntilMs) > 0 ? Number(parsed.timer.breakUntilMs) : null,
+        breakDurationMs: Number.isFinite(Number(parsed.timer?.breakDurationMs)) ? Math.max(0, Math.min(3600000, Number(parsed.timer.breakDurationMs))) : 0,
+        longRunSnoozeUntilMs: Number.isFinite(Number(parsed.timer?.longRunSnoozeUntilMs)) && Number(parsed.timer.longRunSnoozeUntilMs) > 0 ? Number(parsed.timer.longRunSnoozeUntilMs) : null,
       },
     };
   }
@@ -246,8 +286,14 @@
   let toastTimer = null;
   let lastSavedSessionRef = null;
   let pomoCompletedForRun = false;
+  let breakDoneBannerVisible = false;
   let focusAudioCtx = null;
   let focusAudioNodes = null;
+  let wakeLockSentinel = null;
+  let wakeLockActive = false;
+  let pipWindow = null;
+  let pipEls = null;
+  let matchedChaptersCache = [];
   let undoMgr = null;
 
   const els = {
@@ -256,15 +302,33 @@
     btnUndo: document.getElementById("btn-undo"),
     todayHeading: document.getElementById("today-heading"),
     todayGoalLabel: document.getElementById("today-goal-label"),
+    focusQualityBadge: document.getElementById("focus-quality-badge"),
+    btnPipTimer: document.getElementById("btn-pip-timer"),
+    btnZenMode: document.getElementById("btn-zen-mode"),
     btnSkipToday: document.getElementById("btn-skip-today"),
     skipTodayLabel: document.getElementById("skip-today-label"),
+    wakelockIndicator: document.getElementById("wakelock-indicator"),
     focusAudioSelect: document.getElementById("focus-audio-select"),
     btnDistraction: document.getElementById("btn-distraction"),
+    longRunBanner: document.getElementById("long-run-banner"),
+    btnLongrunKeep: document.getElementById("btn-longrun-keep"),
+    btnLongrunTrim2: document.getElementById("btn-longrun-trim2"),
+    btnLongrunTrim3: document.getElementById("btn-longrun-trim3"),
+    breakDoneBanner: document.getElementById("break-done-banner"),
+    btnBreakDoneResume: document.getElementById("btn-break-done-resume"),
+    btnBreakDoneDismiss: document.getElementById("btn-break-done-dismiss"),
+    timerRingWrap: document.getElementById("timer-ring-wrap"),
+    timerRingProgress: document.getElementById("timer-ring-progress"),
     timerDisplay: document.getElementById("timer-display"),
     timerStateText: document.getElementById("timer-state-text"),
+    timerIntentDisplay: document.getElementById("timer-intent-display"),
+    btnTakeBreak: document.getElementById("btn-take-break"),
+    btnSkipBreak: document.getElementById("btn-skip-break"),
     earnedBreakNote: document.getElementById("earned-break-note"),
     timerSubject: document.getElementById("timer-subject"),
     timerChapter: document.getElementById("timer-chapter"),
+    timerChapterList: document.getElementById("timer-chapter-list"),
+    timerIntent: document.getElementById("timer-intent"),
     btnTimerToggle: document.getElementById("btn-timer-toggle"),
     timerToggleText: document.getElementById("timer-toggle-text"),
     timerToggleIcon: document.getElementById("timer-toggle-icon"),
@@ -273,8 +337,28 @@
     brainDumpDrawer: document.getElementById("brain-dump-drawer"),
     brainDumpTitle: document.getElementById("brain-dump-title"),
     brainDumpText: document.getElementById("brain-dump-text"),
+    brainDumpPinWrap: document.getElementById("brain-dump-pin-wrap"),
+    brainDumpPinSyllabus: document.getElementById("brain-dump-pin-syllabus"),
+    brainDumpPinLabel: document.getElementById("brain-dump-pin-label"),
     btnDumpSave: document.getElementById("btn-dump-save"),
     btnDumpSkip: document.getElementById("btn-dump-skip"),
+    modalZenTimer: document.getElementById("modal-zen-timer"),
+    zenSubjectBadge: document.getElementById("zen-subject-badge"),
+    zenWakelockDot: document.getElementById("zen-wakelock-dot"),
+    btnZenClose: document.getElementById("btn-zen-close"),
+    zenRingWrap: document.getElementById("zen-ring-wrap"),
+    zenRingProgress: document.getElementById("zen-ring-progress"),
+    zenModeLabel: document.getElementById("zen-mode-label"),
+    zenDisplay: document.getElementById("zen-display"),
+    zenStateText: document.getElementById("zen-state-text"),
+    zenChapterText: document.getElementById("zen-chapter-text"),
+    zenIntentText: document.getElementById("zen-intent-text"),
+    btnZenToggle: document.getElementById("btn-zen-toggle"),
+    btnZenSkipBreak: document.getElementById("btn-zen-skip-break"),
+    btnZenTakeBreak: document.getElementById("btn-zen-take-break"),
+    btnZenDistraction: document.getElementById("btn-zen-distraction"),
+    btnZenSave: document.getElementById("btn-zen-save"),
+    zenAudioSelect: document.getElementById("zen-audio-select"),
     implementationIntentionEcho: document.getElementById("implementation-intention-echo"),
     btnWeeklyReview: document.getElementById("btn-weekly-review"),
     btnSnapshotCard: document.getElementById("btn-snapshot-card"),
@@ -498,6 +582,599 @@
     });
     if ([...els.timerSubject.options].some((o) => o.value === state.timer.subject)) {
       els.timerSubject.value = state.timer.subject;
+    }
+    populateChapterDatalist();
+  }
+
+  function readSyllabusSafe() {
+    if (window.GateShared && typeof window.GateShared.readSyllabusState === "function") {
+      return window.GateShared.readSyllabusState();
+    }
+    try {
+      const raw = localStorage.getItem(SYLLABUS_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && Array.isArray(parsed.subjects) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function normalizeText(str) {
+    if (window.GateShared && typeof window.GateShared.normalizeTitle === "function") {
+      return window.GateShared.normalizeTitle(str);
+    }
+    return String(str || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  }
+
+  function getMatchedSyllabusIds(subjectName) {
+    const syl = readSyllabusSafe();
+    if (!syl) return [];
+    const planner = window.GateShared ? window.GateShared.readPlannerState() : null;
+    const norm = normalizeText(subjectName);
+    const ids = [];
+    if (planner && Array.isArray(planner.subjects) && window.GateShared?.PLANNER_ID_MAP) {
+      for (const ps of planner.subjects) {
+        if (!ps || typeof ps.name !== "string") continue;
+        if (normalizeText(ps.name) === norm) {
+          for (const [sylId, pIds] of Object.entries(window.GateShared.PLANNER_ID_MAP)) {
+            if (pIds.includes(ps.id) && !ids.includes(sylId)) ids.push(sylId);
+          }
+        }
+      }
+    }
+    if (ids.length === 0 && window.GateShared?.matchTrackerSubjectToSyllabusId) {
+      const sid = window.GateShared.matchTrackerSubjectToSyllabusId(subjectName, syl, planner);
+      if (sid) ids.push(sid);
+    }
+    return ids;
+  }
+
+  function populateChapterDatalist() {
+    if (!els.timerChapterList) return;
+    els.timerChapterList.innerHTML = "";
+    matchedChaptersCache = [];
+    const syl = readSyllabusSafe();
+    if (!syl || !Array.isArray(syl.subjects)) return;
+    const subjectName = els.timerSubject?.value || state.timer.subject || "";
+    const matchedIds = getMatchedSyllabusIds(subjectName);
+    const candidateSubs = matchedIds.length > 0
+      ? syl.subjects.filter((s) => s && matchedIds.includes(s.id))
+      : syl.subjects;
+
+    const seenTitles = new Set();
+    for (const sub of candidateSubs) {
+      if (!sub || !Array.isArray(sub.chapters)) continue;
+      for (const ch of sub.chapters) {
+        if (!ch || typeof ch.title !== "string" || !ch.title.trim()) continue;
+        if (FORBIDDEN_KEYS.has(ch.id) || !SAFE_ID_RE.test(ch.id)) continue;
+        const cleanTitle = ch.title.trim().slice(0, 120);
+        matchedChaptersCache.push({
+          subjectId: sub.id,
+          subjectName: sub.name || "",
+          chapterId: ch.id,
+          title: cleanTitle,
+        });
+        const normT = normalizeText(cleanTitle);
+        if (!seenTitles.has(normT)) {
+          seenTitles.add(normT);
+          const opt = document.createElement("option");
+          opt.value = cleanTitle;
+          els.timerChapterList.appendChild(opt);
+        }
+      }
+    }
+  }
+
+  function resolveMatchedChapter(subjectName, chapterTitle) {
+    const clean = String(chapterTitle || "").trim();
+    if (!clean) return null;
+    const norm = normalizeText(clean);
+    if (!norm) return null;
+    const exactInCache = matchedChaptersCache.find((c) => normalizeText(c.title) === norm);
+    if (exactInCache) return exactInCache;
+    // Fallback: search across all syllabus chapters
+    const syl = readSyllabusSafe();
+    if (!syl || !Array.isArray(syl.subjects)) return null;
+    for (const sub of syl.subjects) {
+      if (!sub || !Array.isArray(sub.chapters)) continue;
+      for (const ch of sub.chapters) {
+        if (!ch || typeof ch.title !== "string") continue;
+        if (FORBIDDEN_KEYS.has(ch.id) || !SAFE_ID_RE.test(ch.id)) continue;
+        if (normalizeText(ch.title) === norm) {
+          return {
+            subjectId: sub.id,
+            subjectName: sub.name || "",
+            chapterId: ch.id,
+            title: ch.title.trim().slice(0, 120),
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  function isBreakActive() {
+    const until = Number(state.timer.breakUntilMs) || 0;
+    return until > Date.now();
+  }
+
+  function getBreakRemainingMs() {
+    const until = Number(state.timer.breakUntilMs) || 0;
+    return Math.max(0, until - Date.now());
+  }
+
+  function getSuggestedBreakMins(mode, elapsedMs) {
+    if (mode === "pomo25") return 5;
+    if (mode === "pomo50") return 10;
+    if (elapsedMs >= 60000) return Math.max(1, Math.min(30, Math.round(elapsedMs / 60000 / 5)));
+    return 0;
+  }
+
+  function updateWakeLockUI() {
+    if (els.wakelockIndicator) els.wakelockIndicator.hidden = !wakeLockActive;
+    if (els.zenWakelockDot) els.zenWakelockDot.hidden = !wakeLockActive;
+  }
+
+  async function acquireWakeLock() {
+    if (!state.timer.running || isBreakActive()) return;
+    if (document.visibilityState !== "visible") return;
+    if (!("wakeLock" in navigator) || !navigator.wakeLock || typeof navigator.wakeLock.request !== "function") return;
+    if (wakeLockSentinel) return;
+    try {
+      const sentinel = await navigator.wakeLock.request("screen");
+      if (!state.timer.running || isBreakActive()) {
+        sentinel.release().catch(() => {});
+        return;
+      }
+      wakeLockSentinel = sentinel;
+      wakeLockActive = true;
+      updateWakeLockUI();
+      sentinel.addEventListener("release", () => {
+        if (wakeLockSentinel === sentinel) {
+          wakeLockSentinel = null;
+          wakeLockActive = false;
+          updateWakeLockUI();
+        }
+      });
+    } catch {
+      wakeLockActive = false;
+      updateWakeLockUI();
+    }
+  }
+
+  function releaseWakeLock() {
+    if (wakeLockSentinel) {
+      const s = wakeLockSentinel;
+      wakeLockSentinel = null;
+      s.release().catch(() => {});
+    }
+    wakeLockActive = false;
+    updateWakeLockUI();
+  }
+
+  function computeFocusQuality() {
+    const today = parseDateKey(getTodayKey());
+    let hrs7 = 0;
+    let dist7 = 0;
+    let hrsAll = 0;
+    let distAll = 0;
+    const minKey7 = toDateKey(addDays(today, -6));
+
+    for (const key of Object.keys(state.logs)) {
+      if (!hasSafeKey(key) || !SAFE_DATE_RE.test(key)) continue;
+      const entry = state.logs[key];
+      if (!entry || !Array.isArray(entry.sessions)) continue;
+      for (const s of entry.sessions) {
+        if (s.source !== "timer") continue;
+        const hrs = Math.max(0, Number(s.hours) || 0);
+        const dist = Math.max(0, Number(s.distractions) || 0);
+        if (hrs <= 0) continue;
+        hrsAll += hrs;
+        distAll += dist;
+        if (key >= minKey7) {
+          hrs7 += hrs;
+          dist7 += dist;
+        }
+      }
+    }
+
+    const useHrs = hrs7 >= 0.05 ? hrs7 : hrsAll;
+    const useDist = hrs7 >= 0.05 ? dist7 : distAll;
+    if (useHrs < 0.05) return null;
+    const rate = useDist / useHrs;
+    const scope = hrs7 >= 0.05 ? "7d" : "all-time";
+    if (rate < 1.0) return { tier: "deep", label: "Deep Focus", rate, scope };
+    if (rate < 2.5) return { tier: "steady", label: "Steady", rate, scope };
+    return { tier: "scattered", label: "Scattered", rate, scope };
+  }
+
+  function buildSplitSessionParts(spanStartMs, endMs, totalMs, baseSession) {
+    const clampedTotal = Math.min(Math.max(0, totalMs), MAX_SPLIT_MS);
+    const startKey = toDateKey(new Date(spanStartMs));
+    const endKey = toDateKey(new Date(endMs));
+    if (startKey >= endKey) {
+      const hrs = Math.max(0.02, Math.round((clampedTotal / 3600000) * 100) / 100);
+      return [{ key: endKey, session: { ...baseSession, hours: hrs, ts: endMs } }];
+    }
+
+    // Walk local midnight boundaries across crossed days (max 7 days safety cap)
+    const buckets = [];
+    let cursor = spanStartMs;
+    let safety = 0;
+    while (cursor < endMs && safety < 7) {
+      const curDate = new Date(cursor);
+      const dayKey = toDateKey(curDate);
+      const nextMidnight = new Date(curDate.getFullYear(), curDate.getMonth(), curDate.getDate() + 1, 0, 0, 0, 0).getTime();
+      const segEnd = Math.min(endMs, nextMidnight);
+      const overlapMs = Math.max(0, segEnd - cursor);
+      if (overlapMs > 0) {
+        buckets.push({ key: dayKey, overlapMs, segEnd: Math.min(endMs, nextMidnight - 1) });
+      }
+      cursor = nextMidnight;
+      safety++;
+    }
+
+    if (buckets.length <= 1) {
+      const hrs = Math.max(0.02, Math.round((clampedTotal / 3600000) * 100) / 100);
+      return [{ key: endKey, session: { ...baseSession, hours: hrs, ts: endMs } }];
+    }
+
+    const sumOverlap = buckets.reduce((a, b) => a + b.overlapMs, 0);
+    const totalDist = Math.max(0, Number(baseSession.distractions) || 0);
+    let distAssigned = 0;
+
+    return buckets.map((b, i) => {
+      const rawMs = sumOverlap > 0 ? Math.min(MAX_SPLIT_MS, (clampedTotal * b.overlapMs) / sumOverlap) : clampedTotal / buckets.length;
+      const hrs = Math.max(0.02, Math.round((rawMs / 3600000) * 100) / 100);
+      const distShare = i === buckets.length - 1
+        ? Math.max(0, totalDist - distAssigned)
+        : Math.round((totalDist * b.overlapMs) / Math.max(1, sumOverlap));
+      distAssigned += distShare;
+      return {
+        key: b.key,
+        session: {
+          ...baseSession,
+          id: `${baseSession.id}-${i}`,
+          hours: hrs,
+          distractions: distShare,
+          ts: b.segEnd,
+        },
+      };
+    });
+  }
+
+  function startGuidedBreak(mins) {
+    const cleanMins = Math.max(1, Math.min(60, Math.round(Number(mins) || 5)));
+    if (state.timer.running) {
+      state.timer.accumulatedMs = getElapsedTimerMs();
+      state.timer.startedAt = null;
+      state.timer.running = false;
+    }
+    releaseWakeLock();
+    breakDoneBannerVisible = false;
+    state.timer.breakDurationMs = cleanMins * 60 * 1000;
+    state.timer.breakUntilMs = Date.now() + cleanMins * 60 * 1000;
+    saveState();
+    renderTimerUI();
+    showToast(`Break started (${cleanMins}m) — your study time is safely paused.`);
+  }
+
+  function skipGuidedBreak(autoResume = false) {
+    state.timer.breakUntilMs = null;
+    state.timer.breakDurationMs = 0;
+    breakDoneBannerVisible = false;
+    if (autoResume && !state.timer.running) {
+      state.timer.running = true;
+      state.timer.startedAt = Date.now();
+      if (!state.timer.runStartedAt) state.timer.runStartedAt = Date.now();
+      acquireWakeLock();
+    }
+    saveState();
+    renderTimerUI();
+  }
+
+  function toggleStudyTimer() {
+    if (isBreakActive()) {
+      skipGuidedBreak(true);
+      return;
+    }
+    breakDoneBannerVisible = false;
+    if (state.timer.running) {
+      state.timer.accumulatedMs = getElapsedTimerMs();
+      state.timer.startedAt = null;
+      state.timer.running = false;
+      releaseWakeLock();
+    } else {
+      state.timer.running = true;
+      state.timer.startedAt = Date.now();
+      if (!state.timer.runStartedAt || state.timer.accumulatedMs < 1000) {
+        state.timer.runStartedAt = state.timer.startedAt;
+      }
+      state.timer.subject = els.timerSubject.value;
+      acquireWakeLock();
+    }
+    saveState();
+    renderTimerUI();
+  }
+
+  function saveCurrentSession() {
+    const ms = getElapsedTimerMs();
+    if (ms < 1000) return false;
+    pushUndo("Save timer session");
+    const nowMs = Date.now();
+    const totalMs = Math.min(ms, MAX_SPLIT_MS);
+    const chapterText = (els.timerChapter?.value || state.timer.chapter || "").trim().slice(0, 120);
+    const intentText = (els.timerIntent?.value || state.timer.intent || "").trim().slice(0, 90);
+    const matchedCh = resolveMatchedChapter(state.timer.subject || els.timerSubject.value, chapterText);
+
+    const candidateStarts = [];
+    if (state.timer.running && Number.isFinite(state.timer.startedAt) && state.timer.startedAt > 0 && state.timer.startedAt < nowMs) {
+      candidateStarts.push(state.timer.startedAt);
+    }
+    if (Number.isFinite(state.timer.runStartedAt) && state.timer.runStartedAt > 0 && state.timer.runStartedAt < nowMs) {
+      candidateStarts.push(state.timer.runStartedAt);
+    }
+    const inferredStart = nowMs - totalMs;
+    const spanStartMs = candidateStarts.length > 0 ? Math.min(...candidateStarts, inferredStart) : inferredStart;
+
+    const baseSession = {
+      id: `s-${nowMs}`,
+      hours: 0,
+      subject: state.timer.subject || els.timerSubject.value,
+      chapter: chapterText,
+      chapterId: matchedCh ? matchedCh.chapterId : "",
+      intent: intentText,
+      note: state.timer.mode === "flow" ? "Flowtime" : state.timer.mode === "pomo50" ? "Pomodoro 50/10" : "Pomodoro 25/5",
+      brainDump: "",
+      distractions: state.timer.distractions || 0,
+      mode: state.timer.mode || "flow",
+      source: "timer",
+      ts: nowMs,
+    };
+
+    const parts = buildSplitSessionParts(spanStartMs, nowMs, totalMs, baseSession);
+    parts.forEach((p) => {
+      ensureDay(p.key).sessions.push(p.session);
+    });
+    const lastPart = parts[parts.length - 1];
+    lastSavedSessionRef = {
+      key: lastPart.key,
+      id: lastPart.session.id,
+      subjectId: matchedCh ? matchedCh.subjectId : "",
+      chapterId: matchedCh ? matchedCh.chapterId : "",
+      chapterTitle: matchedCh ? matchedCh.title : "",
+    };
+
+    state.timer.running = false;
+    state.timer.startedAt = null;
+    state.timer.runStartedAt = null;
+    state.timer.accumulatedMs = 0;
+    state.timer.distractions = 0;
+    state.timer.breakUntilMs = null;
+    state.timer.breakDurationMs = 0;
+    state.timer.longRunSnoozeUntilMs = null;
+    pomoCompletedForRun = false;
+    breakDoneBannerVisible = false;
+    releaseWakeLock();
+    if (els.modalZenTimer && els.modalZenTimer.open) {
+      els.modalZenTimer.close();
+    }
+    saveState();
+    render();
+
+    if (els.brainDumpDrawer && els.brainDumpText) {
+      els.brainDumpTitle.textContent = `30s Brain Dump — ${baseSession.chapter || baseSession.subject}`;
+      els.brainDumpText.value = "";
+      if (els.brainDumpPinWrap && els.brainDumpPinSyllabus && els.brainDumpPinLabel) {
+        if (matchedCh) {
+          els.brainDumpPinWrap.hidden = false;
+          els.brainDumpPinSyllabus.checked = true;
+          els.brainDumpPinLabel.textContent = `Also pin takeaway to Syllabus Formula/Notes (${matchedCh.title})`;
+        } else {
+          els.brainDumpPinWrap.hidden = true;
+          els.brainDumpPinSyllabus.checked = false;
+        }
+      }
+      els.brainDumpDrawer.hidden = false;
+      els.brainDumpText.focus();
+    }
+
+    if (parts.length > 1) {
+      const summary = parts.map((p) => `${fmtShortDate(p.key)} (${fmtHrs(p.session.hours)})`).join(" & ");
+      undoMgr.showUndoToast(`Split across ${summary}`);
+    } else {
+      undoMgr.showUndoToast(`Saved ${fmtHrs(lastPart.session.hours)} to today!`);
+    }
+    return true;
+  }
+
+  function pinTakeawayToSyllabus(ref, text) {
+    if (!ref || !ref.subjectId || !ref.chapterId || !text) return false;
+    if (FORBIDDEN_KEYS.has(ref.subjectId) || FORBIDDEN_KEYS.has(ref.chapterId)) return false;
+    try {
+      const raw = localStorage.getItem(SYLLABUS_STORAGE_KEY);
+      if (!raw) return false;
+      const syl = JSON.parse(raw);
+      if (!syl || !Array.isArray(syl.subjects)) return false;
+      const sub = syl.subjects.find((s) => s && s.id === ref.subjectId);
+      if (!sub || !Array.isArray(sub.chapters)) return false;
+      const ch = sub.chapters.find((c) => c && c.id === ref.chapterId);
+      if (!ch) return false;
+      if (!Array.isArray(ch.formulaNotes)) ch.formulaNotes = [];
+      if (ch.formulaNotes.length >= 30) return false;
+      const cleanNote = {
+        id: `fn-bd-${Date.now().toString(36)}`,
+        label: `Recall · ${fmtShortDate(ref.key)}`.slice(0, 80),
+        content: String(text).trim().slice(0, 400),
+        pyqRef: "",
+        pinned: true,
+      };
+      if (!cleanNote.content) return false;
+      ch.formulaNotes.push(cleanNote);
+      const serialized = JSON.stringify(syl);
+      localStorage.setItem(SYLLABUS_STORAGE_KEY, serialized);
+      localStorage.setItem(SYLLABUS_BACKUP_KEY, serialized);
+      if (window.GateSync && typeof window.GateSync.push === "function") {
+        window.GateSync.push("syllabus", syl);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function logDistraction() {
+    if (!state.timer.running || isBreakActive()) return;
+    state.timer.distractions = Math.min(999, (state.timer.distractions || 0) + 1);
+    saveState();
+    renderTimerUI();
+    showToast(`Distraction logged (+1 · ${state.timer.distractions})`);
+  }
+
+  function syncPipWindow() {
+    if (!pipWindow || pipWindow.closed || !pipEls) return;
+    const onBreak = isBreakActive();
+    const elapsed = getElapsedTimerMs();
+    const mode = state.timer.mode || "flow";
+    const targetMs = MODE_DURATION_MS[mode] || 0;
+    const displayMs = onBreak ? getBreakRemainingMs() : (targetMs > 0 ? Math.max(0, targetMs - elapsed) : elapsed);
+    const shortSub = getShortSubjectLabel(state.timer.subject);
+
+    pipEls.root.classList.toggle("is-running", state.timer.running && !onBreak);
+    pipEls.root.classList.toggle("is-break", onBreak);
+    pipEls.clock.textContent = fmtClockShort(displayMs);
+    pipEls.subject.textContent = onBreak ? `Break · ${shortSub}` : shortSub;
+    const intent = (state.timer.intent || "").trim();
+    pipEls.intent.textContent = intent || (state.timer.chapter || (state.timer.running ? "Deep focus" : "Paused"));
+    pipEls.toggleBtn.textContent = onBreak ? "Study" : (state.timer.running ? "Pause" : "Resume");
+    pipEls.distBtn.disabled = !state.timer.running || onBreak;
+    pipEls.distBtn.textContent = `+1 (${state.timer.distractions || 0})`;
+    pipEls.saveBtn.disabled = elapsed < 1000;
+  }
+
+  async function openOrTogglePip() {
+    if (pipWindow && !pipWindow.closed) {
+      pipWindow.close();
+      pipWindow = null;
+      pipEls = null;
+      return;
+    }
+    if (!("documentPictureInPicture" in window) || !window.documentPictureInPicture?.requestWindow) return;
+    try {
+      const win = await window.documentPictureInPicture.requestWindow({ width: 280, height: 150 });
+      pipWindow = win;
+      const isDark = document.documentElement.dataset.theme === "dark";
+      const style = win.document.createElement("style");
+      style.textContent = `
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+          font-family: Inter, system-ui, -apple-system, sans-serif;
+          background: ${isDark ? "#121210" : "#f6f4ef"};
+          color: ${isDark ? "#f2efe9" : "#161614"};
+          height: 100vh;
+          display: flex;
+          align-items: stretch;
+          padding: 10px;
+        }
+        .pip-card {
+          flex: 1;
+          background: ${isDark ? "#1b1a17" : "#ffffff"};
+          border: 1px solid ${isDark ? "#2d2b26" : "#e2ddd2"};
+          border-radius: 10px;
+          padding: 10px 12px;
+          display: flex;
+          flex-direction: column;
+          justify-content: space-between;
+          gap: 6px;
+        }
+        .pip-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+        .pip-clock {
+          font-size: 1.75rem;
+          font-weight: 800;
+          letter-spacing: -0.03em;
+          font-variant-numeric: tabular-nums;
+        }
+        .pip-card.is-running .pip-clock { color: ${isDark ? "#6dd097" : "#1a663d"}; }
+        .pip-card.is-break .pip-clock { color: ${isDark ? "#66c9bc" : "#0d6257"}; }
+        .pip-sub {
+          font-size: 0.72rem;
+          font-weight: 700;
+          color: ${isDark ? "#bbb6ac" : "#53504a"};
+          white-space: nowrap;
+        }
+        .pip-intent {
+          font-size: 0.73rem;
+          color: ${isDark ? "#9d978c" : "#66625a"};
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .pip-actions { display: grid; grid-template-columns: 1.2fr 0.9fr 0.9fr; gap: 6px; }
+        button {
+          height: 28px;
+          border-radius: 6px;
+          border: 1px solid ${isDark ? "#46423a" : "#c8c1b4"};
+          background: ${isDark ? "#25231f" : "#efece4"};
+          color: ${isDark ? "#f2efe9" : "#161614"};
+          font-size: 0.72rem;
+          font-weight: 700;
+          cursor: pointer;
+          font-variant-numeric: tabular-nums;
+        }
+        button.primary {
+          background: ${isDark ? "#d95a3d" : "#c84b31"};
+          border-color: transparent;
+          color: ${isDark ? "#121210" : "#ffffff"};
+        }
+        button:disabled { opacity: 0.4; cursor: not-allowed; }
+      `;
+      win.document.head.appendChild(style);
+      win.document.title = "GATE 2028 Mini Timer";
+
+      const root = win.document.createElement("div");
+      root.className = "pip-card";
+      const top = win.document.createElement("div");
+      top.className = "pip-top";
+      const clock = win.document.createElement("span");
+      clock.className = "pip-clock";
+      const subject = win.document.createElement("span");
+      subject.className = "pip-sub";
+      top.append(clock, subject);
+
+      const intent = win.document.createElement("div");
+      intent.className = "pip-intent";
+
+      const actions = win.document.createElement("div");
+      actions.className = "pip-actions";
+      const toggleBtn = win.document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "primary";
+      toggleBtn.addEventListener("click", () => toggleStudyTimer());
+
+      const distBtn = win.document.createElement("button");
+      distBtn.type = "button";
+      distBtn.addEventListener("click", () => logDistraction());
+
+      const saveBtn = win.document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.textContent = "Save";
+      saveBtn.addEventListener("click", () => saveCurrentSession());
+
+      actions.append(toggleBtn, distBtn, saveBtn);
+      root.append(top, intent, actions);
+      win.document.body.innerHTML = "";
+      win.document.body.appendChild(root);
+
+      pipEls = { root, clock, subject, intent, toggleBtn, distBtn, saveBtn };
+      win.addEventListener("pagehide", () => {
+        pipWindow = null;
+        pipEls = null;
+      });
+      syncPipWindow();
+    } catch {
+      pipWindow = null;
+      pipEls = null;
     }
   }
 
@@ -778,14 +1455,20 @@
       els.timerChapter.value = chapterTitle;
       state.timer.chapter = chapterTitle;
     }
+    populateChapterDatalist();
+    const matched = resolveMatchedChapter(subjectName || state.timer.subject, chapterTitle || state.timer.chapter);
+    state.timer.chapterId = matched ? matched.chapterId : "";
     if (VALID_TIMER_MODES.has(mode) && !state.timer.running) {
       state.timer.mode = mode;
       pomoCompletedForRun = false;
     }
     if (autoStart && !state.timer.running) {
+      state.timer.breakUntilMs = null;
+      state.timer.breakDurationMs = 0;
       state.timer.running = true;
       state.timer.startedAt = Date.now();
-      pomoCompletedForRun = false;
+      state.timer.runStartedAt = state.timer.startedAt;
+      acquireWakeLock();
       els.timerSubject.scrollIntoView({ behavior: "smooth", block: "center" });
     }
     saveState();
@@ -805,13 +1488,61 @@
     undoMgr.showUndoToast(`Streak freeze applied to ${fmtShortDate(m.yesterdayKey)}.`);
   }
 
+  function updateDocumentTitle(onBreak, displayMs, elapsed) {
+    const shortSub = getShortSubjectLabel(state.timer.subject);
+    if (onBreak) {
+      document.title = `Break ${fmtClockShort(displayMs)} · GATE 2028`;
+    } else if (state.timer.running) {
+      document.title = `${fmtClockShort(displayMs)} · ${shortSub} — Tracker`;
+    } else if (elapsed >= 1000) {
+      document.title = `Paused ${fmtClockShort(displayMs)} · ${shortSub} — Tracker`;
+    } else {
+      document.title = DEFAULT_PAGE_TITLE;
+    }
+  }
+
   function updateClockDisplay() {
+    const now = Date.now();
+    const hadBreak = Number(state.timer.breakUntilMs) > 0;
+    const onBreak = hadBreak && Number(state.timer.breakUntilMs) > now;
+
+    // Detect break completion
+    if (hadBreak && !onBreak) {
+      state.timer.breakUntilMs = null;
+      state.timer.breakDurationMs = 0;
+      breakDoneBannerVisible = true;
+      saveState();
+      playChime();
+      showToast("Break done — ready for the next block!");
+      if ("Notification" in window && Notification.permission === "granted") {
+        try {
+          new Notification("GATE 2028 Break Complete", { body: "Break done — ready for the next study block!" });
+        } catch { /* ignore */ }
+      }
+      renderTimerUI();
+      return;
+    }
+
     const elapsed = getElapsedTimerMs();
     const mode = state.timer.mode || "flow";
     const targetMs = MODE_DURATION_MS[mode] || 0;
-    if (targetMs > 0) {
+    let displayMs = elapsed;
+    let progress = 0;
+    let isShortFormat = false;
+
+    if (onBreak) {
+      const rem = getBreakRemainingMs();
+      const dur = Math.max(1000, Number(state.timer.breakDurationMs) || 300000);
+      displayMs = rem;
+      isShortFormat = rem < 3600000;
+      progress = Math.max(0, Math.min(1, rem / dur));
+      els.timerDisplay.textContent = isShortFormat ? fmtClockShort(rem) : fmtClock(rem);
+    } else if (targetMs > 0) {
       const rem = Math.max(0, targetMs - elapsed);
-      els.timerDisplay.textContent = fmtClock(rem);
+      displayMs = rem;
+      isShortFormat = rem < 3600000;
+      progress = Math.max(0, Math.min(1, elapsed / targetMs));
+      els.timerDisplay.textContent = isShortFormat ? fmtClockShort(rem) : fmtClock(rem);
       if (state.timer.running && elapsed >= targetMs && !pomoCompletedForRun) {
         pomoCompletedForRun = true;
         playChime();
@@ -823,17 +1554,75 @@
         }
       }
     } else {
+      const todayKey = getTodayKey();
+      const todayGoalMs = Math.max(0.5, getGoalForDate(todayKey)) * 3600000;
+      const todayStudiedMs = getStudiedForDate(todayKey) * 3600000;
+      progress = Math.max(0, Math.min(1, (todayStudiedMs + elapsed) / todayGoalMs));
       els.timerDisplay.textContent = fmtClock(elapsed);
     }
-    if (els.earnedBreakNote) {
-      if (mode === "flow" && elapsed >= 60000) {
-        const breakMins = Math.max(1, Math.round(elapsed / 60000 / 5));
-        els.earnedBreakNote.textContent = `Earned break: ${breakMins}m`;
-        els.earnedBreakNote.hidden = false;
+
+    els.timerDisplay.classList.toggle("is-short", isShortFormat);
+    if (els.timerRingProgress) {
+      els.timerRingProgress.style.strokeDashoffset = String((TIMER_RING_CIRC * (1 - progress)).toFixed(2));
+    }
+    if (els.zenDisplay) {
+      els.zenDisplay.textContent = els.timerDisplay.textContent;
+      els.zenDisplay.classList.toggle("is-short", isShortFormat);
+    }
+    if (els.zenRingProgress) {
+      els.zenRingProgress.style.strokeDashoffset = String((ZEN_RING_CIRC * (1 - progress)).toFixed(2));
+    }
+
+    // Long-run "Forgot to pause?" guard
+    if (els.longRunBanner) {
+      const snoozeUntil = Number(state.timer.longRunSnoozeUntilMs) || 0;
+      const shouldWarn = state.timer.running && !onBreak && elapsed >= LONG_RUN_MS && now >= snoozeUntil;
+      els.longRunBanner.hidden = !shouldWarn;
+    }
+
+    // Break done banner
+    if (els.breakDoneBanner) {
+      els.breakDoneBanner.hidden = onBreak || !breakDoneBannerVisible;
+    }
+
+    // Earned / guided break button
+    const breakMins = getSuggestedBreakMins(mode, elapsed);
+    if (els.btnTakeBreak && els.btnSkipBreak) {
+      if (onBreak) {
+        els.btnTakeBreak.hidden = true;
+        els.btnSkipBreak.hidden = false;
       } else {
-        els.earnedBreakNote.hidden = true;
+        els.btnSkipBreak.hidden = true;
+        const showBreakBtn = mode === "flow" ? elapsed >= 60000 : (elapsed >= 1000 || pomoCompletedForRun);
+        els.btnTakeBreak.hidden = !showBreakBtn || breakMins <= 0;
+        if (breakMins > 0) {
+          els.btnTakeBreak.textContent = `Take ${breakMins}m break`;
+          els.btnTakeBreak.dataset.mins = String(breakMins);
+        }
       }
     }
+    if (els.earnedBreakNote) {
+      els.earnedBreakNote.hidden = true;
+    }
+
+    // Zen break button sync
+    if (els.btnZenTakeBreak && els.btnZenSkipBreak) {
+      if (onBreak) {
+        els.btnZenSkipBreak.hidden = false;
+        els.btnZenTakeBreak.hidden = true;
+      } else {
+        els.btnZenSkipBreak.hidden = true;
+        const showZenBreak = breakMins > 0 && (mode === "flow" ? elapsed >= 60000 : (elapsed >= 1000 || pomoCompletedForRun));
+        els.btnZenTakeBreak.hidden = !showZenBreak;
+        if (breakMins > 0) {
+          els.btnZenTakeBreak.textContent = `Take ${breakMins}m break`;
+          els.btnZenTakeBreak.dataset.mins = String(breakMins);
+        }
+      }
+    }
+
+    updateDocumentTitle(onBreak, displayMs, elapsed);
+    syncPipWindow();
   }
 
   function renderTimerUI() {
@@ -849,6 +1638,19 @@
       ? `Off / Tour day (${todayEntry.exemptReason || "Exempt"}) — zero backlog`
       : `Daily goal: ${fmtHrs(todayGoal)} (${parseDateKey(todayKey).getDay() === 0 || parseDateKey(todayKey).getDay() === 6 ? "weekend" : "weekday"})${state.settings.maintenanceMode ? " · Maintenance" : ""}`;
 
+    // Focus Quality Badge
+    if (els.focusQualityBadge) {
+      const fq = computeFocusQuality();
+      if (!fq) {
+        els.focusQualityBadge.hidden = true;
+      } else {
+        els.focusQualityBadge.hidden = false;
+        els.focusQualityBadge.className = `focus-quality-badge is-${fq.tier}`;
+        els.focusQualityBadge.textContent = `${fq.label} · ${fq.rate.toFixed(1)}/hr`;
+        els.focusQualityBadge.title = `Focus quality (${fq.scope}): ${fq.rate.toFixed(1)} distractions per study hour`;
+      }
+    }
+
     els.btnSkipToday.classList.toggle("is-active", isExempt);
     els.skipTodayLabel.textContent = isExempt ? "Undo Off / Tour today" : "Can't study today (Off / Tour)";
 
@@ -862,28 +1664,100 @@
     if (els.timerChapter && els.timerChapter !== document.activeElement) {
       els.timerChapter.value = state.timer.chapter || "";
     }
+    if (els.timerIntent && els.timerIntent !== document.activeElement) {
+      els.timerIntent.value = state.timer.intent || "";
+    }
 
+    const onBreak = isBreakActive();
     if (els.btnDistraction) {
-      els.btnDistraction.hidden = !state.timer.running;
+      els.btnDistraction.hidden = !state.timer.running || onBreak;
       els.btnDistraction.textContent = `Distraction (+1) · ${state.timer.distractions || 0}`;
     }
 
     const elapsed = getElapsedTimerMs();
-    updateClockDisplay();
-    els.timerDisplay.classList.toggle("is-running", state.timer.running);
-    els.btnTimerToggle.classList.toggle("is-running", state.timer.running);
-    els.timerToggleText.textContent = state.timer.running ? "Pause timer" : elapsed > 0 ? "Resume timer" : "Start timer";
-    els.timerToggleIcon.innerHTML = state.timer.running
+    const intentText = (state.timer.intent || "").trim();
+    if (els.timerIntentDisplay) {
+      const showIntent = Boolean(intentText) && (state.timer.running || elapsed > 0 || onBreak);
+      els.timerIntentDisplay.hidden = !showIntent;
+      els.timerIntentDisplay.textContent = showIntent ? intentText : "";
+    }
+
+    els.timerDisplay.classList.toggle("is-running", state.timer.running && !onBreak);
+    els.timerDisplay.classList.toggle("is-break", onBreak);
+    if (els.timerRingWrap) {
+      els.timerRingWrap.classList.toggle("is-running", state.timer.running && !onBreak);
+      els.timerRingWrap.classList.toggle("is-break", onBreak);
+    }
+
+    els.btnTimerToggle.classList.toggle("is-running", state.timer.running && !onBreak);
+    els.timerToggleText.textContent = onBreak
+      ? "Resume study"
+      : state.timer.running
+        ? "Pause timer"
+        : elapsed > 0
+          ? "Resume timer"
+          : "Start timer";
+    els.timerToggleIcon.innerHTML = (state.timer.running && !onBreak)
       ? '<rect x="6" y="5" width="4" height="14" rx="1"></rect><rect x="14" y="5" width="4" height="14" rx="1"></rect>'
       : '<polygon points="6 4 20 12 6 20 6 4"></polygon>';
-    els.timerStateText.textContent = state.timer.running
-      ? `Recording ${state.timer.subject}${state.timer.chapter ? ` · ${state.timer.chapter}` : ""}...`
-      : elapsed > 0
-        ? "Paused — hit Save session to log"
-        : mode === "pomo50" ? "50/10 Pomodoro ready" : mode === "pomo25" ? "25/5 Pomodoro ready" : "Flowtime ready";
+    els.timerStateText.textContent = onBreak
+      ? "Break time"
+      : state.timer.running
+        ? `Recording ${getShortSubjectLabel(state.timer.subject)}`
+        : elapsed > 0
+          ? "Paused"
+          : mode === "pomo50" ? "50/10 ready" : mode === "pomo25" ? "25/5 ready" : "Flowtime ready";
 
     els.btnTimerSave.disabled = elapsed < 1000;
-    els.btnTimerDiscard.disabled = elapsed < 1000;
+    els.btnTimerDiscard.disabled = elapsed < 1000 && !onBreak;
+
+    // Zen modal sync
+    if (els.zenSubjectBadge) els.zenSubjectBadge.textContent = state.timer.subject || els.timerSubject.value || "Study";
+    if (els.zenModeLabel) els.zenModeLabel.textContent = onBreak ? "Guided Break" : (mode === "pomo50" ? "50/10 Pomodoro" : mode === "pomo25" ? "25/5 Pomodoro" : "Flowtime");
+    if (els.zenDisplay) {
+      els.zenDisplay.classList.toggle("is-running", state.timer.running && !onBreak);
+      els.zenDisplay.classList.toggle("is-break", onBreak);
+    }
+    if (els.zenRingWrap) {
+      els.zenRingWrap.classList.toggle("is-running", state.timer.running && !onBreak);
+      els.zenRingWrap.classList.toggle("is-break", onBreak);
+    }
+    if (els.zenStateText) {
+      els.zenStateText.textContent = onBreak
+        ? "Step away, hydrate & rest your eyes"
+        : state.timer.running
+          ? "In deep focus"
+          : elapsed > 0
+            ? "Paused"
+            : "Ready to focus";
+    }
+    if (els.zenChapterText) {
+      const ch = (state.timer.chapter || "").trim();
+      els.zenChapterText.hidden = !ch;
+      els.zenChapterText.textContent = ch;
+    }
+    if (els.zenIntentText) {
+      els.zenIntentText.hidden = !intentText;
+      els.zenIntentText.textContent = intentText;
+    }
+    if (els.btnZenToggle) {
+      els.btnZenToggle.hidden = onBreak;
+      els.btnZenToggle.classList.toggle("is-running", state.timer.running);
+      els.btnZenToggle.textContent = state.timer.running ? "Pause timer" : elapsed > 0 ? "Resume timer" : "Start timer";
+    }
+    if (els.btnZenDistraction) {
+      els.btnZenDistraction.hidden = !state.timer.running || onBreak;
+      els.btnZenDistraction.textContent = `Distraction (+1) · ${state.timer.distractions || 0}`;
+    }
+    if (els.btnZenSave) {
+      els.btnZenSave.disabled = elapsed < 1000;
+    }
+    if (els.zenAudioSelect && els.focusAudioSelect && els.zenAudioSelect.value !== els.focusAudioSelect.value) {
+      els.zenAudioSelect.value = els.focusAudioSelect.value;
+    }
+
+    updateClockDisplay();
+    updateWakeLockUI();
 
     const pct = todayGoal > 0 ? Math.min(1, todayStudied / todayGoal) : 0;
     els.todayProgressText.textContent = `${fmtHrs(todayStudied)} logged today`;
@@ -1527,71 +2401,122 @@
 
   els.timerSubject.addEventListener("change", () => {
     state.timer.subject = els.timerSubject.value;
+    populateChapterDatalist();
+    const matched = resolveMatchedChapter(state.timer.subject, state.timer.chapter);
+    state.timer.chapterId = matched ? matched.chapterId : "";
     saveState();
     renderTimerUI();
   });
 
   els.btnTimerToggle.addEventListener("click", () => {
-    if (state.timer.running) {
-      state.timer.accumulatedMs = getElapsedTimerMs();
-      state.timer.startedAt = null;
-      state.timer.running = false;
-    } else {
-      state.timer.running = true;
-      state.timer.startedAt = Date.now();
-      state.timer.subject = els.timerSubject.value;
-    }
-    saveState();
-    renderTimerUI();
+    toggleStudyTimer();
   });
 
   els.btnTimerSave.addEventListener("click", () => {
-    const ms = getElapsedTimerMs();
-    if (ms < 1000) return;
-    pushUndo("Save timer session");
-    const hrs = Math.max(0.02, Math.round((ms / 3600000) * 100) / 100);
-    const todayKey = getTodayKey();
-    const day = ensureDay(todayKey);
-    const session = {
-      id: `s-${Date.now()}`,
-      hours: hrs,
-      subject: state.timer.subject || els.timerSubject.value,
-      chapter: (els.timerChapter?.value || state.timer.chapter || "").trim().slice(0, 120),
-      note: state.timer.mode === "flow" ? "Flowtime" : state.timer.mode === "pomo50" ? "Pomodoro 50/10" : "Pomodoro 25/5",
-      brainDump: "",
-      distractions: state.timer.distractions || 0,
-      mode: state.timer.mode || "flow",
-      source: "timer",
-      ts: Date.now(),
-    };
-    day.sessions.push(session);
-    lastSavedSessionRef = { key: todayKey, id: session.id };
-    state.timer.running = false;
-    state.timer.startedAt = null;
-    state.timer.accumulatedMs = 0;
-    state.timer.distractions = 0;
-    pomoCompletedForRun = false;
-    saveState();
-    render();
-    if (els.brainDumpDrawer && els.brainDumpText) {
-      els.brainDumpTitle.textContent = `30s Brain Dump — ${session.chapter || session.subject}`;
-      els.brainDumpText.value = "";
-      els.brainDumpDrawer.hidden = false;
-      els.brainDumpText.focus();
-    }
-    undoMgr.showUndoToast(`Saved ${fmtHrs(hrs)} to today!`);
+    saveCurrentSession();
   });
 
   els.btnTimerDiscard.addEventListener("click", () => {
     state.timer.running = false;
     state.timer.startedAt = null;
+    state.timer.runStartedAt = null;
     state.timer.accumulatedMs = 0;
     state.timer.distractions = 0;
+    state.timer.breakUntilMs = null;
+    state.timer.breakDurationMs = 0;
+    state.timer.longRunSnoozeUntilMs = null;
     pomoCompletedForRun = false;
+    breakDoneBannerVisible = false;
+    releaseWakeLock();
     saveState();
     renderTimerUI();
     showToast("Timer reset.");
   });
+
+  if (els.btnTakeBreak) {
+    els.btnTakeBreak.addEventListener("click", () => {
+      startGuidedBreak(Number(els.btnTakeBreak.dataset.mins) || 5);
+    });
+  }
+
+  if (els.btnSkipBreak) {
+    els.btnSkipBreak.addEventListener("click", () => {
+      skipGuidedBreak(false);
+      showToast("Back to study — your elapsed time is preserved.");
+    });
+  }
+
+  if (els.btnBreakDoneResume) {
+    els.btnBreakDoneResume.addEventListener("click", () => {
+      skipGuidedBreak(true);
+    });
+  }
+
+  if (els.btnBreakDoneDismiss) {
+    els.btnBreakDoneDismiss.addEventListener("click", () => {
+      breakDoneBannerVisible = false;
+      renderTimerUI();
+    });
+  }
+
+  if (els.btnLongrunKeep) {
+    els.btnLongrunKeep.addEventListener("click", () => {
+      state.timer.longRunSnoozeUntilMs = Date.now() + LONG_RUN_SNOOZE_MS;
+      saveState();
+      renderTimerUI();
+      showToast("Got it — nudging again in 60m.");
+    });
+  }
+
+  function trimAndPauseTimer(hours) {
+    const ms = Math.max(1, hours) * 3600 * 1000;
+    state.timer.accumulatedMs = ms;
+    state.timer.running = false;
+    state.timer.startedAt = null;
+    state.timer.runStartedAt = Date.now() - ms;
+    state.timer.longRunSnoozeUntilMs = null;
+    releaseWakeLock();
+    saveState();
+    renderTimerUI();
+    showToast(`Trimmed to ${hours}h and paused.`);
+  }
+
+  if (els.btnLongrunTrim2) els.btnLongrunTrim2.addEventListener("click", () => trimAndPauseTimer(2));
+  if (els.btnLongrunTrim3) els.btnLongrunTrim3.addEventListener("click", () => trimAndPauseTimer(3));
+
+  if (els.btnPipTimer) {
+    const supportsPip = "documentPictureInPicture" in window && Boolean(window.documentPictureInPicture?.requestWindow);
+    els.btnPipTimer.hidden = !supportsPip;
+    if (supportsPip) {
+      els.btnPipTimer.addEventListener("click", () => openOrTogglePip());
+    }
+  }
+
+  if (els.btnZenMode && els.modalZenTimer) {
+    els.btnZenMode.addEventListener("click", () => {
+      renderTimerUI();
+      if (!els.modalZenTimer.open) els.modalZenTimer.showModal();
+    });
+  }
+  if (els.btnZenClose && els.modalZenTimer) {
+    els.btnZenClose.addEventListener("click", () => els.modalZenTimer.close());
+  }
+  if (els.btnZenToggle) els.btnZenToggle.addEventListener("click", () => toggleStudyTimer());
+  if (els.btnZenSkipBreak) els.btnZenSkipBreak.addEventListener("click", () => {
+    skipGuidedBreak(false);
+    showToast("Back to study — your elapsed time is preserved.");
+  });
+  if (els.btnZenTakeBreak) els.btnZenTakeBreak.addEventListener("click", () => {
+    startGuidedBreak(Number(els.btnZenTakeBreak.dataset.mins) || 5);
+  });
+  if (els.btnZenDistraction) els.btnZenDistraction.addEventListener("click", () => logDistraction());
+  if (els.btnZenSave) els.btnZenSave.addEventListener("click", () => saveCurrentSession());
+  if (els.zenAudioSelect) {
+    els.zenAudioSelect.addEventListener("change", () => {
+      if (els.focusAudioSelect) els.focusAudioSelect.value = els.zenAudioSelect.value;
+      setFocusAudio(els.zenAudioSelect.value);
+    });
+  }
 
   document.querySelectorAll(".mode-tab").forEach((tab) => {
     tab.addEventListener("click", () => {
@@ -1611,20 +2536,36 @@
   if (els.timerChapter) {
     els.timerChapter.addEventListener("input", () => {
       state.timer.chapter = els.timerChapter.value.slice(0, 120);
+      const matched = resolveMatchedChapter(state.timer.subject, state.timer.chapter);
+      state.timer.chapterId = matched ? matched.chapterId : "";
     });
-    els.timerChapter.addEventListener("change", () => saveState());
+    els.timerChapter.addEventListener("change", () => {
+      const matched = resolveMatchedChapter(state.timer.subject, els.timerChapter.value);
+      state.timer.chapterId = matched ? matched.chapterId : "";
+      saveState();
+    });
+  }
+
+  if (els.timerIntent) {
+    els.timerIntent.addEventListener("input", () => {
+      state.timer.intent = els.timerIntent.value.slice(0, 90);
+      syncPipWindow();
+      if (els.timerIntentDisplay && (state.timer.running || getElapsedTimerMs() > 0 || isBreakActive())) {
+        const txt = state.timer.intent.trim();
+        els.timerIntentDisplay.hidden = !txt;
+        els.timerIntentDisplay.textContent = txt;
+      }
+    });
+    els.timerIntent.addEventListener("change", () => saveState());
   }
 
   if (els.btnDistraction) {
-    els.btnDistraction.addEventListener("click", () => {
-      state.timer.distractions = Math.min(999, (state.timer.distractions || 0) + 1);
-      saveState();
-      renderTimerUI();
-    });
+    els.btnDistraction.addEventListener("click", () => logDistraction());
   }
 
   if (els.focusAudioSelect) {
     els.focusAudioSelect.addEventListener("change", () => {
+      if (els.zenAudioSelect) els.zenAudioSelect.value = els.focusAudioSelect.value;
       setFocusAudio(els.focusAudioSelect.value);
     });
   }
@@ -1632,19 +2573,58 @@
   if (els.btnDumpSave) {
     els.btnDumpSave.addEventListener("click", () => {
       const text = els.brainDumpText.value.trim().slice(0, 400);
+      let pinned = false;
       if (lastSavedSessionRef && text) {
         const entry = state.logs[lastSavedSessionRef.key];
         const sess = entry?.sessions?.find((s) => s.id === lastSavedSessionRef.id);
         if (sess) {
           sess.brainDump = text;
           saveState();
-          showToast("Brain dump saved to session.");
         }
+        if (els.brainDumpPinSyllabus && els.brainDumpPinSyllabus.checked && lastSavedSessionRef.chapterId) {
+          pinned = pinTakeawayToSyllabus(lastSavedSessionRef, text);
+        }
+        showToast(pinned ? "Takeaway saved & pinned to Syllabus notes." : "Brain dump saved to session.");
       }
       lastSavedSessionRef = null;
       els.brainDumpDrawer.hidden = true;
     });
   }
+
+  // Single-key shortcuts (strictly disabled inside inputs, textareas, selects, contenteditable, non-Zen dialogs, or with Ctrl/Meta/Alt)
+  document.addEventListener("keydown", (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+    const openDialog = document.querySelector("dialog[open]");
+    if (openDialog && openDialog.id !== "modal-zen-timer") return;
+    const t = e.target;
+    if (t && (t.isContentEditable || (t.closest && t.closest("input, textarea, select, [contenteditable='true'], [contenteditable='']")))) {
+      return;
+    }
+    const key = e.key ? e.key.toLowerCase() : "";
+    if (e.code === "Space" || e.key === " ") {
+      e.preventDefault();
+      toggleStudyTimer();
+    } else if (key === "d") {
+      if (state.timer.running && !isBreakActive()) {
+        e.preventDefault();
+        logDistraction();
+      }
+    } else if (key === "s") {
+      const elapsed = getElapsedTimerMs();
+      if (elapsed >= 60000) {
+        e.preventDefault();
+        saveCurrentSession();
+      } else if (elapsed >= 1000) {
+        showToast("Study at least 1m to quick-save with S.");
+      }
+    }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && state.timer.running && !isBreakActive()) {
+      acquireWakeLock();
+    }
+  });
 
   if (els.btnDumpSkip) {
     els.btnDumpSkip.addEventListener("click", () => {
@@ -1903,7 +2883,8 @@
     if (e.key === PLANNER_STORAGE_KEY) {
       populateSubjectSelects();
       renderRoiCard();
-    } else if (e.key === "gate_2028_syllabus_v1") {
+    } else if (e.key === SYLLABUS_STORAGE_KEY) {
+      populateChapterDatalist();
       renderRoiCard();
     } else if (e.key === STORAGE_KEY && e.newValue) {
       try {
@@ -1918,6 +2899,8 @@
     }
   });
   window.addEventListener("pagehide", () => {
+    releaseWakeLock();
+    if (pipWindow && !pipWindow.closed) pipWindow.close();
     saveState(true);
     if (window.GateSync && typeof window.GateSync.flush === "function") window.GateSync.flush();
   });
@@ -1983,13 +2966,17 @@
       window.history.replaceState({}, document.title, location.pathname + location.hash);
     }
   }
+  if (state.timer.running && !isBreakActive()) {
+    acquireWakeLock();
+  }
   setInterval(() => {
-    if (state.timer.running) {
+    if (state.timer.running || isBreakActive() || Number(state.timer.breakUntilMs) > 0) {
       updateClockDisplay();
       const elapsed = getElapsedTimerMs();
       if (elapsed >= 1000) {
         els.btnTimerSave.disabled = false;
         els.btnTimerDiscard.disabled = false;
+        if (els.btnZenSave) els.btnZenSave.disabled = false;
       }
     }
   }, 1000);

@@ -984,6 +984,192 @@
     countdownIntervalId = setInterval(tick, 1000);
   }
 
+  // ---- Cross-Tab Floating Mini Timer Pill (non-tracker pages only) ----
+  const SHORT_SUBJECT_MAP = [
+    ["computer networks", "CN"],
+    ["c programming", "C"],
+    ["data structures", "DS"],
+    ["discrete mathematics", "DM"],
+    ["engineering mathematics", "EM"],
+    ["algorithms", "Algo"],
+    ["digital logic", "DL"],
+    ["databases", "DBMS"],
+    ["dbms", "DBMS"],
+    ["coa", "COA"],
+    ["computer organization", "COA"],
+    ["theory of computation", "TOC"],
+    ["compiler design", "CD"],
+    ["operating systems", "OS"],
+    ["general aptitude", "GA"],
+    ["english", "Eng"],
+    ["revision", "Rev"],
+  ];
+
+  function getShortSubjectLabel(subject) {
+    const raw = String(subject || "").trim();
+    if (!raw) return "Study";
+    const norm = raw.toLowerCase();
+    for (const [needle, label] of SHORT_SUBJECT_MAP) {
+      if (norm.includes(needle)) return label;
+    }
+    const clean = raw.replace(/\s*\(.*\)\s*$/, "").trim();
+    const first = clean.split(/\s+/)[0] || clean;
+    return first.slice(0, 12);
+  }
+
+  function fmtMiniClock(ms) {
+    const totalSec = Math.max(0, Math.floor(ms / 1000));
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+
+  function initMiniTimerPill() {
+    const path = (location.pathname || "").toLowerCase();
+    if (path.includes("tracker")) return;
+    if (document.getElementById("mini-timer-pill")) return;
+
+    const pill = document.createElement("div");
+    pill.id = "mini-timer-pill";
+    pill.className = "mini-timer-pill";
+    pill.setAttribute("role", "region");
+    pill.setAttribute("aria-label", "Live study timer");
+    pill.hidden = true;
+
+    const link = document.createElement("a");
+    link.href = "tracker.html";
+    link.className = "mini-timer-link";
+    link.title = "Return to Daily Tracker";
+
+    const dot = document.createElement("span");
+    dot.className = "mini-timer-dot";
+    dot.setAttribute("aria-hidden", "true");
+
+    const clock = document.createElement("span");
+    clock.className = "mini-timer-clock";
+    clock.textContent = "00:00";
+
+    const sep = document.createElement("span");
+    sep.className = "mini-timer-sep";
+    sep.setAttribute("aria-hidden", "true");
+    sep.textContent = "·";
+
+    const label = document.createElement("span");
+    label.className = "mini-timer-label";
+    label.textContent = "Study";
+
+    link.appendChild(dot);
+    link.appendChild(clock);
+    link.appendChild(sep);
+    link.appendChild(label);
+
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "mini-timer-btn";
+    toggleBtn.setAttribute("aria-label", "Pause timer");
+    toggleBtn.title = "Pause timer";
+    toggleBtn.innerHTML = '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"></rect><rect x="14" y="5" width="4" height="14" rx="1"></rect></svg>';
+
+    pill.appendChild(link);
+    pill.appendChild(toggleBtn);
+    document.body.appendChild(pill);
+
+    const MODE_MS = { flow: 0, pomo25: 25 * 60 * 1000, pomo50: 50 * 60 * 1000 };
+    let tickId = null;
+
+    function computeState() {
+      const tracker = readTrackerState();
+      if (!tracker || !tracker.timer || typeof tracker.timer !== "object") return null;
+      const t = tracker.timer;
+      const now = Date.now();
+      const breakUntil = Number.isFinite(Number(t.breakUntilMs)) ? Number(t.breakUntilMs) : 0;
+      if (breakUntil > now) {
+        return { kind: "break", displayMs: breakUntil - now, label: "Break", tracker };
+      }
+      const acc = Math.max(0, Number(t.accumulatedMs) || 0);
+      const running = Boolean(t.running);
+      const startedAt = Number.isFinite(Number(t.startedAt)) ? Number(t.startedAt) : null;
+      const elapsed = running && startedAt ? acc + Math.max(0, now - startedAt) : acc;
+      if (!running && elapsed < 1000) return null;
+      const targetMs = MODE_MS[t.mode] || 0;
+      const displayMs = targetMs > 0 ? Math.max(0, targetMs - elapsed) : elapsed;
+      return {
+        kind: running ? "running" : "paused",
+        displayMs,
+        label: getShortSubjectLabel(t.subject),
+        tracker,
+      };
+    }
+
+    function updatePill() {
+      const info = computeState();
+      if (!info) {
+        pill.hidden = true;
+        return;
+      }
+      pill.hidden = false;
+      pill.classList.toggle("is-running", info.kind === "running");
+      pill.classList.toggle("is-break", info.kind === "break");
+      pill.classList.toggle("is-paused", info.kind === "paused");
+      clock.textContent = fmtMiniClock(info.displayMs);
+      label.textContent = info.kind === "paused" ? `${info.label} (paused)` : info.label;
+      if (info.kind === "break") {
+        toggleBtn.hidden = true;
+      } else {
+        toggleBtn.hidden = false;
+        const isRun = info.kind === "running";
+        toggleBtn.setAttribute("aria-label", isRun ? "Pause timer" : "Resume timer");
+        toggleBtn.title = isRun ? "Pause timer" : "Resume timer";
+        toggleBtn.innerHTML = isRun
+          ? '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"></rect><rect x="14" y="5" width="4" height="14" rx="1"></rect></svg>'
+          : '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>';
+      }
+    }
+
+    toggleBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const tracker = readTrackerState();
+      if (!tracker || !tracker.timer) return;
+      const t = tracker.timer;
+      const now = Date.now();
+      if (t.running) {
+        const startedAt = Number.isFinite(Number(t.startedAt)) ? Number(t.startedAt) : now;
+        t.accumulatedMs = Math.max(0, Number(t.accumulatedMs) || 0) + Math.max(0, now - startedAt);
+        t.startedAt = null;
+        t.running = false;
+      } else {
+        t.running = true;
+        t.startedAt = now;
+        if (!Number.isFinite(Number(t.runStartedAt)) || !t.runStartedAt) t.runStartedAt = now;
+      }
+      try {
+        const serialized = JSON.stringify(tracker);
+        localStorage.setItem(STORAGE_KEYS.tracker, serialized);
+        localStorage.setItem(`${STORAGE_KEYS.tracker}_bak`, serialized);
+        if (window.GateSync && typeof window.GateSync.push === "function") {
+          window.GateSync.push("tracker", tracker);
+        }
+      } catch {
+        // ignore storage errors
+      }
+      updatePill();
+    });
+
+    window.addEventListener("storage", (e) => {
+      if (e.key === STORAGE_KEYS.tracker) updatePill();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") updatePill();
+    });
+
+    updatePill();
+    if (tickId) clearInterval(tickId);
+    tickId = setInterval(updatePill, 1000);
+  }
+
   // ---- Mobile Bottom Tab Bar & Saturday FacePrep Pill ----
   function initSharedDOM() {
     applyTheme(document.documentElement.dataset.theme || resolveInitialTheme());
@@ -993,6 +1179,7 @@
     });
 
     mountUniversalCountdown();
+    initMiniTimerPill();
 
     // Inject Mobile Bottom Tab Bar (<=660px)
     if (!document.querySelector(".mobile-bottom-nav")) {
@@ -1410,6 +1597,8 @@
     computeNextBestAction,
     computeSubjectRoi,
     computeProjectedFinish,
+    matchTrackerSubjectToSyllabusId,
+    getShortSubjectLabel,
     normalizeTitle,
     createUndoManager,
   };
