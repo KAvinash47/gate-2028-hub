@@ -11,7 +11,15 @@
     tracker: "gate_2028_daily_tracker_v1",
     syllabus: "gate_2028_syllabus_v1",
     mocks: "gate2028_mocks_v1",
+    schedule: "gate_2028_schedule_v1",
   };
+  const LEGACY_KEYS = ["planner", "tracker", "syllabus", "mocks"];
+  const SCHEDULE_PRIORITIES = new Set(["high", "normal", "low"]);
+  const SCHEDULE_STATUSES = new Set(["planned", "done", "postponed", "skipped"]);
+  const SCHEDULE_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+  const SCHEDULE_TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+  const SCHEDULE_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
+  const SCHEDULE_MAX_ITEMS = 500;
 
   const SYNC_TIMEOUT_MS = 25000;
   const WARMUP_TIMEOUT_MS = 10000;
@@ -121,6 +129,7 @@
     tracker: "Tracker",
     syllabus: "Syllabus",
     mocks: "Mocks",
+    schedule: "Schedule",
   };
 
   let pushTimers = {};
@@ -542,6 +551,11 @@
         const m = JSON.parse(mRaw);
         if (m && Array.isArray(m.mocks) && m.mocks.length > 0) return true;
       }
+      const schRaw = localStorage.getItem(KEY_MAP.schedule);
+      if (schRaw) {
+        const sch = JSON.parse(schRaw);
+        if (sch && Array.isArray(sch.items) && sch.items.some((it) => it && !it.deleted)) return true;
+      }
     } catch {
       // ignore parse errors
     }
@@ -723,6 +737,202 @@
     };
   }
 
+  function sanitizeScheduleText(raw, maxLen) {
+    if (typeof raw !== "string") return "";
+    let s = raw
+      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "")
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
+      .replace(/<[^>]*>/g, "")
+      .replace(/[<>]/g, "")
+      .replace(/javascript\s*:/gi, "")
+      .replace(/\bon[a-z]+\s*=/gi, "")
+      .trim();
+    return s.slice(0, maxLen);
+  }
+
+  function hasOwnForbiddenKey(obj) {
+    if (!obj || typeof obj !== "object") return false;
+    for (const k of Object.keys(obj)) {
+      if (FORBIDDEN_KEYS.has(k)) return true;
+    }
+    return false;
+  }
+
+  function sanitizeScheduleItem(raw, idx = 0) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    if (hasOwnForbiddenKey(raw)) return null;
+    const rawId = typeof raw.id === "string" ? raw.id.trim() : "";
+    const id = rawId && !FORBIDDEN_KEYS.has(rawId) && SCHEDULE_ID_RE.test(rawId)
+      ? rawId
+      : `sch-${Date.now()}-${idx}`;
+    const date = typeof raw.date === "string" && SCHEDULE_DATE_RE.test(raw.date.trim())
+      ? raw.date.trim()
+      : getLocalDateKey();
+    const startTime = typeof raw.startTime === "string" && SCHEDULE_TIME_RE.test(raw.startTime.trim())
+      ? raw.startTime.trim()
+      : "18:00";
+    const durNum = Number(raw.durationMin);
+    const durationMin = Number.isFinite(durNum) ? Math.max(5, Math.min(480, Math.round(durNum))) : 50;
+    const subject = sanitizeScheduleText(raw.subject, 64) || "General / Revision";
+    const chapter = sanitizeScheduleText(raw.chapter, 120);
+    const rawChId = typeof raw.chapterId === "string" ? raw.chapterId.trim() : "";
+    const chapterId = rawChId && !FORBIDDEN_KEYS.has(rawChId) && SCHEDULE_ID_RE.test(rawChId) ? rawChId : "";
+    const intent = sanitizeScheduleText(raw.intent, 90);
+    const priority = SCHEDULE_PRIORITIES.has(raw.priority) ? raw.priority : "normal";
+    const status = SCHEDULE_STATUSES.has(raw.status) ? raw.status : "planned";
+    const notebookMode = Boolean(raw.notebookMode);
+    const notes = sanitizeScheduleText(raw.notes, 400);
+    const updNum = Number(raw.updatedAtMs);
+    const updatedAtMs = Number.isFinite(updNum) && updNum >= 0 ? Math.floor(updNum) : 0;
+    const deleted = Boolean(raw.deleted);
+    return {
+      id,
+      date,
+      startTime,
+      durationMin,
+      subject,
+      chapter,
+      chapterId,
+      intent,
+      priority,
+      status,
+      notebookMode,
+      notes,
+      updatedAtMs,
+      deleted,
+    };
+  }
+
+  function sanitizeSchedulePrefs(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw) || hasOwnForbiddenKey(raw)) return null;
+    const quietStart = typeof raw.quietStart === "string" && SCHEDULE_TIME_RE.test(raw.quietStart.trim())
+      ? raw.quietStart.trim()
+      : "23:00";
+    const quietEnd = typeof raw.quietEnd === "string" && SCHEDULE_TIME_RE.test(raw.quietEnd.trim())
+      ? raw.quietEnd.trim()
+      : "07:00";
+    const dailyDigestTime = typeof raw.dailyDigestTime === "string" && SCHEDULE_TIME_RE.test(raw.dailyDigestTime.trim())
+      ? raw.dailyDigestTime.trim()
+      : "08:30";
+    const preAlert = Number(raw.faceprepPreAlertMin);
+    const updNum = Number(raw.updatedAtMs);
+    return {
+      quietStart,
+      quietEnd,
+      faceprepEnabled: raw.faceprepEnabled !== false,
+      faceprepPreAlertMin: Number.isFinite(preAlert) ? Math.max(0, Math.min(180, Math.round(preAlert))) : 30,
+      remind60: raw.remind60 !== false,
+      remind30: raw.remind30 !== false,
+      remind10: raw.remind10 !== false,
+      missedCheckin15: raw.missedCheckin15 !== false,
+      dailyDigestEnabled: raw.dailyDigestEnabled !== false,
+      dailyDigestTime,
+      updatedAtMs: Number.isFinite(updNum) && updNum >= 0 ? Math.floor(updNum) : 0,
+    };
+  }
+
+  function sanitizeScheduleState(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return { version: 1, updatedAtMs: 0, items: [] };
+    }
+    const rawItemsIn = Array.isArray(raw.items) ? raw.items : [];
+    const byId = new Map();
+    let maxItemTs = 0;
+    for (let i = 0; i < rawItemsIn.length && i < SCHEDULE_MAX_ITEMS * 2; i++) {
+      const candidate = rawItemsIn[i];
+      if (!candidate || typeof candidate !== "object" || Array.isArray(candidate) || hasOwnForbiddenKey(candidate)) {
+        continue;
+      }
+      const item = sanitizeScheduleItem(sanitizeDeep(candidate), i);
+      if (!item) continue;
+      if (item.updatedAtMs > maxItemTs) maxItemTs = item.updatedAtMs;
+      const existing = byId.get(item.id);
+      if (!existing || item.updatedAtMs > existing.updatedAtMs || (item.updatedAtMs === existing.updatedAtMs && item.deleted && !existing.deleted)) {
+        byId.set(item.id, item);
+      }
+    }
+    const items = Array.from(byId.values())
+      .sort((a, b) => {
+        if (a.deleted !== b.deleted) return a.deleted ? 1 : -1;
+        return `${a.date}T${a.startTime}`.localeCompare(`${b.date}T${b.startTime}`) || b.updatedAtMs - a.updatedAtMs;
+      })
+      .slice(0, SCHEDULE_MAX_ITEMS);
+    const rootTs = Number(raw.updatedAtMs);
+    const updatedAtMs = Math.max(Number.isFinite(rootTs) && rootTs > 0 ? Math.floor(rootTs) : 0, maxItemTs);
+    const out = { version: 1, updatedAtMs, items };
+    const cleanPrefs = raw.prefs && typeof raw.prefs === "object" && !Array.isArray(raw.prefs) && !hasOwnForbiddenKey(raw.prefs)
+      ? sanitizeSchedulePrefs(sanitizeDeep(raw.prefs))
+      : null;
+    if (cleanPrefs) out.prefs = cleanPrefs;
+    return out;
+  }
+
+  function mergeScheduleStates(localRaw, remoteRaw) {
+    const local = sanitizeScheduleState(localRaw);
+    const remote = sanitizeScheduleState(remoteRaw);
+    const mergedMap = new Map();
+
+    for (const item of local.items) {
+      mergedMap.set(item.id, item);
+    }
+    for (const item of remote.items) {
+      const prev = mergedMap.get(item.id);
+      if (!prev) {
+        mergedMap.set(item.id, item);
+      } else if (item.updatedAtMs > prev.updatedAtMs) {
+        mergedMap.set(item.id, item);
+      } else if (item.updatedAtMs === prev.updatedAtMs && item.deleted && !prev.deleted) {
+        // Tombstone wins exact-millisecond tie so deleted sessions don't resurrect
+        mergedMap.set(item.id, item);
+      }
+    }
+
+    const items = Array.from(mergedMap.values())
+      .sort((a, b) => {
+        if (a.deleted !== b.deleted) return a.deleted ? 1 : -1;
+        return `${a.date}T${a.startTime}`.localeCompare(`${b.date}T${b.startTime}`) || b.updatedAtMs - a.updatedAtMs;
+      })
+      .slice(0, SCHEDULE_MAX_ITEMS);
+
+    let maxTs = Math.max(local.updatedAtMs, remote.updatedAtMs);
+    for (const it of items) {
+      if (it.updatedAtMs > maxTs) maxTs = it.updatedAtMs;
+    }
+
+    const merged = { version: 1, updatedAtMs: maxTs, items };
+    if (local.prefs && remote.prefs) {
+      const lTs = local.prefs.updatedAtMs || local.updatedAtMs;
+      const rTs = remote.prefs.updatedAtMs || remote.updatedAtMs;
+      merged.prefs = rTs > lTs ? remote.prefs : local.prefs;
+    } else if (remote.prefs) {
+      merged.prefs = remote.prefs;
+    } else if (local.prefs) {
+      merged.prefs = local.prefs;
+    }
+    return merged;
+  }
+
+  function readLocalScheduleState() {
+    try {
+      const raw = localStorage.getItem(KEY_MAP.schedule);
+      if (!raw) return { version: 1, updatedAtMs: 0, items: [] };
+      const { value } = parseSafeJson(raw);
+      return sanitizeScheduleState(value);
+    } catch {
+      return { version: 1, updatedAtMs: 0, items: [] };
+    }
+  }
+
+  function getUpcomingScheduleItems(limit = 5) {
+    const state = readLocalScheduleState();
+    const today = getLocalDateKey();
+    return state.items
+      .filter((it) => !it.deleted && (it.status === "planned" || it.status === "postponed") && it.date >= today)
+      .sort((a, b) => `${a.date}T${a.startTime}`.localeCompare(`${b.date}T${b.startTime}`))
+      .slice(0, Math.max(1, Math.min(50, limit)));
+  }
+
   function summarizeAppKey(appKey, obj) {
     if (!obj || typeof obj !== "object") return "0 items";
     if (appKey === "planner") {
@@ -788,6 +998,13 @@
       }
       return "0 mock tests";
     }
+    if (appKey === "schedule") {
+      const rawItems = Array.isArray(obj.items) ? obj.items : [];
+      const active = rawItems.filter((it) => it && typeof it === "object" && !it.deleted);
+      const done = active.filter((it) => it.status === "done").length;
+      const planned = active.filter((it) => it.status === "planned" || it.status === "postponed").length;
+      return `${planned} scheduled · ${done} done`;
+    }
     return "object";
   }
 
@@ -847,7 +1064,7 @@
     const nowMs = Date.now();
     for (const [ak, obj] of Object.entries(cleanData)) {
       if (!KEY_MAP[ak] || !obj || typeof obj !== "object" || Array.isArray(obj)) continue;
-      const sanitized = sanitizeDeep(obj);
+      const sanitized = ak === "schedule" ? sanitizeScheduleState(obj) : sanitizeDeep(obj);
       const ser = JSON.stringify(sanitized);
       localStorage.setItem(KEY_MAP[ak], ser);
       try { localStorage.setItem(`${KEY_MAP[ak]}_bak`, ser); } catch {}
@@ -1248,7 +1465,7 @@
   async function verifyAndSummarizeBundle(parsedValue, strippedKeys = 0, label = GDRIVE_BACKUP_FILENAME) {
     const cleanData = extractCleanBundleData(parsedValue);
     if (!Object.keys(cleanData).length) {
-      throw new Error("No recognized GATE 2028 data (planner, tracker, syllabus, mocks) found in backup.");
+      throw new Error("No recognized GATE 2028 data (planner, tracker, syllabus, mocks, schedule) found in backup.");
     }
     const timestamps = (parsedValue.timestamps && typeof parsedValue.timestamps === "object" && !Array.isArray(parsedValue.timestamps))
       ? parsedValue.timestamps
@@ -2768,6 +2985,42 @@
           return;
         }
 
+        // Auto-merge if the ONLY difference is the tombstone-safe schedule key (laptop + phone harmony)
+        const legacySubset = (obj) => {
+          const out = {};
+          for (const k of LEGACY_KEYS) {
+            if (obj && obj[k] && typeof obj[k] === "object") out[k] = obj[k];
+          }
+          return out;
+        };
+        const localLegacySha = await sha256Hex(canonicalJsonString(legacySubset(localData)));
+        const driveLegacySha = await sha256Hex(canonicalJsonString(legacySubset(driveBundle.data)));
+        const onlyScheduleChanged = Boolean(
+          localLegacySha
+          && driveLegacySha
+          && localLegacySha === driveLegacySha
+          && (localData.schedule || driveBundle.data.schedule)
+        );
+        if (onlyScheduleChanged) {
+          const mergedSchedule = mergeScheduleStates(localData.schedule, driveBundle.data.schedule);
+          const serSch = JSON.stringify(mergedSchedule);
+          localStorage.setItem(KEY_MAP.schedule, serSch);
+          try { localStorage.setItem(`${KEY_MAP.schedule}_bak`, serSch); } catch {}
+          setLocalTs("schedule", mergedSchedule.updatedAtMs || Date.now());
+          if (typeof onRemoteHandlers.schedule === "function") {
+            onRemoteHandlers.schedule(mergedSchedule);
+          }
+          const res = await uploadToGoogleDrive({ reason: "schedule-merge" });
+          if (res.ok) {
+            showOk("Synced & merged schedule cleanly across devices (tombstone-safe).");
+            if (historyDetails.open) loadDriveSnapshots();
+          } else {
+            gdriveState = gdriveHasLiveToken() ? "connected" : "paused";
+            renderGdriveSection();
+          }
+          return;
+        }
+
         // Conflict: Drive modifiedTime differs (or fresh browser with existing data) AND checksum differs
         saveConflictBackupsAllKeys();
         gdriveState = "conflict";
@@ -3742,5 +3995,26 @@
     injectSyncUI();
   }
 
-  window.GateSync = { register, push, pullAndReconcile, flush, getVersion };
+  window.GateSchedule = {
+    STORAGE_KEY: KEY_MAP.schedule,
+    sanitizeState: sanitizeScheduleState,
+    sanitizeItem: sanitizeScheduleItem,
+    mergeStates: mergeScheduleStates,
+    readState: readLocalScheduleState,
+    getUpcoming: getUpcomingScheduleItems,
+    getNextItem: () => getUpcomingScheduleItems(1)[0] || null,
+  };
+
+  window.GateSync = {
+    register,
+    push,
+    pullAndReconcile,
+    flush,
+    getVersion,
+    canonicalJsonString,
+    verifyAndSummarizeBundle,
+    buildVerifiedBundleObject,
+    sanitizeScheduleState,
+    mergeScheduleStates,
+  };
 })();
