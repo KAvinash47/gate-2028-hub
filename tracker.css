@@ -651,6 +651,12 @@ textarea {
   max-width: 260px;
 }
 
+.proctor-meta.is-hint {
+  white-space: normal;
+  max-width: 100%;
+  line-height: 1.32;
+}
+
 .timer-inline-text {
   min-width: 0;
 }

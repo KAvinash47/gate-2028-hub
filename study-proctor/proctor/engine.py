@@ -53,6 +53,7 @@ class ProctorEngine:
         time_fn: Callable[[], float] | None = None,
         wall_time_fn: Callable[[], float] | None = None,
         config_path: Any = None,
+        on_idle_exit: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
         self._window_provider = window_provider
@@ -61,6 +62,7 @@ class ProctorEngine:
         self._now = time_fn or time.monotonic
         self._wall_now = wall_time_fn or time.time
         self._config_path = config_path
+        self._on_idle_exit = on_idle_exit
 
         self._lock = threading.Lock()
         self._stop_evt = threading.Event()
@@ -81,6 +83,11 @@ class ProctorEngine:
         self._last_window_poll_ts = -9999.0
         self._last_presence_poll_ts = -9999.0
         self._last_warning_ts = -9999.0
+        init_now = self._now()
+        self._idle_since_ts: float | None = init_now
+        self._last_activity_ts = init_now
+        self._ever_started = False
+        self._idle_exit_triggered = False
 
         self._active_snapshot: WindowSnapshot | None = None
         self._last_decision: dict[str, Any] = {
@@ -153,6 +160,9 @@ class ProctorEngine:
         now = self._now()
         with self._lock:
             self._state = "monitoring"
+            self._ever_started = True
+            self._idle_since_ts = None
+            self._last_activity_ts = now
             self._subject = str(subject or "").strip()[:80]
             self._chapter = str(chapter or "").strip()[:120]
             if notebook_mode is not None:
@@ -179,8 +189,11 @@ class ProctorEngine:
         return self.get_status(since_seq=0)
 
     def stop(self) -> dict[str, Any]:
+        now = self._now()
         with self._lock:
             self._state = "idle"
+            self._idle_since_ts = now
+            self._last_activity_ts = now
             self._strikes = 0
             self._distracted_sec = 0.0
             self._study_streak_sec = 0.0
@@ -199,6 +212,7 @@ class ProctorEngine:
     def set_notebook_mode(self, enabled: bool) -> dict[str, Any]:
         val = bool(enabled)
         with self._lock:
+            self._last_activity_ts = self._now()
             self._notebook_mode = val
             self._absent_sec = 0.0
             self._return_sec = 0.0
@@ -258,8 +272,51 @@ class ProctorEngine:
 
     # ---- Core tick (deterministic & testable) ----
 
+    def note_poll_activity(self) -> None:
+        """Keep daemon alive briefly while waiting for initial browser connection."""
+        with self._lock:
+            if not self._ever_started and self._state == "idle":
+                self._last_activity_ts = self._now()
+
+    def should_auto_exit_idle(self) -> bool:
+        limit = float(getattr(self.config, "auto_exit_idle_sec", 0.0) or 0.0)
+        if limit <= 0.0:
+            return False
+        now = self._now()
+        with self._lock:
+            if self._state != "idle" or self._idle_exit_triggered:
+                return False
+            ref_ts = self._idle_since_ts if self._idle_since_ts is not None else self._last_activity_ts
+            if self._last_activity_ts > ref_ts:
+                ref_ts = self._last_activity_ts
+            return (now - ref_ts) >= limit
+
     def tick(self) -> None:
         now = self._now()
+        fire_idle_exit = False
+        with self._lock:
+            state = self._state
+            if state not in ("monitoring", "paused_absent"):
+                self._last_tick_ts = now
+                limit = float(getattr(self.config, "auto_exit_idle_sec", 0.0) or 0.0)
+                if state == "idle" and limit > 0.0 and not self._idle_exit_triggered:
+                    ref_ts = self._idle_since_ts if self._idle_since_ts is not None else self._last_activity_ts
+                    if self._last_activity_ts > ref_ts:
+                        ref_ts = self._last_activity_ts
+                    if (now - ref_ts) >= limit:
+                        self._idle_exit_triggered = True
+                        fire_idle_exit = True
+                if not fire_idle_exit:
+                    return
+        if fire_idle_exit:
+            self._presence.release()
+            cb = self._on_idle_exit
+            if cb is not None:
+                try:
+                    cb()
+                except Exception:
+                    pass
+            return
         with self._lock:
             state = self._state
             if state not in ("monitoring", "paused_absent"):
@@ -452,6 +509,9 @@ class ProctorEngine:
         with self._lock:
             evts = [e.to_dict() for e in self._events if e.seq > since_seq]
             snap = self._active_snapshot
+            cam_avail = self._webcam_available
+            if cam_avail is None:
+                cam_avail = self._presence.backend_available
             return {
                 "ok": True,
                 "state": self._state,
@@ -463,7 +523,7 @@ class ProctorEngine:
                 "distractedSec": int(round(self._distracted_sec)),
                 "absentSec": int(round(self._absent_sec)),
                 "notebookMode": self._notebook_mode,
-                "webcamAvailable": self._webcam_available,
+                "webcamAvailable": bool(cam_avail),
                 "activeApp": snap.app if snap else "",
                 "activeTitle": snap.title if snap else "",
                 "allowHint": extract_allow_keyword(snap),

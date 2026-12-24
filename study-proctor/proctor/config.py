@@ -150,6 +150,7 @@ class ProctorConfig:
     webcam_enabled: bool = True
     webcam_index: int = 0
     vision_enabled: bool = True
+    auto_exit_idle_sec: float = 0.0
 
     study_allowlist: list[str] = field(default_factory=lambda: list(DEFAULT_STUDY_ALLOWLIST))
     distraction_blocklist: list[str] = field(default_factory=lambda: list(DEFAULT_DISTRACTION_BLOCKLIST))
@@ -180,6 +181,7 @@ class ProctorConfig:
             "webcam_enabled": self.webcam_enabled,
             "webcam_index": self.webcam_index,
             "vision_enabled": self.vision_enabled,
+            "auto_exit_idle_sec": self.auto_exit_idle_sec,
             "study_allowlist": list(self.study_allowlist),
             "distraction_blocklist": list(self.distraction_blocklist),
             "ambiguous_apps": list(self.ambiguous_apps),
@@ -221,6 +223,7 @@ class ProctorConfig:
             webcam_enabled=bool(data.get("webcam_enabled", True)),
             webcam_index=_clamp_int(data.get("webcam_index"), 0, 0, 8),
             vision_enabled=bool(data.get("vision_enabled", True)),
+            auto_exit_idle_sec=_clamp_float(data.get("auto_exit_idle_sec"), 0.0, 0.0, 3600.0),
             study_allowlist=_normalize_keywords(data.get("study_allowlist"), DEFAULT_STUDY_ALLOWLIST),
             distraction_blocklist=_normalize_keywords(data.get("distraction_blocklist"), DEFAULT_DISTRACTION_BLOCKLIST),
             ambiguous_apps=_normalize_keywords(data.get("ambiguous_apps"), DEFAULT_AMBIGUOUS_APPS),

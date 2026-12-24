@@ -9,6 +9,10 @@
   const PROCTOR_ENABLED_KEY = "gate_2028_proctor_enabled_v1";
   const PROCTOR_NOTEBOOK_KEY = "gate_2028_proctor_notebook_v1";
   const PROCTOR_BASE_URL = "http://127.0.0.1:8789";
+  const PROCTOR_PROTOCOL_URL = "gateproctor://start";
+  const PROCTOR_LAUNCH_COOLDOWN_MS = 20000;
+  const PROCTOR_LAUNCH_POLL_DELAYS_MS = [1000, 1500, 2000, 3000];
+  const PROCTOR_LNA_HINT_TEXT = "Allow local network access in Chrome address bar so this tab can reach AI Proctor.";
   const PROCTOR_POLL_MS = 3000;
   const PROCTOR_OFFLINE_BACKOFF_MS = 10000;
   const DEFAULT_PAGE_TITLE = document.title || "Daily Consistency Tracker — GATE 2028";
@@ -305,6 +309,9 @@
   let proctorEnabled = false;
   let proctorNotebookMode = false;
   let proctorOnline = false;
+  let proctorLaunching = false;
+  let proctorLastLaunchAttemptAt = 0;
+  let proctorLnaHint = "";
   let proctorSeq = 0;
   let proctorPollTimer = null;
   let proctorPausedForAbsence = false;
@@ -936,7 +943,7 @@
       acquireWakeLock();
       if (!fromProctor) {
         proctorPausedForAbsence = false;
-        proctorSyncStart();
+        proctorSyncStart(true);
       }
     }
     saveState();
@@ -3002,6 +3009,8 @@
 
     if (!proctorEnabled) {
       els.proctorStatusLabel.textContent = "Off";
+    } else if (proctorLaunching) {
+      els.proctorStatusLabel.textContent = "Launching...";
     } else if (!proctorOnline) {
       els.proctorStatusLabel.textContent = "Offline";
     } else {
@@ -3014,12 +3023,21 @@
     }
 
     if (els.proctorMeta) {
+      els.proctorMeta.classList.remove("is-hint");
       if (!proctorEnabled) {
         els.proctorMeta.hidden = true;
         els.proctorMeta.textContent = "";
+      } else if (proctorLaunching) {
+        els.proctorMeta.hidden = false;
+        els.proctorMeta.textContent = "Launching AI Proctor...";
       } else if (!proctorOnline) {
         els.proctorMeta.hidden = false;
-        els.proctorMeta.textContent = "Start study-proctor/start_proctor.cmd";
+        if (proctorLnaHint) {
+          els.proctorMeta.classList.add("is-hint");
+          els.proctorMeta.textContent = proctorLnaHint;
+        } else {
+          els.proctorMeta.textContent = "Start study-proctor/start_proctor.cmd";
+        }
       } else {
         const parts = [];
         if (proctorStrikes > 0) parts.push(`Strikes ${proctorStrikes}/${proctorMaxStrikes}`);
@@ -3085,7 +3103,113 @@
     proctorPollTimer = setTimeout(pollProctorOnce, delayMs);
   }
 
-  async function proctorSyncStart() {
+  function isDesktopProctorPlatform() {
+    const ua = String((navigator && navigator.userAgent) || "");
+    if (/Android|iPhone|iPad|iPod|Mobile/i.test(ua)) return false;
+    const plat = String((navigator && navigator.platform) || "");
+    if (/^(Win|Mac|Linux)/i.test(plat)) return true;
+    return !("ontouchstart" in window && (navigator.maxTouchPoints || 0) > 1);
+  }
+
+  async function refreshProctorLnaHint() {
+    if (location.protocol !== "https:") {
+      proctorLnaHint = "";
+      return "";
+    }
+    try {
+      if (!navigator.permissions || typeof navigator.permissions.query !== "function") {
+        proctorLnaHint = "";
+        return "";
+      }
+      const status = await navigator.permissions.query({ name: "local-network-access" });
+      if (status && (status.state === "denied" || status.state === "prompt")) {
+        proctorLnaHint = PROCTOR_LNA_HINT_TEXT;
+      } else {
+        proctorLnaHint = "";
+      }
+    } catch {
+      proctorLnaHint = "";
+    }
+    return proctorLnaHint;
+  }
+
+  function triggerProctorProtocolLaunch() {
+    if (!isDesktopProctorPlatform()) return false;
+    const now = Date.now();
+    if (proctorLaunching || (now - proctorLastLaunchAttemptAt) < PROCTOR_LAUNCH_COOLDOWN_MS) {
+      return false;
+    }
+    proctorLastLaunchAttemptAt = now;
+    try {
+      const a = document.createElement("a");
+      a.href = PROCTOR_PROTOCOL_URL;
+      a.rel = "noopener noreferrer";
+      a.style.display = "none";
+      a.setAttribute("aria-hidden", "true");
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function waitMs(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async function launchProctorAndConnect(autoStartMonitoring) {
+    if (!proctorEnabled || proctorLaunching) return false;
+    const triggered = triggerProctorProtocolLaunch();
+    if (!triggered) {
+      await refreshProctorLnaHint();
+      renderProctorUI();
+      scheduleProctorPoll(PROCTOR_OFFLINE_BACKOFF_MS);
+      return false;
+    }
+
+    clearTimeout(proctorPollTimer);
+    proctorPollTimer = null;
+    proctorLaunching = true;
+    proctorOnline = false;
+    proctorLnaHint = "";
+    renderProctorUI();
+
+    for (const delay of PROCTOR_LAUNCH_POLL_DELAYS_MS) {
+      await waitMs(delay);
+      if (!proctorEnabled) {
+        proctorLaunching = false;
+        renderProctorUI();
+        return false;
+      }
+      const health = await proctorFetchJson("/api/proctor/health", "GET", null, 1800);
+      if (health && health.ok) {
+        proctorLaunching = false;
+        proctorOnline = true;
+        proctorLnaHint = "";
+        proctorModelLabel = health.ollamaModel
+          ? String(health.ollamaModel).slice(0, 22) + (health.visionEnabled ? " · vision" : "")
+          : "Rules";
+        if (autoStartMonitoring || (state.timer.running && !isBreakActive() && !health.monitoring)) {
+          await proctorSyncStart(false);
+          return true;
+        }
+        renderProctorUI();
+        scheduleProctorPoll(PROCTOR_POLL_MS);
+        return true;
+      }
+    }
+
+    proctorLaunching = false;
+    proctorOnline = false;
+    await refreshProctorLnaHint();
+    renderProctorUI();
+    scheduleProctorPoll(PROCTOR_OFFLINE_BACKOFF_MS);
+    return false;
+  }
+
+  async function proctorSyncStart(allowAutoLaunch = false) {
     if (!proctorEnabled) return;
     const data = await proctorFetchJson("/api/proctor/start", "POST", {
       subject: String(state.timer.subject || els.timerSubject?.value || "").slice(0, 80),
@@ -3093,14 +3217,19 @@
       notebookMode: Boolean(proctorNotebookMode),
     });
     if (data && data.ok) {
+      proctorLaunching = false;
       proctorOnline = true;
+      proctorLnaHint = "";
       proctorStrikes = Number(data.strikes) || 0;
       proctorMaxStrikes = Number(data.maxStrikes) || 3;
       if (typeof data.seq === "number" && data.seq > proctorSeq) proctorSeq = data.seq;
       renderProctorUI();
       scheduleProctorPoll(PROCTOR_POLL_MS);
+    } else if (allowAutoLaunch) {
+      await launchProctorAndConnect(true);
     } else {
       proctorOnline = false;
+      await refreshProctorLnaHint();
       renderProctorUI();
       scheduleProctorPoll(PROCTOR_OFFLINE_BACKOFF_MS);
     }
@@ -3194,21 +3323,23 @@
   }
 
   async function pollProctorOnce() {
-    if (!proctorEnabled) return;
+    if (!proctorEnabled || proctorLaunching) return;
     if (!proctorOnline) {
       const health = await proctorFetchJson("/api/proctor/health", "GET");
       if (!health || !health.ok) {
         proctorOnline = false;
+        await refreshProctorLnaHint();
         renderProctorUI();
         scheduleProctorPoll(PROCTOR_OFFLINE_BACKOFF_MS);
         return;
       }
       proctorOnline = true;
+      proctorLnaHint = "";
       proctorModelLabel = health.ollamaModel
         ? String(health.ollamaModel).slice(0, 22) + (health.visionEnabled ? " · vision" : "")
         : "Rules";
       if (state.timer.running && !isBreakActive() && !health.monitoring) {
-        await proctorSyncStart();
+        await proctorSyncStart(false);
         return;
       }
     }
@@ -3250,14 +3381,20 @@
       if (proctorEnabled) {
         proctorSeq = 0;
         proctorOnline = false;
+        proctorLaunching = false;
+        proctorLnaHint = "";
         renderProctorUI();
         await pollProctorOnce();
-        if (proctorOnline && state.timer.running && !isBreakActive()) {
-          await proctorSyncStart();
+        if (!proctorOnline && proctorEnabled) {
+          await launchProctorAndConnect(state.timer.running && !isBreakActive());
+        } else if (proctorOnline && state.timer.running && !isBreakActive()) {
+          await proctorSyncStart(false);
         }
       } else {
         clearTimeout(proctorPollTimer);
         proctorPollTimer = null;
+        proctorLaunching = false;
+        proctorLnaHint = "";
         if (proctorOnline) proctorFetchJson("/api/proctor/stop", "POST", {});
         proctorOnline = false;
         proctorStrikes = 0;

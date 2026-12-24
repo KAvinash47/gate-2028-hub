@@ -141,6 +141,7 @@ def make_handler(engine: ProctorEngine):
             path = parsed.path
 
             if path == "/api/proctor/health":
+                engine.note_poll_activity()
                 info = engine.get_health_info()
                 info["version"] = VERSION
                 info["memoryMb"] = get_memory_mb()
@@ -148,6 +149,7 @@ def make_handler(engine: ProctorEngine):
                 return
 
             if path == "/api/proctor/status":
+                engine.note_poll_activity()
                 qs = urllib.parse.parse_qs(parsed.query)
                 since_raw = qs.get("since", ["0"])[0]
                 try:

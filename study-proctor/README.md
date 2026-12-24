@@ -14,7 +14,20 @@
 2. **Layer 2 — RAM-Only Presence (`10s` poll):** OpenCV Haar cascade face check (`absent_pause_sec = 105s` tolerates looking down at notebook/water; `return_resume_sec = 4s` resumes automatically).
 3. **Layer 3 — Local Ollama Vision AI (`20s` cooldown + `5m` TTL cache):** Only called for ambiguous windows (browsers, YouTube, Telegram). Auto-selects the best installed vision model (e.g. `bonsai-2:9b`), uses `think: false`, `format: "json"`, `temperature: 0`, `num_predict: 80`, `keep_alive: "5m"`. Falls back calmly to `uncertain` if Ollama is offline/slow (zero false strikes).
 
-## Quickstart
+## Quickstart (1-Time Auto-Launch Setup — Recommended)
+Register the safe per-user **`gateproctor://`** handler (no Admin required, `HKCU` only, zero terminal window flash):
+```powershell
+cd "C:\Users\AVINASH KUMAR\Downloads\4th_Sem\GATE_2028_Planner\study-proctor"
+powershell -ExecutionPolicy Bypass -File .\install_protocol.ps1
+```
+After that, just click **Start timer** in `tracker.html` (with **AI Proctor** toggled ON) — it auto-launches `study-proctor` on demand and auto-exits after `180s` idle (`0 MB` RAM when not studying).
+
+To uninstall the protocol handler cleanly:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install_protocol.ps1 -Uninstall
+```
+
+## Manual Start
 ```powershell
 cd "C:\Users\AVINASH KUMAR\Downloads\4th_Sem\GATE_2028_Planner\study-proctor"
 .\start_proctor.cmd
@@ -36,6 +49,7 @@ ollama pull qwen2.5vl:3b
 - `--port 8789` — custom loopback port
 - `--model <name>` — force a specific Ollama model
 - `--config <path>` — custom `proctor_config.json` path (untracked in git)
+- `--auto-exit-idle <seconds>` — auto-exit cleanly after N continuous seconds idle (`0` = disabled; `gateproctor://start` uses `180`)
 
 ## Tests
 ```powershell

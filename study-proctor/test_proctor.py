@@ -20,6 +20,7 @@ from proctor.config import ProctorConfig, load_config, save_config  # noqa: E402
 from proctor.engine import ProctorEngine  # noqa: E402
 from proctor.presence import PresenceResult, WebcamPresenceDetector  # noqa: E402
 from proctor.server import create_server  # noqa: E402
+from launch_protocol import parse_protocol_action  # noqa: E402
 from proctor.vision_ollama import (  # noqa: E402
     OllamaClassifier,
     parse_classification_json,
@@ -515,6 +516,91 @@ class ProctorHttpServerTests(unittest.TestCase):
             b = json.loads(r.read().decode("utf-8"))
             self.assertEqual(b["state"], "idle")
             self.assertFalse(b["monitoring"])
+
+    def test_webcam_available_consistency_false_not_null(self) -> None:
+        with self._req("/api/proctor/health") as r:
+            h = json.loads(r.read().decode("utf-8"))
+            self.assertIs(h["webcamAvailable"], False)
+        with self._req("/api/proctor/start", method="POST", data={"subject": "CN"}) as r:
+            s = json.loads(r.read().decode("utf-8"))
+            self.assertIs(s["webcamAvailable"], False)
+        with self._req("/api/proctor/status?since=0") as r:
+            st = json.loads(r.read().decode("utf-8"))
+            self.assertIs(st["webcamAvailable"], False)
+
+
+class AutoExitAndProtocolTests(unittest.TestCase):
+    def test_auto_exit_idle_only_when_idle_past_grace(self) -> None:
+        clock = FakeClock(start=100.0)
+        exited = []
+        cfg = ProctorConfig(auto_exit_idle_sec=30.0)
+        win = FakeWindowProvider(WindowSnapshot("code", "main.py"))
+        pres = FakePresence(available=False, present=None)
+        clf = OllamaClassifier(cfg, screenshot_fn=lambda w, q: None)
+        engine = ProctorEngine(
+            cfg,
+            win,
+            pres,
+            clf,
+            time_fn=clock,
+            wall_time_fn=clock,
+            on_idle_exit=lambda: exited.append(True),
+        )
+
+        # Before grace elapses -> must NOT exit
+        clock.advance(20.0)
+        engine.tick()
+        self.assertEqual(exited, [])
+
+        # Poll activity before first /start extends startup grace
+        engine.note_poll_activity()
+        clock.advance(15.0)
+        engine.tick()
+        self.assertEqual(exited, [])
+
+        # Start monitoring -> must NEVER exit even well past grace
+        engine.start(subject="OS")
+        clock.advance(120.0)
+        engine.tick()
+        self.assertEqual(exited, [])
+
+        # Stop -> back to idle; must wait full 30s before exiting
+        engine.stop()
+        clock.advance(29.0)
+        engine.tick()
+        self.assertEqual(exited, [])
+
+        clock.advance(2.0)
+        engine.tick()
+        self.assertEqual(exited, [True])
+        self.assertGreaterEqual(pres.release_calls, 1)
+
+        # Idempotent: subsequent ticks do not fire callback twice
+        clock.advance(60.0)
+        engine.tick()
+        self.assertEqual(len(exited), 1)
+
+    def test_protocol_url_validator_blocks_injection(self) -> None:
+        self.assertEqual(parse_protocol_action("gateproctor://start"), "start")
+        self.assertEqual(parse_protocol_action("gateproctor://start/"), "start")
+        self.assertEqual(parse_protocol_action("gateproctor://start?t=12345"), "start")
+        self.assertEqual(parse_protocol_action("gateproctor://stop"), "stop")
+        self.assertEqual(parse_protocol_action("GATEPROCTOR://STOP/"), "stop")
+
+        bad_inputs = [
+            "",
+            "gateproctor://start&calc.exe",
+            "gateproctor://start;whoami",
+            "gateproctor://start|dir",
+            "gateproctor://start/extra",
+            "gateproctor://start?x=$(id)",
+            "gateproctor://exec",
+            "javascript:alert(1)",
+            "http://127.0.0.1:8789/api/proctor/start",
+            "gateproctor://start" + ("a" * 300),
+        ]
+        for bad in bad_inputs:
+            self.assertIsNone(parse_protocol_action(bad), msg=f"Should reject: {bad!r}")
 
 
 if __name__ == "__main__":
