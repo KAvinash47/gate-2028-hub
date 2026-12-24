@@ -1,5 +1,5 @@
 /* GATE 2028 Hub Service Worker — Offline-First App Shell + Web Push Reminders */
-const CACHE_NAME = "gate-2028-hub-v8";
+const CACHE_NAME = "gate-2028-hub-v9";
 const CORE_ASSETS = [
   "./",
   "./index.html",

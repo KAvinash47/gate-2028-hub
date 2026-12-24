@@ -3,7 +3,6 @@
 
   const STORAGE_KEY = "gate_2028_planner_state_v1";
   const BACKUP_KEY = "gate_2028_planner_state_v1_bak";
-  const EXAM_DATE = new Date("2028-02-06T09:30:00+05:30");
   const TARGET_MARKS = 100;
   const MAX_SLOTS_PER_MONTH = 2;
 
@@ -176,11 +175,6 @@
     kpiSubjects: document.getElementById("kpi-subjects"),
     kpiSubjectsMax: document.getElementById("kpi-subjects-max"),
     nbaRoadmapStrip: document.getElementById("nba-roadmap-strip"),
-    cdMonths: document.getElementById("cd-months"),
-    cdDays: document.getElementById("cd-days"),
-    cdHours: document.getElementById("cd-hours"),
-    cdMins: document.getElementById("cd-mins"),
-    cdSecs: document.getElementById("cd-secs"),
     saveIndicator: document.getElementById("save-indicator"),
     footerTotalEcho: document.getElementById("footer-total-echo"),
     subjectBank: document.getElementById("subject-bank"),
@@ -397,46 +391,6 @@
       unassignedCount,
       tierTotals,
     };
-  }
-
-  function updateCountdown() {
-    const now = new Date();
-    if (now >= EXAM_DATE) {
-      els.cdMonths.textContent = "0";
-      els.cdDays.textContent = "0";
-      els.cdHours.textContent = "00";
-      els.cdMins.textContent = "00";
-      els.cdSecs.textContent = "00";
-      return;
-    }
-
-    // Calendar-accurate months + remaining days/hours/minutes/seconds
-    const addMonths = (base, n) => {
-      const d = new Date(base.getTime());
-      d.setMonth(d.getMonth() + n);
-      return d;
-    };
-    let months = (EXAM_DATE.getFullYear() - now.getFullYear()) * 12 + (EXAM_DATE.getMonth() - now.getMonth());
-    let anchor = addMonths(now, months);
-    if (anchor > EXAM_DATE) {
-      months -= 1;
-      anchor = addMonths(now, months);
-    }
-
-    let rem = Math.max(0, EXAM_DATE.getTime() - anchor.getTime());
-    const days = Math.floor(rem / 86400000);
-    rem -= days * 86400000;
-    const hours = Math.floor(rem / 3600000);
-    rem -= hours * 3600000;
-    const mins = Math.floor(rem / 60000);
-    rem -= mins * 60000;
-    const secs = Math.floor(rem / 1000);
-
-    els.cdMonths.textContent = String(months);
-    els.cdDays.textContent = String(days);
-    els.cdHours.textContent = String(hours).padStart(2, "0");
-    els.cdMins.textContent = String(mins).padStart(2, "0");
-    els.cdSecs.textContent = String(secs).padStart(2, "0");
   }
 
   function renderKPIs(totals) {
@@ -1148,7 +1102,5 @@
     });
   }
 
-  updateCountdown();
-  setInterval(updateCountdown, 1000);
   render();
 })();

@@ -904,6 +904,86 @@
     });
   }
 
+  const EXAM_DATE = new Date("2028-02-06T09:30:00+05:30");
+  let countdownIntervalId = null;
+
+  function mountUniversalCountdown() {
+    const headerInner = document.querySelector(".header-inner");
+    if (!headerInner || document.getElementById("universal-countdown")) return;
+
+    const pill = document.createElement("div");
+    pill.id = "universal-countdown";
+    pill.className = "countdown-pill";
+    pill.setAttribute("aria-label", "Live countdown to GATE 2028");
+    pill.title = "Projected GATE 2028: Feb 6, 2028, 9:30 AM IST";
+    pill.innerHTML = `
+      <svg class="countdown-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="9"></circle>
+        <polyline points="12 7 12 12 15 14"></polyline>
+      </svg>
+      <span class="cd-unit"><strong id="cd-months">--</strong>mo</span>
+      <span class="cd-unit"><strong id="cd-days">--</strong>d</span>
+      <span class="cd-unit cd-time"><strong id="cd-hours">--</strong>h</span>
+      <span class="cd-unit cd-time"><strong id="cd-mins">--</strong>m</span>
+      <span class="cd-unit cd-sec"><strong id="cd-secs">--</strong>s</span>
+    `;
+
+    const nav = headerInner.querySelector(".page-switch");
+    if (nav && nav.nextSibling) {
+      headerInner.insertBefore(pill, nav.nextSibling);
+    } else {
+      headerInner.appendChild(pill);
+    }
+
+    const cdMonths = pill.querySelector("#cd-months");
+    const cdDays = pill.querySelector("#cd-days");
+    const cdHours = pill.querySelector("#cd-hours");
+    const cdMins = pill.querySelector("#cd-mins");
+    const cdSecs = pill.querySelector("#cd-secs");
+
+    const addMonths = (base, n) => {
+      const d = new Date(base.getTime());
+      d.setMonth(d.getMonth() + n);
+      return d;
+    };
+
+    const tick = () => {
+      const now = new Date();
+      if (now >= EXAM_DATE) {
+        cdMonths.textContent = "0";
+        cdDays.textContent = "0";
+        cdHours.textContent = "00";
+        cdMins.textContent = "00";
+        cdSecs.textContent = "00";
+        return;
+      }
+      let months = (EXAM_DATE.getFullYear() - now.getFullYear()) * 12 + (EXAM_DATE.getMonth() - now.getMonth());
+      let anchor = addMonths(now, months);
+      if (anchor > EXAM_DATE) {
+        months -= 1;
+        anchor = addMonths(now, months);
+      }
+      let rem = Math.max(0, EXAM_DATE.getTime() - anchor.getTime());
+      const days = Math.floor(rem / 86400000);
+      rem -= days * 86400000;
+      const hours = Math.floor(rem / 3600000);
+      rem -= hours * 3600000;
+      const mins = Math.floor(rem / 60000);
+      rem -= mins * 60000;
+      const secs = Math.floor(rem / 1000);
+
+      cdMonths.textContent = String(months);
+      cdDays.textContent = String(days);
+      cdHours.textContent = String(hours).padStart(2, "0");
+      cdMins.textContent = String(mins).padStart(2, "0");
+      cdSecs.textContent = String(secs).padStart(2, "0");
+    };
+
+    tick();
+    if (countdownIntervalId) clearInterval(countdownIntervalId);
+    countdownIntervalId = setInterval(tick, 1000);
+  }
+
   // ---- Mobile Bottom Tab Bar & Saturday FacePrep Pill ----
   function initSharedDOM() {
     applyTheme(document.documentElement.dataset.theme || resolveInitialTheme());
@@ -911,6 +991,8 @@
     document.querySelectorAll(".theme-toggle-btn").forEach((btn) => {
       btn.addEventListener("click", toggleTheme);
     });
+
+    mountUniversalCountdown();
 
     // Inject Mobile Bottom Tab Bar (<=660px)
     if (!document.querySelector(".mobile-bottom-nav")) {

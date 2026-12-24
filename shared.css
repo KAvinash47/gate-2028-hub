@@ -1245,6 +1245,76 @@
   }
 }
 
+/* Universal Live GATE 2028 Countdown Pill in Main Menu Bar */
+.countdown-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background-color: var(--signal-soft);
+  border: 1px solid var(--signal-border);
+  border-radius: 999px;
+  padding: 5px 11px;
+  font-size: 0.76rem;
+  color: var(--signal-text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.countdown-icon {
+  color: var(--signal);
+  flex-shrink: 0;
+}
+
+.cd-unit {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 1px;
+  color: var(--ink-secondary);
+}
+
+.cd-unit strong {
+  color: var(--ink-primary);
+  font-weight: 800;
+  font-size: 0.81rem;
+}
+
+@media (max-width: 1380px) {
+  .countdown-pill {
+    padding: 4px 9px;
+    gap: 5px;
+    font-size: 0.72rem;
+  }
+  .cd-unit strong {
+    font-size: 0.76rem;
+  }
+}
+
+@media (max-width: 1180px) {
+  .countdown-pill .cd-sec {
+    display: none;
+  }
+}
+
+@media (max-width: 660px) {
+  .countdown-pill {
+    padding: 3px 7px;
+    gap: 4px;
+    font-size: 0.68rem;
+  }
+  .countdown-pill .countdown-icon {
+    width: 11px;
+    height: 11px;
+  }
+  .countdown-pill .cd-time,
+  .countdown-pill .cd-sec {
+    display: none;
+  }
+  .cd-unit strong {
+    font-size: 0.72rem;
+  }
+}
+
 /* Wave 4A: Shared Pace / Status Pills */
 .pace-pill {
   display: inline-flex;
