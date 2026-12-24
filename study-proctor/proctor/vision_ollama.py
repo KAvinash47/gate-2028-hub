@@ -1,0 +1,426 @@
+"""Local Ollama vision & text fallback classifier (stdlib urllib, RAM-only JPEG buffers)."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from .config import ProctorConfig
+from .window_tracker import WindowSnapshot
+
+_JSON_OBJECT_RE = re.compile(r"\{[^{}]*\}", re.DOTALL)
+_VALID_CATEGORIES = frozenset({"study", "distraction", "uncertain"})
+
+VISION_PREFERENCE_HINTS = (
+    "vl",
+    "vision",
+    "llava",
+    "moondream",
+    "minicpm-v",
+    "gemma3",
+    "bonsai",
+    "pixtral",
+    "bakllava",
+)
+
+SYSTEM_PROMPT = (
+    "You are a strict, fair study focus classifier for a Computer Science (GATE) student. "
+    "Respond ONLY with a single compact JSON object: "
+    '{"category":"study"|"distraction"|"uncertain","confidence":0.0,"reason":"max 8 words"}. '
+    "Study includes: CS/math/engineering lectures, coding, documentation, PDFs, notes, "
+    "GATE prep, mock tests, educational YouTube videos, diagrams, search for study topics. "
+    "Distraction includes: social media feeds, reels/shorts, entertainment/movies/anime, "
+    "gaming, memes, shopping, sports highlights, unrelated gossip/vlogs. "
+    "If ambiguous or unreadable, answer uncertain."
+)
+
+
+@dataclass(frozen=True)
+class AIDecision:
+    category: str  # "study" | "distraction" | "uncertain"
+    confidence: float
+    reason: str
+    source: str  # "ollama_vision" | "ollama_text" | "cache" | "offline"
+    model: str = ""
+    cached: bool = False
+
+
+def zero_bytearray(buf: bytearray | None) -> None:
+    if buf is None:
+        return
+    try:
+        buf[:] = b"\x00" * len(buf)
+    except Exception:
+        pass
+
+
+def capture_screen_jpeg_ram(max_width: int = 768, jpeg_quality: int = 65) -> bytes | None:
+    """Capture primary monitor screenshot strictly in RAM as compressed JPEG (never saved to disk)."""
+    raw_bytes = None
+    img = None
+    resized = None
+    bio = None
+    try:
+        import mss  # type: ignore
+        from PIL import Image  # type: ignore
+
+        with mss.mss() as sct:
+            # monitor 1 is primary display (0 is virtual combined desktop)
+            mon_idx = 1 if len(sct.monitors) > 1 else 0
+            shot = sct.grab(sct.monitors[mon_idx])
+            raw_bytes = shot.rgb
+            img = Image.frombytes("RGB", shot.size, raw_bytes)
+
+        if img.width > max_width:
+            ratio = max_width / float(img.width)
+            new_h = max(1, int(round(img.height * ratio)))
+            resized = img.resize((max_width, new_h), Image.Resampling.LANCZOS)
+            work = resized
+        else:
+            work = img
+
+        bio = io.BytesIO()
+        work.save(bio, format="JPEG", quality=int(jpeg_quality), optimize=True)
+        return bio.getvalue()
+    except Exception:
+        return None
+    finally:
+        if bio is not None:
+            try:
+                bio.seek(0)
+                bio.truncate(0)
+                bio.close()
+            except Exception:
+                pass
+        if resized is not None:
+            try:
+                resized.close()
+            except Exception:
+                pass
+        if img is not None:
+            try:
+                img.close()
+            except Exception:
+                pass
+        raw_bytes = None
+
+
+def parse_classification_json(raw_text: str) -> tuple[str, float, str]:
+    """Parse strict JSON classification from model output safely."""
+    text = (raw_text or "").strip()
+    if not text:
+        return ("uncertain", 0.0, "empty_response")
+
+    candidate = text
+    if not (candidate.startswith("{") and candidate.endswith("}")):
+        match = _JSON_OBJECT_RE.search(text)
+        if not match:
+            return ("uncertain", 0.0, "invalid_json")
+        candidate = match.group(0)
+
+    try:
+        obj = json.loads(candidate)
+    except (json.JSONDecodeError, ValueError):
+        return ("uncertain", 0.0, "invalid_json")
+
+    if not isinstance(obj, dict):
+        return ("uncertain", 0.0, "invalid_json")
+
+    cat = str(obj.get("category", "uncertain")).strip().lower()
+    if cat not in _VALID_CATEGORIES:
+        cat = "uncertain"
+
+    try:
+        conf = float(obj.get("confidence", 0.5))
+        if not (conf == conf):
+            conf = 0.0
+        conf = max(0.0, min(1.0, conf))
+    except (TypeError, ValueError):
+        conf = 0.5
+
+    reason = " ".join(str(obj.get("reason", "")).strip().split())[:100]
+    if not reason:
+        reason = cat
+    return (cat, conf, reason)
+
+
+class OllamaClassifier:
+    """Local Ollama vision/text classifier with TTL decision cache & zero disk writes."""
+
+    def __init__(
+        self,
+        config: ProctorConfig,
+        screenshot_fn: Callable[[int, int], bytes | None] | None = None,
+    ) -> None:
+        self._config = config
+        self._screenshot_fn = screenshot_fn or capture_screen_jpeg_ram
+        self._lock = threading.Lock()
+        self._cache: dict[str, tuple[float, AIDecision]] = {}
+        self._ollama_ok = False
+        self._selected_model = ""
+        self._model_is_vision = False
+        self._installed_models: list[str] = []
+        self._last_probe_ts = 0.0
+        self._last_call_ts = 0.0
+
+    def _http_json(self, path: str, payload: dict[str, Any] | None = None, timeout: float = 5.0) -> dict[str, Any] | None:
+        url = f"{self._config.ollama_url}{path}"
+        data = None
+        headers = {"Accept": "application/json"}
+        method = "GET"
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+            method = "POST"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status != 200:
+                    return None
+                raw = resp.read(256 * 1024)
+                parsed = json.loads(raw.decode("utf-8", errors="replace"))
+                return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
+
+    def _check_model_vision_capability(self, model_name: str) -> bool:
+        info = self._http_json("/api/show", {"name": model_name}, timeout=4.0)
+        if not info:
+            low = model_name.lower()
+            return any(hint in low for hint in ("vl", "llava", "moondream", "minicpm-v", "pixtral", "vision"))
+        caps = info.get("capabilities")
+        if isinstance(caps, list) and any(str(c).lower() == "vision" for c in caps):
+            return True
+        mi = info.get("model_info")
+        if isinstance(mi, dict):
+            if any("vision" in k.lower() or "mmproj" in k.lower() or "clip" in k.lower() for k in mi.keys()):
+                return True
+        return False
+
+    def probe(self, force: bool = False) -> dict[str, Any]:
+        """Read-only probe of local Ollama server & auto-select best installed vision model."""
+        now = time.monotonic()
+        with self._lock:
+            if not force and (now - self._last_probe_ts) < 20.0 and self._last_probe_ts > 0:
+                return self._status_locked()
+            self._last_probe_ts = now
+
+        tags = self._http_json("/api/tags", timeout=3.0)
+        if not tags or not isinstance(tags.get("models"), list):
+            with self._lock:
+                self._ollama_ok = False
+                self._installed_models = []
+                self._selected_model = ""
+                self._model_is_vision = False
+                return self._status_locked()
+
+        names = [
+            str(m.get("name", "")).strip()
+            for m in tags["models"]
+            if isinstance(m, dict) and str(m.get("name", "")).strip()
+        ]
+        chosen = ""
+        is_vis = False
+
+        # Respect explicit user model override if installed
+        if self._config.ollama_model and self._config.ollama_model in names:
+            chosen = self._config.ollama_model
+            is_vis = self._check_model_vision_capability(chosen)
+        else:
+            # Check vision capability across installed models, prioritizing smaller/faster vision hints
+            vision_candidates: list[str] = []
+            for n in names:
+                if self._check_model_vision_capability(n):
+                    vision_candidates.append(n)
+            if vision_candidates:
+                def _score(name: str) -> tuple[int, str]:
+                    low = name.lower()
+                    for idx, hint in enumerate(VISION_PREFERENCE_HINTS):
+                        if hint in low:
+                            return (idx, low)
+                    return (99, low)
+                vision_candidates.sort(key=_score)
+                chosen = vision_candidates[0]
+                is_vis = True
+            elif names:
+                chosen = names[0]
+                is_vis = False
+
+        with self._lock:
+            self._ollama_ok = True
+            self._installed_models = names
+            self._selected_model = chosen
+            self._model_is_vision = is_vis
+            return self._status_locked()
+
+    def _status_locked(self) -> dict[str, Any]:
+        return {
+            "ollamaOk": self._ollama_ok,
+            "ollamaModel": self._selected_model,
+            "visionEnabled": bool(self._config.vision_enabled and self._ollama_ok and self._model_is_vision),
+            "modelIsVision": self._model_is_vision,
+            "installedModels": list(self._installed_models),
+        }
+
+    def get_cached(self, key: str) -> AIDecision | None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._cache.get(key)
+            if not entry:
+                return None
+            exp, dec = entry
+            if now >= exp:
+                self._cache.pop(key, None)
+                return None
+            return AIDecision(
+                category=dec.category,
+                confidence=dec.confidence,
+                reason=dec.reason,
+                source="cache",
+                model=dec.model,
+                cached=True,
+            )
+
+    def clear_cache(self) -> None:
+        with self._lock:
+            self._cache.clear()
+
+    def invalidate_cache_for_keyword(self, keyword: str) -> None:
+        kw = keyword.strip().lower()
+        if not kw:
+            return
+        with self._lock:
+            for k in [key for key in self._cache if kw in key]:
+                self._cache.pop(k, None)
+
+    def _prune_cache_locked(self, now: float) -> None:
+        expired = [k for k, (exp, _) in self._cache.items() if now >= exp]
+        for k in expired:
+            self._cache.pop(k, None)
+        if len(self._cache) > 128:
+            # Drop oldest entries
+            oldest = sorted(self._cache.items(), key=lambda kv: kv[1][0])[:32]
+            for k, _ in oldest:
+                self._cache.pop(k, None)
+
+    def classify_ambiguous(self, snapshot: WindowSnapshot, respect_cooldown: bool = True) -> AIDecision:
+        """
+        Classify an ambiguous window via TTL cache -> local Ollama (vision if supported, else text).
+        Returns uncertain on offline/timeout/cooldown so zero false strikes happen.
+        """
+        cache_key = snapshot.normalized_key
+        cached = self.get_cached(cache_key)
+        if cached is not None:
+            return cached
+
+        now = time.monotonic()
+        with self._lock:
+            if respect_cooldown and self._last_call_ts > 0 and (now - self._last_call_ts) < self._config.ollama_cooldown_sec:
+                return AIDecision(
+                    category="uncertain",
+                    confidence=0.0,
+                    reason="ollama_cooldown",
+                    source="offline",
+                    model=self._selected_model,
+                )
+
+        status = self.probe(force=False)
+        if not status["ollamaOk"] or not status["ollamaModel"]:
+            return AIDecision(
+                category="uncertain",
+                confidence=0.0,
+                reason="ollama_offline",
+                source="offline",
+            )
+
+        model = status["ollamaModel"]
+        use_vision = bool(status["visionEnabled"])
+
+        img_b64_buf: bytearray | None = None
+        jpeg_buf: bytearray | None = None
+        payload: dict[str, Any]
+        source_label = "ollama_text"
+
+        try:
+            prompt = (
+                f"Active app: {snapshot.app or 'unknown'}\n"
+                f"Window title: {snapshot.title or 'untitled'}\n"
+                "Classify whether the student is currently studying or distracted."
+            )
+            payload = {
+                "model": model,
+                "system": SYSTEM_PROMPT,
+                "prompt": prompt,
+                "stream": False,
+                "think": False,
+                "format": "json",
+                "keep_alive": self._config.ollama_keep_alive,
+                "options": {
+                    "temperature": 0,
+                    "num_predict": 80,
+                },
+            }
+
+            if use_vision:
+                shot_bytes = self._screenshot_fn(
+                    self._config.ollama_max_width,
+                    self._config.ollama_jpeg_quality,
+                )
+                if shot_bytes:
+                    jpeg_buf = bytearray(shot_bytes)
+                    encoded = base64.b64encode(jpeg_buf)
+                    img_b64_buf = bytearray(encoded)
+                    payload["images"] = [img_b64_buf.decode("ascii")]
+                    source_label = "ollama_vision"
+
+            with self._lock:
+                self._last_call_ts = time.monotonic()
+
+            resp = self._http_json("/api/generate", payload, timeout=self._config.ollama_timeout_sec)
+            # Retry without "think" key once if Ollama rejected an unknown parameter
+            if resp is None and "think" in payload:
+                payload.pop("think", None)
+                resp = self._http_json("/api/generate", payload, timeout=self._config.ollama_timeout_sec)
+
+            if not resp:
+                return AIDecision(
+                    category="uncertain",
+                    confidence=0.0,
+                    reason="ollama_timeout",
+                    source="offline",
+                    model=model,
+                )
+
+            raw_response = str(resp.get("response", ""))
+            cat, conf, reason = parse_classification_json(raw_response)
+            decision = AIDecision(
+                category=cat,
+                confidence=conf,
+                reason=reason,
+                source=source_label,
+                model=model,
+            )
+
+            # Cache definitive answers (study or distraction) for TTL
+            if cat in ("study", "distraction"):
+                ttl_now = time.monotonic()
+                with self._lock:
+                    self._prune_cache_locked(ttl_now)
+                    self._cache[cache_key] = (ttl_now + self._config.ollama_cache_ttl_sec, decision)
+            return decision
+        finally:
+            # Wipe RAM screenshot buffers immediately after inference
+            zero_bytearray(img_b64_buf)
+            zero_bytearray(jpeg_buf)
+            img_b64_buf = None
+            jpeg_buf = None
+            if "payload" in locals() and isinstance(payload, dict):
+                payload.pop("images", None)

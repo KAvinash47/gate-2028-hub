@@ -175,6 +175,18 @@
           </div>
         </div>
 
+        <div id="proctor-alert-banner" class="timer-inline-banner is-proctor-banner" role="alert" aria-live="assertive" hidden>
+          <div class="proctor-alert-copy">
+            <strong id="proctor-alert-title">AI Proctor</strong>
+            <span id="proctor-alert-detail" class="proctor-alert-detail"></span>
+          </div>
+          <div class="timer-inline-actions">
+            <button id="btn-proctor-allow" type="button" class="btn-micro" hidden>This is study</button>
+            <button id="btn-proctor-pause" type="button" class="btn-micro" hidden>Pause</button>
+            <button id="btn-proctor-dismiss" type="button" class="btn-micro">Dismiss</button>
+          </div>
+        </div>
+
         <div class="timer-body">
           <div class="clock-block">
             <div id="timer-ring-wrap" class="timer-ring-wrap">
@@ -230,6 +242,15 @@
         </div>
 
         <div class="today-progress-wrap">
+          <div class="proctor-strip" aria-label="Local AI Study Proctor controls">
+            <button id="btn-proctor-toggle" type="button" class="proctor-pill-btn" aria-pressed="false" title="Opt-in local AI focus monitor (127.0.0.1:8789, zero images saved)">
+              <span id="proctor-status-dot" class="proctor-dot is-off" aria-hidden="true"></span>
+              <span>AI Proctor</span>
+              <span id="proctor-status-label" class="proctor-status-label">Off</span>
+            </button>
+            <button id="btn-proctor-notebook" type="button" class="proctor-pill-btn is-subtle" aria-pressed="false" title="Disable camera check while studying on paper" hidden>Notebook mode</button>
+            <span id="proctor-meta" class="proctor-meta" hidden></span>
+          </div>
           <div class="today-progress-meta">
             <span id="today-progress-text">0.0h logged today</span>
             <span id="today-remaining-text">3.0h left for today's goal</span>

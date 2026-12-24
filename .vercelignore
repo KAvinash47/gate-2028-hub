@@ -1,5 +1,7 @@
 backend/
 local-backup/
+study-proctor/
+proctor_config.json
 backups/
 data/
 *.sqlite*

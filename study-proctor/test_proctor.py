@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""Comprehensive isolated unittest suite for GATE 2028 Local AI Study Proctor."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from proctor import VERSION  # noqa: E402
+from proctor.config import ProctorConfig, load_config, save_config  # noqa: E402
+from proctor.engine import ProctorEngine  # noqa: E402
+from proctor.presence import PresenceResult, WebcamPresenceDetector  # noqa: E402
+from proctor.server import create_server  # noqa: E402
+from proctor.vision_ollama import (  # noqa: E402
+    OllamaClassifier,
+    parse_classification_json,
+    zero_bytearray,
+)
+from proctor.window_tracker import (  # noqa: E402
+    WindowSnapshot,
+    classify_window,
+    extract_allow_keyword,
+)
+
+
+class FakeClock:
+    def __init__(self, start: float = 1000.0) -> None:
+        self.t = start
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, sec: float) -> None:
+        self.t += sec
+
+
+class FakeWindowProvider:
+    def __init__(self, snap: WindowSnapshot | None = None) -> None:
+        self.snap = snap
+
+    def get_active_window(self) -> WindowSnapshot | None:
+        return self.snap
+
+
+class FakePresence:
+    def __init__(self, available: bool = True, present: bool | None = True) -> None:
+        self.available = available
+        self.present = present
+        self.release_calls = 0
+        self.check_calls = 0
+
+    @property
+    def backend_available(self) -> bool:
+        return self.available
+
+    def check_presence(self) -> PresenceResult:
+        self.check_calls += 1
+        if not self.available:
+            return PresenceResult(available=False, present=None, reason="disabled")
+        return PresenceResult(available=True, present=self.present, faces=1 if self.present else 0)
+
+    def release(self) -> None:
+        self.release_calls += 1
+
+
+class ConfigTests(unittest.TestCase):
+    def test_loopback_enforced_and_save_load_roundtrip(self) -> None:
+        cfg = ProctorConfig.from_dict({
+            "host": "0.0.0.0",  # must be coerced back to 127.0.0.1
+            "ollama_url": "https://evil.example.com",  # must coerce to loopback
+            "port": 999999,  # clamped
+            "study_allowlist": ["Obsidian", "  gate 2028  ", "obsidian"],
+            "notebook_mode": True,
+        })
+        self.assertEqual(cfg.host, "127.0.0.1")
+        self.assertEqual(cfg.ollama_url, "http://127.0.0.1:11434")
+        self.assertEqual(cfg.port, 65535)
+        self.assertEqual(cfg.study_allowlist, ["obsidian", "gate 2028"])
+        self.assertTrue(cfg.notebook_mode)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "proctor_config.json"
+            save_config(cfg, p)
+            loaded = load_config(p)
+            self.assertEqual(loaded.study_allowlist, ["obsidian", "gate 2028"])
+            self.assertTrue(loaded.notebook_mode)
+
+    def test_rejects_forbidden_keys(self) -> None:
+        with self.assertRaises(ValueError):
+            ProctorConfig.from_dict({"__proto__": {"bad": True}})
+        with self.assertRaises(ValueError):
+            ProctorConfig.from_dict({"nested": {"constructor": {}}})
+
+
+class WindowClassificationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.cfg = ProctorConfig()
+
+    def test_allowlist_blocklist_and_ambiguous(self) -> None:
+        self.assertEqual(
+            classify_window(WindowSnapshot("code", "engine.py - Visual Studio Code"), self.cfg).category,
+            "study",
+        )
+        self.assertEqual(
+            classify_window(WindowSnapshot("sumatrapdf", "CLRS Algorithms.pdf"), self.cfg).category,
+            "study",
+        )
+        # Browser showing GATE 2028 should be study directly (0 Ollama call!)
+        self.assertEqual(
+            classify_window(WindowSnapshot("chrome", "Daily Consistency Tracker — GATE 2028"), self.cfg).category,
+            "study",
+        )
+        # Browser showing Instagram / Shorts must be caught instantly by blocklist
+        self.assertEqual(
+            classify_window(WindowSnapshot("chrome", "Instagram - Google Chrome"), self.cfg).category,
+            "distraction",
+        )
+        self.assertEqual(
+            classify_window(WindowSnapshot("msedge", "Funny Cat Shorts - YouTube"), self.cfg).category,
+            "distraction",
+        )
+        # Generic YouTube / browser is ambiguous -> Layer 3 Ollama
+        self.assertEqual(
+            classify_window(WindowSnapshot("chrome", "TCP Congestion Control Lecture - YouTube"), self.cfg).category,
+            "ambiguous",
+        )
+        # Runtime "This IS studying" override beats blocklist
+        res = classify_window(
+            WindowSnapshot("chrome", "Reddit GATE CS Thread"),
+            self.cfg,
+            runtime_allowlist={"reddit gate cs"},
+        )
+        self.assertEqual(res.category, "study")
+
+    def test_normalized_key_and_allow_hint(self) -> None:
+        s1 = WindowSnapshot("chrome", "(3) TCP Lecture - YouTube - Google Chrome")
+        s2 = WindowSnapshot("chrome", "TCP Lecture - YouTube - Google Chrome")
+        self.assertEqual(s1.normalized_key, s2.normalized_key)
+        self.assertEqual(extract_allow_keyword(WindowSnapshot("chrome", "nptel.ac.in - Lecture 1")), "nptel.ac.in")
+        self.assertEqual(extract_allow_keyword(WindowSnapshot("discord", "Study Room")), "discord")
+
+
+class OllamaClassifierTests(unittest.TestCase):
+    def test_parse_json_edge_cases(self) -> None:
+        self.assertEqual(
+            parse_classification_json('{"category":"study","confidence":0.92,"reason":"CN lecture"}'),
+            ("study", 0.92, "CN lecture"),
+        )
+        self.assertEqual(
+            parse_classification_json('Result: {"category":"distraction","confidence":1.7,"reason":"Reels feed"}'),
+            ("distraction", 1.0, "Reels feed"),
+        )
+        self.assertEqual(parse_classification_json("not json at all")[0], "uncertain")
+        self.assertEqual(parse_classification_json('{"category":"bogus","confidence":"abc"}')[0], "uncertain")
+
+    def test_zero_bytearray(self) -> None:
+        b = bytearray(b"secret-image-bytes-12345")
+        zero_bytearray(b)
+        self.assertEqual(bytes(b), b"\x00" * len(b))
+
+    def test_vision_ttl_cache_and_zero_disk_writes(self) -> None:
+        cfg = ProctorConfig(ollama_cooldown_sec=0.5, ollama_cache_ttl_sec=60.0)
+        calls: list[dict] = []
+        sent_images_flags: list[bool] = []
+        shots_taken = 0
+
+        def fake_shot(w: int, q: int) -> bytes:
+            nonlocal shots_taken
+            shots_taken += 1
+            return b"\xff\xd8\xff\xe0fakejpeg"
+
+        clf = OllamaClassifier(cfg, screenshot_fn=fake_shot)
+
+        def fake_http(path: str, payload=None, timeout=5.0):
+            if path == "/api/tags":
+                return {"models": [{"name": "text-only:1b"}, {"name": "bonsai-2:9b"}]}
+            if path == "/api/show":
+                name = payload["name"]
+                if name == "bonsai-2:9b":
+                    return {"capabilities": ["completion", "vision", "thinking"]}
+                return {"capabilities": ["completion"]}
+            if path == "/api/generate":
+                sent_images_flags.append("images" in payload and len(payload["images"]) == 1)
+                calls.append(dict(payload))
+                return {"response": '{"category":"study","confidence":0.91,"reason":"Computer Networks lecture"}'}
+            return None
+
+        with patch.object(clf, "_http_json", side_effect=fake_http):
+            probe = clf.probe(force=True)
+            self.assertTrue(probe["ollamaOk"])
+            self.assertEqual(probe["ollamaModel"], "bonsai-2:9b")
+            self.assertTrue(probe["visionEnabled"])
+
+            snap = WindowSnapshot("chrome", "CN Lecture 4 - YouTube")
+            d1 = clf.classify_ambiguous(snap)
+            self.assertEqual(d1.category, "study")
+            self.assertEqual(d1.source, "ollama_vision")
+            self.assertEqual(shots_taken, 1)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(sent_images_flags, [True])
+            self.assertFalse(calls[0]["think"])
+
+            # Second identical call hits TTL cache — zero extra Ollama or screenshot calls!
+            d2 = clf.classify_ambiguous(snap)
+            self.assertEqual(d2.category, "study")
+            self.assertEqual(d2.source, "cache")
+            self.assertTrue(d2.cached)
+            self.assertEqual(shots_taken, 1)
+            self.assertEqual(len(calls), 1)
+
+    def test_text_fallback_and_offline_safety(self) -> None:
+        cfg = ProctorConfig()
+        shot_called = False
+
+        def fake_shot(w: int, q: int) -> bytes:
+            nonlocal shot_called
+            shot_called = True
+            return b"jpeg"
+
+        clf = OllamaClassifier(cfg, screenshot_fn=fake_shot)
+
+        def text_only_http(path: str, payload=None, timeout=5.0):
+            if path == "/api/tags":
+                return {"models": [{"name": "tiny-text:1b"}]}
+            if path == "/api/show":
+                return {"capabilities": ["completion"]}
+            if path == "/api/generate":
+                return {"response": '{"category":"distraction","confidence":0.85,"reason":"Gaming stream"}'}
+            return None
+
+        with patch.object(clf, "_http_json", side_effect=text_only_http):
+            p = clf.probe(force=True)
+            self.assertFalse(p["visionEnabled"])
+            d = clf.classify_ambiguous(WindowSnapshot("chrome", "Valorant Funny Moments"))
+            self.assertEqual(d.source, "ollama_text")
+            self.assertFalse(shot_called)
+
+        # Offline safety: returns uncertain, zero crash
+        clf_off = OllamaClassifier(cfg, screenshot_fn=fake_shot)
+        with patch.object(clf_off, "_http_json", return_value=None):
+            d_off = clf_off.classify_ambiguous(WindowSnapshot("chrome", "Some Tab"))
+            self.assertEqual(d_off.category, "uncertain")
+            self.assertEqual(d_off.source, "offline")
+
+
+class EngineStateMachineTests(unittest.TestCase):
+    def _make_engine(self, cfg: ProctorConfig | None = None):
+        clock = FakeClock()
+        cfg = cfg or ProctorConfig(
+            window_poll_sec=3.0,
+            presence_poll_sec=10.0,
+            warning_cooldown_sec=25.0,
+            absent_pause_sec=30.0,
+            return_resume_sec=4.0,
+            sustained_study_reset_sec=45.0,
+            max_strikes=3,
+        )
+        win = FakeWindowProvider(WindowSnapshot("code", "main.py"))
+        pres = FakePresence(available=True, present=True)
+        clf = OllamaClassifier(cfg, screenshot_fn=lambda w, q: None)
+        engine = ProctorEngine(cfg, win, pres, clf, time_fn=clock, wall_time_fn=clock)
+        return engine, clock, win, pres, clf
+
+    def test_three_strike_progression_and_camera_release(self) -> None:
+        engine, clock, win, pres, _ = self._make_engine()
+        hook_events: list[dict] = []
+        engine.register_hook("*", lambda ev: hook_events.append(ev))
+
+        engine.start(subject="Computer Networks", chapter="TCP")
+        win.snap = WindowSnapshot("chrome", "Instagram Reels - Google Chrome")
+
+        # Strike 1
+        engine.tick()
+        st = engine.get_status(0)
+        self.assertEqual(st["strikes"], 1)
+        self.assertEqual(st["events"][0]["type"], "warn")
+        self.assertEqual(st["events"][0]["strike"], 1)
+
+        # Inside cooldown -> no second strike yet
+        clock.advance(10)
+        engine.tick()
+        self.assertEqual(engine.get_status(0)["strikes"], 1)
+
+        # Strike 2
+        clock.advance(16)
+        engine.tick()
+        st = engine.get_status(0)
+        self.assertEqual(st["strikes"], 2)
+        self.assertEqual(len(st["events"]), 2)
+        self.assertEqual(st["events"][1]["strike"], 2)
+
+        # Strike 3 -> auto_pause_save + subtractSec > 0 + camera released!
+        clock.advance(26)
+        engine.tick()
+        st = engine.get_status(0)
+        self.assertEqual(st["state"], "paused_strikes")
+        self.assertEqual(st["strikes"], 3)
+        ev3 = st["events"][2]
+        self.assertEqual(ev3["type"], "auto_pause_save")
+        self.assertGreater(ev3["subtractSec"], 0)
+        self.assertGreaterEqual(pres.release_calls, 1)
+        self.assertEqual(len(hook_events), 3)
+
+    def test_sustained_study_resets_strikes(self) -> None:
+        engine, clock, win, _, _ = self._make_engine()
+        engine.start(subject="OS")
+        win.snap = WindowSnapshot("chrome", "Netflix - Watch")
+        engine.tick()
+        self.assertEqual(engine.get_status(0)["strikes"], 1)
+
+        win.snap = WindowSnapshot("sumatrapdf", "Galvin OS.pdf")
+        for _ in range(18):
+            clock.advance(3)
+            engine.tick()
+        self.assertEqual(engine.get_status(0)["strikes"], 0)
+        self.assertEqual(engine.get_status(0)["distractedSec"], 0)
+
+    def test_allow_override_clears_strike_and_permits_window(self) -> None:
+        engine, clock, win, _, _ = self._make_engine()
+        engine.start(subject="DSA")
+        win.snap = WindowSnapshot("chrome", "Reddit GATE CS Megathread")
+        engine.tick()
+        self.assertEqual(engine.get_status(0)["strikes"], 1)
+
+        res = engine.allow_keyword("reddit gate cs", persistent=False)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"]["strikes"], 0)
+
+        clock.advance(30)
+        engine.tick()
+        st = engine.get_status(0)
+        self.assertEqual(st["strikes"], 0)
+        self.assertEqual(st["lastDecision"]["category"], "study")
+
+    def test_absent_auto_pause_and_return_resume(self) -> None:
+        engine, clock, win, pres, _ = self._make_engine()
+        engine.start(subject="TOC")
+        win.snap = WindowSnapshot("onenote", "DFA Notes")
+        pres.present = False
+
+        # 3 polls of 10s = 30s absent -> auto_pause_absent
+        engine.tick()
+        clock.advance(10)
+        engine.tick()
+        clock.advance(10)
+        engine.tick()
+        st = engine.get_status(0)
+        self.assertEqual(st["state"], "paused_absent")
+        self.assertEqual(st["events"][-1]["type"], "auto_pause_absent")
+        self.assertGreaterEqual(st["events"][-1]["absentSec"], 30)
+
+        # User returns -> auto_resume_present!
+        pres.present = True
+        clock.advance(10)
+        engine.tick()
+        st2 = engine.get_status(0)
+        self.assertEqual(st2["state"], "monitoring")
+        self.assertEqual(st2["events"][-1]["type"], "auto_resume_present")
+
+    def test_notebook_mode_releases_camera_and_skips_presence(self) -> None:
+        engine, clock, _, pres, _ = self._make_engine()
+        engine.start(subject="Math", notebook_mode=False)
+        pres.present = False
+        engine.set_notebook_mode(True)
+        self.assertGreaterEqual(pres.release_calls, 1)
+        checks_before = pres.check_calls
+        for _ in range(5):
+            clock.advance(10)
+            engine.tick()
+        self.assertEqual(pres.check_calls, checks_before)
+        self.assertEqual(engine.get_status(0)["state"], "monitoring")
+
+    def test_webcam_detector_buffer_zero_no_disk_write(self) -> None:
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as td:
+            before = list(Path(td).iterdir())
+            det = WebcamPresenceDetector(enabled=True, camera_index=0)
+            fake_frame = np.full((240, 320, 3), 127, dtype=np.uint8)
+
+            class FakeCap:
+                def isOpened(self):
+                    return True
+
+                def set(self, *args):
+                    return True
+
+                def read(self):
+                    return True, fake_frame
+
+                def release(self):
+                    pass
+
+            with patch.object(det, "_open_capture", return_value=FakeCap()):
+                res = det.check_presence()
+                self.assertTrue(res.available)
+                # Buffer MUST have been zeroed in RAM immediately
+                self.assertTrue(np.all(fake_frame == 0))
+            det.release()
+            self.assertEqual(list(Path(td).iterdir()), before)
+
+
+class ProctorHttpServerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.cfg = ProctorConfig()
+        self.win = FakeWindowProvider(WindowSnapshot("code", "app.py"))
+        self.pres = FakePresence(available=False, present=None)
+        self.clf = OllamaClassifier(self.cfg, screenshot_fn=lambda w, q: None)
+        with patch.object(self.clf, "_http_json", return_value=None):
+            self.clf.probe(force=True)
+        self.engine = ProctorEngine(self.cfg, self.win, self.pres, self.clf)
+        self.httpd = create_server(self.engine, host="127.0.0.1", port=0)
+        self.port = self.httpd.server_address[1]
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.engine.shutdown()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def _req(self, path: str, method: str = "GET", data=None, headers=None, raw_body: bytes | None = None):
+        hdrs = dict(headers or {})
+        body = raw_body
+        if data is not None:
+            body = json.dumps(data).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(self.base + path, data=body, method=method, headers=hdrs)
+        return urllib.request.urlopen(req, timeout=5)
+
+    def test_health_and_pna_security_headers(self) -> None:
+        with self._req("/api/proctor/health", headers={"Origin": "https://gate-2028-hub.vercel.app"}) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.headers.get("Access-Control-Allow-Origin"), "https://gate-2028-hub.vercel.app")
+            self.assertEqual(r.headers.get("Access-Control-Allow-Private-Network"), "true")
+            self.assertEqual(r.headers.get("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(r.headers.get("Cache-Control"), "no-store")
+            body = json.loads(r.read().decode("utf-8"))
+            self.assertTrue(body["ok"])
+            self.assertEqual(body["version"], VERSION)
+            self.assertEqual(body["state"], "idle")
+
+    def test_cors_and_host_rejection(self) -> None:
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._req("/api/proctor/health", headers={"Origin": "https://evil.example.com"})
+        self.assertEqual(ctx.exception.code, 403)
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx2:
+            self._req("/api/proctor/health", headers={"Host": "rebind.attacker.test:8789"})
+        self.assertEqual(ctx2.exception.code, 403)
+
+    def test_options_preflight_pna(self) -> None:
+        with self._req(
+            "/api/proctor/start",
+            method="OPTIONS",
+            headers={
+                "Origin": "https://gate-2028-hub.vercel.app",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Private-Network": "true",
+            },
+        ) as r:
+            self.assertEqual(r.status, 204)
+            self.assertEqual(r.headers.get("Access-Control-Allow-Private-Network"), "true")
+
+    def test_oversized_malformed_and_proto_rejected(self) -> None:
+        with self.assertRaises(urllib.error.HTTPError) as c1:
+            self._req("/api/proctor/start", method="POST", raw_body=b"{bad json", headers={"Content-Type": "application/json"})
+        self.assertEqual(c1.exception.code, 400)
+
+        with self.assertRaises(urllib.error.HTTPError) as c2:
+            self._req("/api/proctor/start", method="POST", data={"__proto__": {"x": 1}})
+        self.assertEqual(c2.exception.code, 400)
+
+        with self.assertRaises(urllib.error.HTTPError) as c3:
+            self._req("/api/proctor/start", method="POST", raw_body=b'{"a":"' + b"x" * 20000 + b'"}', headers={"Content-Type": "application/json"})
+        self.assertEqual(c3.exception.code, 413)
+
+        with self.assertRaises(urllib.error.HTTPError) as c4:
+            self._req("/api/proctor/notebook-mode", method="POST", data={"enabled": "yes"})
+        self.assertEqual(c4.exception.code, 400)
+
+    def test_full_http_lifecycle(self) -> None:
+        with self._req("/api/proctor/start", method="POST", data={"subject": "CN", "chapter": "IPv4", "notebookMode": False}) as r:
+            b = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(b["state"], "monitoring")
+            self.assertTrue(b["monitoring"])
+
+        with self._req("/api/proctor/notebook-mode", method="POST", data={"enabled": True}) as r:
+            self.assertTrue(json.loads(r.read().decode("utf-8"))["notebookMode"])
+
+        with self._req("/api/proctor/allow", method="POST", data={"keyword": "nptel.ac.in", "persistent": False}) as r:
+            b = json.loads(r.read().decode("utf-8"))
+            self.assertTrue(b["ok"])
+            self.assertIn("nptel.ac.in", b["status"]["allowlisted"])
+
+        with self._req("/api/proctor/reset-strikes", method="POST", data={"resume": True}) as r:
+            self.assertEqual(json.loads(r.read().decode("utf-8"))["strikes"], 0)
+
+        with self._req("/api/proctor/status?since=0") as r:
+            b = json.loads(r.read().decode("utf-8"))
+            self.assertTrue(b["ok"])
+            self.assertIn("memoryMb", b)
+
+        with self._req("/api/proctor/stop", method="POST", data={}) as r:
+            b = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(b["state"], "idle")
+            self.assertFalse(b["monitoring"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

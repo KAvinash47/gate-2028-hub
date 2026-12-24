@@ -6,6 +6,11 @@
   const PLANNER_STORAGE_KEY = "gate_2028_planner_state_v1";
   const SYLLABUS_STORAGE_KEY = "gate_2028_syllabus_v1";
   const SYLLABUS_BACKUP_KEY = "gate_2028_syllabus_v1_bak";
+  const PROCTOR_ENABLED_KEY = "gate_2028_proctor_enabled_v1";
+  const PROCTOR_NOTEBOOK_KEY = "gate_2028_proctor_notebook_v1";
+  const PROCTOR_BASE_URL = "http://127.0.0.1:8789";
+  const PROCTOR_POLL_MS = 3000;
+  const PROCTOR_OFFLINE_BACKOFF_MS = 10000;
   const DEFAULT_PAGE_TITLE = document.title || "Daily Consistency Tracker — GATE 2028";
   const TIMER_RING_CIRC = 2 * Math.PI * 98;
   const ZEN_RING_CIRC = 2 * Math.PI * 134;
@@ -296,6 +301,25 @@
   let matchedChaptersCache = [];
   let undoMgr = null;
 
+  // Opt-in Local AI Study Proctor state (OFF by default -> zero network calls!)
+  let proctorEnabled = false;
+  let proctorNotebookMode = false;
+  let proctorOnline = false;
+  let proctorSeq = 0;
+  let proctorPollTimer = null;
+  let proctorPausedForAbsence = false;
+  let proctorLastAllowHint = "";
+  let proctorModelLabel = "";
+  let proctorStrikes = 0;
+  let proctorMaxStrikes = 3;
+  try {
+    proctorEnabled = localStorage.getItem(PROCTOR_ENABLED_KEY) === "1";
+    proctorNotebookMode = localStorage.getItem(PROCTOR_NOTEBOOK_KEY) === "1";
+  } catch {
+    proctorEnabled = false;
+    proctorNotebookMode = false;
+  }
+
   const els = {
     nbaHeroCard: document.getElementById("nba-hero-card"),
     trackerBanners: document.getElementById("tracker-banners"),
@@ -317,6 +341,17 @@
     breakDoneBanner: document.getElementById("break-done-banner"),
     btnBreakDoneResume: document.getElementById("btn-break-done-resume"),
     btnBreakDoneDismiss: document.getElementById("btn-break-done-dismiss"),
+    proctorAlertBanner: document.getElementById("proctor-alert-banner"),
+    proctorAlertTitle: document.getElementById("proctor-alert-title"),
+    proctorAlertDetail: document.getElementById("proctor-alert-detail"),
+    btnProctorAllow: document.getElementById("btn-proctor-allow"),
+    btnProctorPause: document.getElementById("btn-proctor-pause"),
+    btnProctorDismiss: document.getElementById("btn-proctor-dismiss"),
+    btnProctorToggle: document.getElementById("btn-proctor-toggle"),
+    proctorStatusDot: document.getElementById("proctor-status-dot"),
+    proctorStatusLabel: document.getElementById("proctor-status-label"),
+    btnProctorNotebook: document.getElementById("btn-proctor-notebook"),
+    proctorMeta: document.getElementById("proctor-meta"),
     timerRingWrap: document.getElementById("timer-ring-wrap"),
     timerRingProgress: document.getElementById("timer-ring-progress"),
     timerDisplay: document.getElementById("timer-display"),
@@ -857,6 +892,7 @@
     state.timer.breakUntilMs = Date.now() + cleanMins * 60 * 1000;
     saveState();
     renderTimerUI();
+    proctorSyncStop();
     showToast(`Break started (${cleanMins}m) — your study time is safely paused.`);
   }
 
@@ -869,12 +905,13 @@
       state.timer.startedAt = Date.now();
       if (!state.timer.runStartedAt) state.timer.runStartedAt = Date.now();
       acquireWakeLock();
+      proctorSyncStart();
     }
     saveState();
     renderTimerUI();
   }
 
-  function toggleStudyTimer() {
+  function toggleStudyTimer(fromProctor = false) {
     if (isBreakActive()) {
       skipGuidedBreak(true);
       return;
@@ -885,6 +922,10 @@
       state.timer.startedAt = null;
       state.timer.running = false;
       releaseWakeLock();
+      if (!fromProctor) {
+        proctorPausedForAbsence = false;
+        proctorSyncStop();
+      }
     } else {
       state.timer.running = true;
       state.timer.startedAt = Date.now();
@@ -893,15 +934,42 @@
       }
       state.timer.subject = els.timerSubject.value;
       acquireWakeLock();
+      if (!fromProctor) {
+        proctorPausedForAbsence = false;
+        proctorSyncStart();
+      }
     }
     saveState();
     renderTimerUI();
   }
 
-  function saveCurrentSession() {
-    const ms = getElapsedTimerMs();
-    if (ms < 1000) return false;
-    pushUndo("Save timer session");
+  function saveCurrentSession(opts = {}) {
+    const rawMs = getElapsedTimerMs();
+    const subtractMs = Math.max(0, Number(opts.subtractMs) || 0);
+    const ms = Math.max(0, rawMs - subtractMs);
+    if (ms < 1000) {
+      if (subtractMs > 0) {
+        pushUndo("Auto-pause distracted session");
+        state.timer.running = false;
+        state.timer.startedAt = null;
+        state.timer.runStartedAt = null;
+        state.timer.accumulatedMs = 0;
+        state.timer.distractions = 0;
+        state.timer.breakUntilMs = null;
+        state.timer.breakDurationMs = 0;
+        state.timer.longRunSnoozeUntilMs = null;
+        pomoCompletedForRun = false;
+        breakDoneBannerVisible = false;
+        releaseWakeLock();
+        if (els.modalZenTimer && els.modalZenTimer.open) els.modalZenTimer.close();
+        saveState();
+        render();
+        undoMgr.showUndoToast("Auto-paused (3/3) — distracted time subtracted.");
+        return true;
+      }
+      return false;
+    }
+    pushUndo(opts.fromProctor ? "Proctor auto-save session" : "Save timer session");
     const nowMs = Date.now();
     const totalMs = Math.min(ms, MAX_SPLIT_MS);
     const chapterText = (els.timerChapter?.value || state.timer.chapter || "").trim().slice(0, 120);
@@ -983,8 +1051,14 @@
     if (parts.length > 1) {
       const summary = parts.map((p) => `${fmtShortDate(p.key)} (${fmtHrs(p.session.hours)})`).join(" & ");
       undoMgr.showUndoToast(`Split across ${summary}`);
+    } else if (opts.fromProctor && subtractMs > 0) {
+      undoMgr.showUndoToast(`Auto-saved ${fmtHrs(lastPart.session.hours)} (−${Math.round(subtractMs / 1000)}s distracted)`);
     } else {
       undoMgr.showUndoToast(`Saved ${fmtHrs(lastPart.session.hours)} to today!`);
+    }
+    if (!opts.fromProctor) {
+      proctorPausedForAbsence = false;
+      proctorSyncStop();
     }
     return true;
   }
@@ -2428,6 +2502,8 @@
     pomoCompletedForRun = false;
     breakDoneBannerVisible = false;
     releaseWakeLock();
+    proctorPausedForAbsence = false;
+    proctorSyncStop();
     saveState();
     renderTimerUI();
     showToast("Timer reset.");
@@ -2914,6 +2990,325 @@
     });
   }
 
+  // ---- Opt-in Local AI Study Proctor Bridge (127.0.0.1:8789, credentials: "omit", zero tokens sent) ----
+  function renderProctorUI() {
+    if (!els.btnProctorToggle || !els.proctorStatusDot || !els.proctorStatusLabel) return;
+    els.btnProctorToggle.setAttribute("aria-pressed", proctorEnabled ? "true" : "false");
+    els.btnProctorToggle.classList.toggle("is-offline", proctorEnabled && !proctorOnline);
+
+    els.proctorStatusDot.classList.toggle("is-off", !proctorEnabled);
+    els.proctorStatusDot.classList.toggle("is-connected", proctorEnabled && proctorOnline);
+    els.proctorStatusDot.classList.toggle("is-offline", proctorEnabled && !proctorOnline);
+
+    if (!proctorEnabled) {
+      els.proctorStatusLabel.textContent = "Off";
+    } else if (!proctorOnline) {
+      els.proctorStatusLabel.textContent = "Offline";
+    } else {
+      els.proctorStatusLabel.textContent = "Connected";
+    }
+
+    if (els.btnProctorNotebook) {
+      els.btnProctorNotebook.hidden = !proctorEnabled;
+      els.btnProctorNotebook.setAttribute("aria-pressed", proctorNotebookMode ? "true" : "false");
+    }
+
+    if (els.proctorMeta) {
+      if (!proctorEnabled) {
+        els.proctorMeta.hidden = true;
+        els.proctorMeta.textContent = "";
+      } else if (!proctorOnline) {
+        els.proctorMeta.hidden = false;
+        els.proctorMeta.textContent = "Start study-proctor/start_proctor.cmd";
+      } else {
+        const parts = [];
+        if (proctorStrikes > 0) parts.push(`Strikes ${proctorStrikes}/${proctorMaxStrikes}`);
+        if (proctorNotebookMode) parts.push("Camera off");
+        else if (proctorModelLabel) parts.push(proctorModelLabel);
+        els.proctorMeta.hidden = parts.length === 0;
+        els.proctorMeta.textContent = parts.join(" · ");
+      }
+    }
+  }
+
+  function showProctorBanner(kind, titleText, detailText, options = {}) {
+    if (!els.proctorAlertBanner || !els.proctorAlertTitle || !els.proctorAlertDetail) return;
+    els.proctorAlertBanner.className = "timer-inline-banner is-proctor-banner";
+    if (kind === "strike2") els.proctorAlertBanner.classList.add("is-strike-2");
+    else if (kind === "strike3") els.proctorAlertBanner.classList.add("is-strike-3");
+    else if (kind === "absent") els.proctorAlertBanner.classList.add("is-absent");
+    else if (kind === "ok") els.proctorAlertBanner.classList.add("is-ok");
+
+    // Strictly textContent — never innerHTML on daemon-supplied window titles/reasons!
+    els.proctorAlertTitle.textContent = String(titleText || "AI Proctor");
+    els.proctorAlertDetail.textContent = String(detailText || "");
+    proctorLastAllowHint = typeof options.allowHint === "string" ? options.allowHint.slice(0, 80) : "";
+
+    if (els.btnProctorAllow) els.btnProctorAllow.hidden = !options.showAllow;
+    if (els.btnProctorPause) els.btnProctorPause.hidden = !options.showPause;
+    els.proctorAlertBanner.hidden = false;
+  }
+
+  function hideProctorBanner() {
+    if (els.proctorAlertBanner) els.proctorAlertBanner.hidden = true;
+    proctorLastAllowHint = "";
+  }
+
+  async function proctorFetchJson(path, method = "GET", body = null, timeoutMs = 2500) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const opts = {
+        method,
+        credentials: "omit",
+        cache: "no-store",
+        signal: controller.signal,
+      };
+      if (body !== null) {
+        opts.headers = { "Content-Type": "application/json" };
+        opts.body = JSON.stringify(body);
+      }
+      const res = await fetch(`${PROCTOR_BASE_URL}${path}`, opts);
+      if (!res.ok) return null;
+      return await res.json();
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function scheduleProctorPoll(delayMs) {
+    clearTimeout(proctorPollTimer);
+    proctorPollTimer = null;
+    if (!proctorEnabled) return;
+    proctorPollTimer = setTimeout(pollProctorOnce, delayMs);
+  }
+
+  async function proctorSyncStart() {
+    if (!proctorEnabled) return;
+    const data = await proctorFetchJson("/api/proctor/start", "POST", {
+      subject: String(state.timer.subject || els.timerSubject?.value || "").slice(0, 80),
+      chapter: String(state.timer.chapter || els.timerChapter?.value || "").slice(0, 120),
+      notebookMode: Boolean(proctorNotebookMode),
+    });
+    if (data && data.ok) {
+      proctorOnline = true;
+      proctorStrikes = Number(data.strikes) || 0;
+      proctorMaxStrikes = Number(data.maxStrikes) || 3;
+      if (typeof data.seq === "number" && data.seq > proctorSeq) proctorSeq = data.seq;
+      renderProctorUI();
+      scheduleProctorPoll(PROCTOR_POLL_MS);
+    } else {
+      proctorOnline = false;
+      renderProctorUI();
+      scheduleProctorPoll(PROCTOR_OFFLINE_BACKOFF_MS);
+    }
+  }
+
+  async function proctorSyncStop() {
+    if (!proctorEnabled) return;
+    const data = await proctorFetchJson("/api/proctor/stop", "POST", {});
+    if (data && data.ok) {
+      proctorOnline = true;
+      proctorStrikes = 0;
+      renderProctorUI();
+    }
+  }
+
+  function handleProctorEvent(ev) {
+    if (!ev || typeof ev !== "object") return;
+    const type = String(ev.type || "");
+    if (type === "warn") {
+      const strike = Math.max(1, Number(ev.strike) || 1);
+      const maxS = Math.max(strike, Number(ev.maxStrikes) || 3);
+      proctorStrikes = strike;
+      proctorMaxStrikes = maxS;
+      const reason = String(ev.reason || "Distraction detected").slice(0, 140);
+      const winTitle = String(ev.windowTitle || ev.app || "").slice(0, 140);
+      const detail = winTitle ? `${reason} — ${winTitle}` : reason;
+      if (strike >= 2) {
+        playChime();
+        showProctorBanner(
+          "strike2",
+          `Warning ${strike}/${maxS} — stay locked in!`,
+          detail,
+          { showAllow: true, showPause: true, allowHint: ev.allowHint || "" }
+        );
+      } else {
+        showProctorBanner(
+          "strike1",
+          `Focus nudge (${strike}/${maxS})`,
+          detail,
+          { showAllow: true, showPause: true, allowHint: ev.allowHint || "" }
+        );
+      }
+      renderProctorUI();
+    } else if (type === "auto_pause_save") {
+      const subtractSec = Math.max(0, Number(ev.subtractSec) || 0);
+      const reason = String(ev.reason || "Distraction limit reached").slice(0, 140);
+      const winTitle = String(ev.windowTitle || ev.app || "").slice(0, 140);
+      proctorStrikes = Number(ev.maxStrikes) || 3;
+      proctorPausedForAbsence = false;
+      playChime();
+      if (state.timer.running || getElapsedTimerMs() >= 1000) {
+        saveCurrentSession({
+          fromProctor: true,
+          subtractMs: subtractSec * 1000,
+          reasonNote: reason,
+        });
+      }
+      const subTxt = subtractSec > 0 ? ` Subtracted ${subtractSec}s distracted time and saved session.` : " Session saved.";
+      showProctorBanner(
+        "strike3",
+        `Paused & saved (Strike ${proctorStrikes}/${proctorMaxStrikes})`,
+        `${reason}${winTitle ? ` — ${winTitle}` : ""}.${subTxt}`,
+        { showAllow: true, showPause: false, allowHint: ev.allowHint || "" }
+      );
+      renderProctorUI();
+    } else if (type === "auto_pause_absent") {
+      const absentSec = Math.max(0, Number(ev.absentSec) || 0);
+      if (state.timer.running && !isBreakActive()) {
+        proctorPausedForAbsence = true;
+        toggleStudyTimer(true);
+      }
+      showProctorBanner(
+        "absent",
+        "Paused — stepped away",
+        `No presence detected for ${absentSec}s. Come back to auto-resume (or turn on Notebook mode).`,
+        { showAllow: false, showPause: false }
+      );
+      renderProctorUI();
+    } else if (type === "auto_resume_present") {
+      if (proctorPausedForAbsence && !state.timer.running && !isBreakActive()) {
+        proctorPausedForAbsence = false;
+        toggleStudyTimer(true);
+        showProctorBanner("ok", "Welcome back — resumed", "Presence detected; your study timer is running again.", {
+          showAllow: false,
+          showPause: false,
+        });
+        showToast("Welcome back — timer resumed.");
+      }
+      renderProctorUI();
+    }
+  }
+
+  async function pollProctorOnce() {
+    if (!proctorEnabled) return;
+    if (!proctorOnline) {
+      const health = await proctorFetchJson("/api/proctor/health", "GET");
+      if (!health || !health.ok) {
+        proctorOnline = false;
+        renderProctorUI();
+        scheduleProctorPoll(PROCTOR_OFFLINE_BACKOFF_MS);
+        return;
+      }
+      proctorOnline = true;
+      proctorModelLabel = health.ollamaModel
+        ? String(health.ollamaModel).slice(0, 22) + (health.visionEnabled ? " · vision" : "")
+        : "Rules";
+      if (state.timer.running && !isBreakActive() && !health.monitoring) {
+        await proctorSyncStart();
+        return;
+      }
+    }
+
+    const status = await proctorFetchJson(`/api/proctor/status?since=${encodeURIComponent(String(proctorSeq))}`, "GET");
+    if (!status || !status.ok) {
+      proctorOnline = false;
+      renderProctorUI();
+      scheduleProctorPoll(PROCTOR_OFFLINE_BACKOFF_MS);
+      return;
+    }
+
+    proctorOnline = true;
+    proctorStrikes = Number(status.strikes) || 0;
+    proctorMaxStrikes = Number(status.maxStrikes) || 3;
+    if (typeof status.notebookMode === "boolean" && status.notebookMode !== proctorNotebookMode) {
+      proctorNotebookMode = status.notebookMode;
+    }
+    const events = Array.isArray(status.events) ? status.events : [];
+    for (const ev of events) {
+      if (typeof ev.seq === "number" && ev.seq > proctorSeq) {
+        proctorSeq = ev.seq;
+      }
+      handleProctorEvent(ev);
+    }
+    if (typeof status.seq === "number" && status.seq > proctorSeq) {
+      proctorSeq = status.seq;
+    }
+    renderProctorUI();
+    scheduleProctorPoll(PROCTOR_POLL_MS);
+  }
+
+  if (els.btnProctorToggle) {
+    els.btnProctorToggle.addEventListener("click", async () => {
+      proctorEnabled = !proctorEnabled;
+      try {
+        localStorage.setItem(PROCTOR_ENABLED_KEY, proctorEnabled ? "1" : "0");
+      } catch { /* ignore */ }
+      if (proctorEnabled) {
+        proctorSeq = 0;
+        proctorOnline = false;
+        renderProctorUI();
+        await pollProctorOnce();
+        if (proctorOnline && state.timer.running && !isBreakActive()) {
+          await proctorSyncStart();
+        }
+      } else {
+        clearTimeout(proctorPollTimer);
+        proctorPollTimer = null;
+        if (proctorOnline) proctorFetchJson("/api/proctor/stop", "POST", {});
+        proctorOnline = false;
+        proctorStrikes = 0;
+        proctorPausedForAbsence = false;
+        hideProctorBanner();
+        renderProctorUI();
+      }
+    });
+  }
+
+  if (els.btnProctorNotebook) {
+    els.btnProctorNotebook.addEventListener("click", async () => {
+      proctorNotebookMode = !proctorNotebookMode;
+      try {
+        localStorage.setItem(PROCTOR_NOTEBOOK_KEY, proctorNotebookMode ? "1" : "0");
+      } catch { /* ignore */ }
+      renderProctorUI();
+      if (proctorEnabled) {
+        const res = await proctorFetchJson("/api/proctor/notebook-mode", "POST", { enabled: proctorNotebookMode });
+        if (res && res.ok) {
+          proctorOnline = true;
+          showToast(proctorNotebookMode ? "Notebook mode ON — webcam released." : "Notebook mode OFF — presence check active.");
+        }
+      }
+    });
+  }
+
+  if (els.btnProctorAllow) {
+    els.btnProctorAllow.addEventListener("click", async () => {
+      const kw = proctorLastAllowHint || "";
+      const res = await proctorFetchJson("/api/proctor/allow", "POST", { keyword: kw, persistent: false });
+      if (res && res.ok) {
+        proctorStrikes = 0;
+        hideProctorBanner();
+        renderProctorUI();
+        showToast(`Allowlisted "${res.keyword || kw || "window"}" as study.`);
+      }
+    });
+  }
+
+  if (els.btnProctorPause) {
+    els.btnProctorPause.addEventListener("click", () => {
+      if (state.timer.running) toggleStudyTimer(false);
+      hideProctorBanner();
+    });
+  }
+
+  if (els.btnProctorDismiss) {
+    els.btnProctorDismiss.addEventListener("click", () => hideProctorBanner());
+  }
+
   // Init
   undoMgr = window.GateShared
     ? window.GateShared.createUndoManager({
@@ -2951,6 +3346,10 @@
   }
 
   render();
+  renderProctorUI();
+  if (proctorEnabled) {
+    pollProctorOnce();
+  }
   if (qp.get("open") === "review" && els.btnWeeklyReview) {
     els.btnWeeklyReview.click();
     if (window.history && window.history.replaceState) {

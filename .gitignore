@@ -5,6 +5,8 @@ data/
 *.sqlite*
 *.db
 cloud_config.json
+proctor_config.json
+study-proctor/.venv/
 __pycache__/
 *.pyc
 backend/target/

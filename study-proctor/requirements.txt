@@ -1,0 +1,6 @@
+# Optional runtime packages for Layer 2 (webcam presence) & Layer 3 (RAM screenshot)
+# Layer 1 (Win32 ctypes active window) & HTTP bridge use Python stdlib only!
+opencv-python-headless>=4.8
+mss>=9.0
+Pillow>=10.0
+psutil>=5.9
