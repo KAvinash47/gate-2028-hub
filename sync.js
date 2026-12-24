@@ -820,14 +820,7 @@
     return gisLoadPromise;
   }
 
-  async function requestDriveAccessToken(clientId, promptMode = "") {
-    if (!GDRIVE_CLIENT_ID_RE.test(clientId)) {
-      throw new Error("Enter a valid Google OAuth Web Client ID ending in .apps.googleusercontent.com.");
-    }
-    const ok = await loadGoogleIdentityScript();
-    if (!ok || !window.google || !window.google.accounts || !window.google.accounts.oauth2) {
-      throw new Error("Google Identity Services could not load (check network or ad-blocker).");
-    }
+  function invokeDriveTokenClient(clientId, promptMode = "") {
     return new Promise((resolve, reject) => {
       if (!gdriveTokenClient || gdriveTokenClientId !== clientId) {
         gdriveTokenClientId = clientId;
@@ -850,8 +843,13 @@
           error_callback: (err) => {
             const waiter = gdriveTokenWaiter;
             gdriveTokenWaiter = null;
-            const errMsg = (err && (err.message || err.type)) || "Google sign-in popup was closed or blocked.";
-            if (waiter) waiter.reject(new Error(String(errMsg)));
+            const rawType = err && err.type ? String(err.type) : "";
+            const rawMsg = (err && (err.message || err.type)) || "Google sign-in popup was closed or blocked.";
+            const isPopupBlocked = /popup_failed_to_open|failed to open popup/i.test(`${rawType} ${rawMsg}`);
+            const friendly = isPopupBlocked
+              ? "Popup was blocked by your browser — allow popups for this site (address bar icon) and click Connect Google Drive again."
+              : String(rawMsg);
+            if (waiter) waiter.reject(new Error(friendly));
           },
         });
       }
@@ -860,11 +858,34 @@
       }
       gdriveTokenWaiter = { resolve, reject };
       try {
+        // Call synchronously inside click handler so Chrome preserves user gesture activation
         gdriveTokenClient.requestAccessToken(promptMode ? { prompt: promptMode } : {});
       } catch (err) {
         gdriveTokenWaiter = null;
         reject(err instanceof Error ? err : new Error("Could not open Google Drive authorization."));
       }
+    });
+  }
+
+  function requestDriveAccessToken(clientId, promptMode = "") {
+    if (!GDRIVE_CLIENT_ID_RE.test(clientId)) {
+      return Promise.reject(new Error("Enter a valid Google OAuth Web Client ID ending in .apps.googleusercontent.com."));
+    }
+    // Fast synchronous path preserves user click gesture (prevents Chrome popup blocker)
+    if (window.google && window.google.accounts && window.google.accounts.oauth2) {
+      return invokeDriveTokenClient(clientId, promptMode);
+    }
+    return loadGoogleIdentityScript().then((ok) => {
+      if (!ok || !window.google || !window.google.accounts || !window.google.accounts.oauth2) {
+        throw new Error("Google Identity Services could not load (check network or ad-blocker).");
+      }
+      return invokeDriveTokenClient(clientId, promptMode).catch((err) => {
+        const msg = err && err.message ? err.message : "";
+        if (/popup/i.test(msg)) {
+          throw new Error("Google sign-in finished loading — click Connect Google Drive once more.");
+        }
+        throw err;
+      });
     });
   }
 
@@ -3275,6 +3296,7 @@
       renderGoogleSection();
       renderPushSection();
       if (!dialog.open) dialog.showModal();
+      loadGoogleIdentityScript();
       refreshModalRemoteState();
     };
 
