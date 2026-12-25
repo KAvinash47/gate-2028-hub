@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -28,6 +29,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
 /**
@@ -41,6 +43,8 @@ public class GdriveOAuthService {
     private static final Logger log = LoggerFactory.getLogger(GdriveOAuthService.class);
 
     public static final String DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
+    public static final String OAUTH_BIND_COOKIE_NAME = "gate_gdrive_oauth";
+    public static final long STATE_TTL_SECONDS = 600L; // 10 minutes
 
     private static final String GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
     private static final String GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -51,16 +55,23 @@ public class GdriveOAuthService {
     private static final int MIN_SECRET_BYTES = 16;
     private static final int GCM_IV_BYTES = 12;
     private static final int GCM_TAG_BITS = 128;
-    private static final long STATE_TTL_SECONDS = 600L; // 10 minutes
+    private static final int BIND_SECRET_BYTES = 32;
+    private static final int PKCE_VERIFIER_BYTES = 32;
     private static final int MAX_STATE_LENGTH = 2048;
     private static final int MAX_CODE_LENGTH = 2048;
+    private static final int MAX_BIND_COOKIE_LENGTH = 256;
+    private static final int MAX_CONSUMED_NONCES = 4096;
     private static final Pattern SAFE_OWNER_RE = Pattern.compile("^[A-Za-z0-9:_-]{1,128}$");
     private static final Pattern SAFE_REASON_RE = Pattern.compile("^[a-z0-9_]{1,40}$");
+    private static final Pattern SAFE_NONCE_RE = Pattern.compile("^[A-Za-z0-9_-]{16,128}$");
+    private static final Pattern SAFE_B64URL_32_RE = Pattern.compile("^[A-Za-z0-9_-]{43}$");
 
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
     private final SecureRandom secureRandom = new SecureRandom();
+    private final ConcurrentHashMap<String, Long> consumedNonces = new ConcurrentHashMap<>();
+    private final Object nonceLock = new Object();
 
     @Value("${app.gdrive.client-id:}")
     private String clientId;
@@ -85,12 +96,17 @@ public class GdriveOAuthService {
     private List<String> allowedOrigins = List.of();
     private boolean validCallbackUrl = false;
 
+    @Autowired
     public GdriveOAuthService(JdbcTemplate jdbcTemplate, ObjectMapper objectMapper) {
+        this(jdbcTemplate, objectMapper, HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(10))
+                .build());
+    }
+
+    GdriveOAuthService(JdbcTemplate jdbcTemplate, ObjectMapper objectMapper, HttpClient httpClient) {
         this.jdbcTemplate = jdbcTemplate;
         this.objectMapper = objectMapper;
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(10))
-                .build();
+        this.httpClient = httpClient;
     }
 
     @PostConstruct
@@ -172,7 +188,7 @@ public class GdriveOAuthService {
         return getDefaultReturnOrigin();
     }
 
-    public String buildAuthUrl(String ownerId, String rawReturnTo) {
+    public AuthInitiation buildAuthUrl(String ownerId, String rawReturnTo) {
         if (!isEnabled()) {
             throw new IllegalStateException("Permanent Google Drive sync is not configured");
         }
@@ -180,9 +196,27 @@ public class GdriveOAuthService {
             throw new IllegalArgumentException("Invalid owner identifier");
         }
         String returnOrigin = resolveSafeReturnOrigin(rawReturnTo);
-        String state = signState(ownerId, returnOrigin);
+        Base64.Encoder enc = Base64.getUrlEncoder().withoutPadding();
 
-        return GOOGLE_AUTH_URL
+        byte[] bindBytes = new byte[BIND_SECRET_BYTES];
+        secureRandom.nextBytes(bindBytes);
+        String bindSecret = enc.encodeToString(bindBytes);
+
+        byte[] verifierBytes = new byte[PKCE_VERIFIER_BYTES];
+        secureRandom.nextBytes(verifierBytes);
+        String codeVerifier = enc.encodeToString(verifierBytes);
+
+        String bindHash;
+        String codeChallenge;
+        try {
+            bindHash = sha256B64Url(bindSecret);
+            codeChallenge = sha256B64Url(codeVerifier);
+        } catch (Exception e) {
+            throw new IllegalStateException("Could not compute OAuth binding hashes", e);
+        }
+
+        String state = signState(ownerId, returnOrigin, bindHash);
+        String url = GOOGLE_AUTH_URL
                 + "?client_id=" + urlEncode(clientId.trim())
                 + "&redirect_uri=" + urlEncode(callbackUrl.trim())
                 + "&response_type=code"
@@ -190,15 +224,19 @@ public class GdriveOAuthService {
                 + "&access_type=offline"
                 + "&prompt=consent"
                 + "&include_granted_scopes=true"
+                + "&code_challenge=" + urlEncode(codeChallenge)
+                + "&code_challenge_method=S256"
                 + "&state=" + urlEncode(state);
+
+        return new AuthInitiation(url, bindSecret + "." + codeVerifier, STATE_TTL_SECONDS);
     }
 
-    public CallbackResult handleCallback(String code, String state, String googleError) {
+    public CallbackResult handleCallback(String code, String state, String googleError, String bindCookieValue) {
         if (!isEnabled()) {
             return CallbackResult.error(getDefaultReturnOrigin(), "not_configured");
         }
 
-        StatePayload verifiedState = verifyState(state);
+        StatePayload verifiedState = verifyAndConsumeState(state, bindCookieValue);
         if (verifiedState == null) {
             return CallbackResult.error(getDefaultReturnOrigin(), "invalid_state");
         }
@@ -217,6 +255,7 @@ public class GdriveOAuthService {
                     + "&client_id=" + urlEncode(clientId.trim())
                     + "&client_secret=" + urlEncode(clientSecret.trim())
                     + "&redirect_uri=" + urlEncode(callbackUrl.trim())
+                    + "&code_verifier=" + urlEncode(verifiedState.codeVerifier())
                     + "&grant_type=authorization_code";
 
             HttpRequest req = HttpRequest.newBuilder()
@@ -405,7 +444,7 @@ public class GdriveOAuthService {
         jdbcTemplate.update("DELETE FROM gdrive_tokens WHERE owner_id = ?", ownerId);
     }
 
-    private String signState(String ownerId, String returnOrigin) {
+    private String signState(String ownerId, String returnOrigin, String bindHash) {
         try {
             byte[] nonceBytes = new byte[16];
             secureRandom.nextBytes(nonceBytes);
@@ -415,6 +454,7 @@ public class GdriveOAuthService {
             node.put("ownerId", ownerId);
             node.put("returnTo", returnOrigin);
             node.put("nonce", enc.encodeToString(nonceBytes));
+            node.put("bindHash", bindHash);
             node.put("exp", Instant.now().getEpochSecond() + STATE_TTL_SECONDS);
 
             String payloadB64 = enc.encodeToString(objectMapper.writeValueAsBytes(node));
@@ -425,11 +465,15 @@ public class GdriveOAuthService {
         }
     }
 
-    private StatePayload verifyState(String state) {
+    private StatePayload verifyAndConsumeState(String state, String bindCookieValue) {
+        BindCookie parsedCookie = parseBindCookie(bindCookieValue);
+        if (parsedCookie == null) {
+            return null;
+        }
         if (state == null || state.isBlank() || state.length() > MAX_STATE_LENGTH) {
             return null;
         }
-        String[] parts = state.trim().split("\\.");
+        String[] parts = state.trim().split("\\.", -1);
         if (parts.length != 2) {
             return null;
         }
@@ -454,13 +498,64 @@ public class GdriveOAuthService {
                 return null;
             }
             String nonce = node.path("nonce").asText("");
-            if (nonce.length() < 16) {
+            if (!SAFE_NONCE_RE.matcher(nonce).matches()) {
                 return null;
             }
-            return new StatePayload(ownerId, returnTo);
+            String bindHash = node.path("bindHash").asText("");
+            if (!SAFE_B64URL_32_RE.matcher(bindHash).matches()) {
+                return null;
+            }
+            byte[] expectedBindHash = sha256(parsedCookie.bindSecret().getBytes(StandardCharsets.US_ASCII));
+            byte[] providedBindHash = Base64.getUrlDecoder().decode(bindHash);
+            if (!MessageDigest.isEqual(expectedBindHash, providedBindHash)) {
+                return null;
+            }
+            // Consume nonce only after signature, expiry, and browser-binding cookie all verify,
+            // preventing unauthenticated callers from burning a victim's in-flight state nonce.
+            if (!consumeNonce(nonce, expSec, nowSec)) {
+                return null;
+            }
+            return new StatePayload(ownerId, returnTo, parsedCookie.codeVerifier());
         } catch (Exception e) {
             return null;
         }
+    }
+
+    private BindCookie parseBindCookie(String raw) {
+        if (raw == null || raw.isBlank() || raw.length() > MAX_BIND_COOKIE_LENGTH) {
+            return null;
+        }
+        String[] parts = raw.trim().split("\\.", -1);
+        if (parts.length != 2) {
+            return null;
+        }
+        if (!SAFE_B64URL_32_RE.matcher(parts[0]).matches()
+                || !SAFE_B64URL_32_RE.matcher(parts[1]).matches()) {
+            return null;
+        }
+        return new BindCookie(parts[0], parts[1]);
+    }
+
+    private boolean consumeNonce(String nonce, long expSec, long nowSec) {
+        synchronized (nonceLock) {
+            if (consumedNonces.size() > 256 || consumedNonces.size() >= MAX_CONSUMED_NONCES) {
+                consumedNonces.entrySet().removeIf(entry -> entry.getValue() <= nowSec);
+            }
+            if (consumedNonces.size() >= MAX_CONSUMED_NONCES) {
+                log.warn("OAuth state nonce cache full ({}); rejecting callback.", MAX_CONSUMED_NONCES);
+                return false;
+            }
+            return consumedNonces.putIfAbsent(nonce, expSec) == null;
+        }
+    }
+
+    private static byte[] sha256(byte[] data) throws Exception {
+        return MessageDigest.getInstance("SHA-256").digest(data);
+    }
+
+    private static String sha256B64Url(String asciiValue) throws Exception {
+        byte[] digest = sha256(asciiValue.getBytes(StandardCharsets.US_ASCII));
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
     }
 
     private EncryptedSecret encrypt(String plaintext, String ownerId) throws Exception {
@@ -568,7 +663,13 @@ public class GdriveOAuthService {
     private record StoredTokenRow(String encRefresh, String encIv, String tokenScope) {
     }
 
-    private record StatePayload(String ownerId, String returnOrigin) {
+    private record BindCookie(String bindSecret, String codeVerifier) {
+    }
+
+    private record StatePayload(String ownerId, String returnOrigin, String codeVerifier) {
+    }
+
+    public record AuthInitiation(String url, String bindCookieValue, long ttlSeconds) {
     }
 
     public record TokenStatus(boolean linked, long updatedAtMs) {
