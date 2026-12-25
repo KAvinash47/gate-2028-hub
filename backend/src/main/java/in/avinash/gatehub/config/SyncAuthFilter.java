@@ -44,6 +44,7 @@ public class SyncAuthFilter extends OncePerRequestFilter {
 
     private final ConcurrentHashMap<String, WindowCounter> apiCounters = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, WindowCounter> authFailCounters = new ConcurrentHashMap<>();
+    private final Object evictionLock = new Object();
     private final GoogleAuthService googleAuthService;
 
     @Value("${app.sync.access-key:}")
@@ -75,7 +76,7 @@ public class SyncAuthFilter extends OncePerRequestFilter {
     }
 
     public void recordAuthFailure(HttpServletRequest req) {
-        recordEvent(authFailCounters, extractClientIp(req), System.currentTimeMillis(), AUTH_FAIL_WINDOW_MS);
+        recordEvent(authFailCounters, extractClientIp(req), System.currentTimeMillis(), AUTH_FAIL_WINDOW_MS, AUTH_MAX_FAILURES);
     }
 
     @Override
@@ -145,7 +146,7 @@ public class SyncAuthFilter extends OncePerRequestFilter {
                 chain.doFilter(req, res);
                 return;
             }
-            recordEvent(authFailCounters, clientIp, now, AUTH_FAIL_WINDOW_MS);
+            recordEvent(authFailCounters, clientIp, now, AUTH_FAIL_WINDOW_MS, AUTH_MAX_FAILURES);
             writeJsonError(res, HttpServletResponse.SC_UNAUTHORIZED, "Invalid or missing sync credentials");
             return;
         }
@@ -157,7 +158,7 @@ public class SyncAuthFilter extends OncePerRequestFilter {
 
         // Only count as auth failure if caller attempted a credential header/cookie
         if (sessionToken != null || req.getHeader("Authorization") != null) {
-            recordEvent(authFailCounters, clientIp, now, AUTH_FAIL_WINDOW_MS);
+            recordEvent(authFailCounters, clientIp, now, AUTH_FAIL_WINDOW_MS, AUTH_MAX_FAILURES);
         }
         writeJsonError(res, HttpServletResponse.SC_UNAUTHORIZED, "Authentication required");
     }
@@ -210,21 +211,18 @@ public class SyncAuthFilter extends OncePerRequestFilter {
     }
 
     private String extractClientIp(HttpServletRequest req) {
-        String forwarded = req.getHeader("X-Forwarded-For");
-        if (forwarded != null && !forwarded.isBlank()) {
-            int comma = forwarded.indexOf(',');
-            String first = (comma >= 0 ? forwarded.substring(0, comma) : forwarded).trim();
-            if (!first.isEmpty() && first.length() <= 64) {
-                return first;
-            }
-        }
+        // Rely on req.getRemoteAddr(), which Spring Boot's server.forward-headers-strategy=framework
+        // resolves safely from trusted proxies. Never trust raw client-supplied X-Forwarded-For.
         String remote = req.getRemoteAddr();
-        return (remote != null && !remote.isBlank()) ? remote : "unknown";
+        if (remote == null || remote.isBlank()) {
+            return "unknown";
+        }
+        String trimmed = remote.trim();
+        return trimmed.length() <= 128 ? trimmed : trimmed.substring(0, 128);
     }
 
     private boolean allowRequest(ConcurrentHashMap<String, WindowCounter> map, String ip, long now, long windowMs, int max) {
-        evictIfNeeded(map, now, windowMs);
-        int count = recordEvent(map, ip, now, windowMs);
+        int count = recordEvent(map, ip, now, windowMs, max);
         return count <= max;
     }
 
@@ -240,10 +238,9 @@ public class SyncAuthFilter extends OncePerRequestFilter {
         }
     }
 
-    private int recordEvent(ConcurrentHashMap<String, WindowCounter> map, String ip, long now, long windowMs) {
-        evictIfNeeded(map, now, windowMs);
-        WindowCounter counter = map.compute(ip, (k, existing) -> {
-            if (existing == null) return new WindowCounter(now, 1);
+    private int recordEvent(ConcurrentHashMap<String, WindowCounter> map, String ip, long now, long windowMs, int max) {
+        WindowCounter existing = map.get(ip);
+        if (existing != null) {
             synchronized (existing) {
                 if (now - existing.windowStartMs >= windowMs) {
                     existing.windowStartMs = now;
@@ -251,7 +248,23 @@ public class SyncAuthFilter extends OncePerRequestFilter {
                 } else {
                     existing.count++;
                 }
-                return existing;
+                return existing.count;
+            }
+        }
+        if (map.size() >= MAX_TRACKED_IPS && !evictIfNeeded(map, now, windowMs, max)) {
+            // All tracked slots are actively blocked/rate-limited; preserve them without unbounded growth.
+            return max + 1;
+        }
+        WindowCounter counter = map.compute(ip, (k, cur) -> {
+            if (cur == null) return new WindowCounter(now, 1);
+            synchronized (cur) {
+                if (now - cur.windowStartMs >= windowMs) {
+                    cur.windowStartMs = now;
+                    cur.count = 1;
+                } else {
+                    cur.count++;
+                }
+                return cur;
             }
         });
         synchronized (counter) {
@@ -259,16 +272,45 @@ public class SyncAuthFilter extends OncePerRequestFilter {
         }
     }
 
-    private void evictIfNeeded(ConcurrentHashMap<String, WindowCounter> map, long now, long windowMs) {
-        if (map.size() < MAX_TRACKED_IPS) return;
-        map.entrySet().removeIf(entry -> {
-            WindowCounter c = entry.getValue();
-            synchronized (c) {
-                return now - c.windowStartMs >= windowMs;
+    private boolean evictIfNeeded(ConcurrentHashMap<String, WindowCounter> map, long now, long windowMs, int max) {
+        synchronized (evictionLock) {
+            if (map.size() < MAX_TRACKED_IPS) return true;
+            // 1. Remove all expired windows first.
+            map.entrySet().removeIf(entry -> {
+                WindowCounter c = entry.getValue();
+                synchronized (c) {
+                    return now - c.windowStartMs >= windowMs;
+                }
+            });
+            if (map.size() < MAX_TRACKED_IPS) return true;
+            // 2. Never wipe active lockouts/rate-limit blocks; evict only the lowest-count,
+            // oldest non-blocked entry so active blocks remain enforced.
+            String victimKey = null;
+            WindowCounter victimCounter = null;
+            int minCount = Integer.MAX_VALUE;
+            long oldestStart = Long.MAX_VALUE;
+            for (var entry : map.entrySet()) {
+                WindowCounter c = entry.getValue();
+                int count;
+                long start;
+                synchronized (c) {
+                    count = c.count;
+                    start = c.windowStartMs;
+                }
+                if (count >= max) {
+                    continue;
+                }
+                if (count < minCount || (count == minCount && start < oldestStart)) {
+                    minCount = count;
+                    oldestStart = start;
+                    victimKey = entry.getKey();
+                    victimCounter = c;
+                }
             }
-        });
-        if (map.size() >= MAX_TRACKED_IPS) {
-            map.clear();
+            if (victimKey != null) {
+                map.remove(victimKey, victimCounter);
+            }
+            return map.size() < MAX_TRACKED_IPS;
         }
     }
 
