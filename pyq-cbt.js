@@ -1742,4 +1742,15 @@
     },
     isSessionOpen: () => Boolean(session),
   };
+
+  // Auto-init directly when mocks.html renders PYQ Machine as its sole view
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => {
+      const mount = document.getElementById("pyq-view");
+      if (mount && !mount.hidden) init(mount);
+    });
+  } else {
+    const mount = document.getElementById("pyq-view");
+    if (mount && !mount.hidden) init(mount);
+  }
 })();

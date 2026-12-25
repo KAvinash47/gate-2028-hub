@@ -37,9 +37,9 @@
       "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192" }]
     },
     {
-      "name": "Add Mock FLT",
-      "short_name": "Add Mock",
-      "url": "./mocks.html?action=new",
+      "name": "PYQ Machine",
+      "short_name": "PYQs",
+      "url": "./mocks.html",
       "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192" }]
     },
     {
