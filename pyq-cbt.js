@@ -791,6 +791,7 @@
       responses,
       confidence,
       checked,
+      statRecorded: {},
       marked,
       visited,
       qTimers,
@@ -847,6 +848,10 @@
     const restoredVisited = draft.visited && typeof draft.visited === "object" ? { ...draft.visited } : {};
     if (sheet.questions[resumeIdx]) restoredVisited[sheet.questions[resumeIdx].id] = true;
 
+    const restoredChecked = draft.checked && typeof draft.checked === "object" ? { ...draft.checked } : {};
+    const restoredStatRecorded = draft.statRecorded && typeof draft.statRecorded === "object"
+      ? { ...draft.statRecorded }
+      : (mode === "practice" ? { ...restoredChecked } : {});
     session = {
       attemptId: draft.attemptId || `att-${now}`,
       sheet,
@@ -859,7 +864,8 @@
       endAtMs,
       responses: { ...restoredResponses },
       confidence: draft.confidence && typeof draft.confidence === "object" ? { ...draft.confidence } : {},
-      checked: draft.checked && typeof draft.checked === "object" ? { ...draft.checked } : {},
+      checked: restoredChecked,
+      statRecorded: restoredStatRecorded,
       marked: draft.marked && typeof draft.marked === "object" ? { ...draft.marked } : {},
       visited: restoredVisited,
       qTimers: { ...restoredTimers },
@@ -917,6 +923,7 @@
       responses: session.responses,
       confidence: session.confidence,
       checked: session.checked,
+      statRecorded: session.statRecorded,
       marked: session.marked,
       visited: session.visited,
       perQSec: session.qTimers,
@@ -1153,12 +1160,45 @@
     };
   }
 
+  function syncQuestionStatMeta(q, res, conf) {
+    const prev = state.questionStats[q.id];
+    if (!prev) {
+      saveQuestionStatImmediate(q, res, (session && session.qTimers[q.id]) || 0, conf);
+      return;
+    }
+    const now = Date.now();
+    const userTrap = session && typeof session.trapNotes[q.id] === "string" ? session.trapNotes[q.id] : prev.trapNote;
+    const userTag = session && session.mistakeTags[q.id] ? session.mistakeTags[q.id] : prev.mistakeTag;
+    const userFlag = session ? Boolean(session.flagged[q.id]) : prev.flagged;
+    const nextConf = conf || prev.lastConfidence || null;
+    const nextLucky = prev.lastStatus === "correct" && nextConf === "guess";
+    state.questionStats[q.id] = {
+      ...prev,
+      lastConfidence: nextConf,
+      luckyGuess: nextLucky,
+      mistakeTag: userTag || null,
+      trapNote: userTrap || "",
+      flagged: userFlag,
+      updatedAtMs: now,
+      deleted: false,
+    };
+  }
+
   function submitCurrentSession(autoSubmitted) {
     if (!session || session.submitted) return;
+    flushElapsedIntoTimers();
     stopTickLoop();
     session.submitted = true;
     const now = Date.now();
-    const durationSec = Math.max(1, Math.round((now - session.startedAtMs) / 1000));
+    let timerTotalSec = 0;
+    if (session.qTimers && typeof session.qTimers === "object") {
+      for (const val of Object.values(session.qTimers)) {
+        const n = Number(val);
+        if (Number.isFinite(n) && n > 0) timerTotalSec += n;
+      }
+    }
+    const wallSec = Math.max(1, Math.round((now - session.startedAtMs) / 1000));
+    const durationSec = Math.min(86400, Math.max(1, timerTotalSec > 0 ? Math.round(timerTotalSec) : wallSec));
     const score = Store.scoreAttempt(
       session.sheet.questions,
       session.responses,
@@ -1167,9 +1207,20 @@
     );
 
     const syllabusMistakes = [];
+    const recordedMap = session.statRecorded && typeof session.statRecorded === "object"
+      ? session.statRecorded
+      : (session.statRecorded = {});
     for (const item of score.perQuestion) {
+      const alreadyRecorded = Boolean(
+        recordedMap[item.q.id] || (session.mode === "practice" && session.checked[item.q.id])
+      );
       session.checked[item.q.id] = true;
-      saveQuestionStatImmediate(item.q, item, item.sec, item.conf);
+      if (alreadyRecorded) {
+        syncQuestionStatMeta(item.q, item, item.conf);
+      } else {
+        saveQuestionStatImmediate(item.q, item, item.sec, item.conf);
+        recordedMap[item.q.id] = true;
+      }
       if (item.status === "wrong" || item.isLucky || item.isSlow) {
         syllabusMistakes.push({
           subjectId: item.q.subjectId || session.sheet.subjectId || "general",
@@ -1819,7 +1870,15 @@
     if (!session || session.mode !== "practice") return;
     session.checked[q.id] = true;
     const res = Store.scoreQuestion(q, session.responses[q.id]);
-    saveQuestionStatImmediate(q, res, session.qTimers[q.id] || 0, session.confidence[q.id] || null);
+    const recordedMap = session.statRecorded && typeof session.statRecorded === "object"
+      ? session.statRecorded
+      : (session.statRecorded = {});
+    if (recordedMap[q.id]) {
+      syncQuestionStatMeta(q, res, session.confidence[q.id] || null);
+    } else {
+      saveQuestionStatImmediate(q, res, session.qTimers[q.id] || 0, session.confidence[q.id] || null);
+      recordedMap[q.id] = true;
+    }
     persistState();
     flushDraftNow();
     renderCbt();

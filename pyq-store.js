@@ -685,6 +685,7 @@
       responses: answers,
       confidence: cloneCleanMap(raw.confidence),
       checked: cloneCleanMap(raw.checked),
+      statRecorded: cloneCleanMap(raw.statRecorded),
       marked: cloneCleanMap(raw.marked),
       visited: cloneCleanMap(raw.visited),
       perQSec,
@@ -932,7 +933,8 @@
   }
 
   function logAttemptToTracker(sheetTitle, subjectId, durationSec, attemptId, mode) {
-    if (!hasStorage() || durationSec < 30) return { ok: false, reason: "short" };
+    const safeDur = Math.min(57600, Math.max(0, Math.round(Number(durationSec) || 0)));
+    if (!hasStorage() || safeDur < 30) return { ok: false, reason: "short" };
     const tr = readJsonSafe(TRACKER_KEY, TRACKER_BACKUP_KEY);
     if (!tr || !tr.logs || typeof tr.logs !== "object") return { ok: false, reason: "no_tracker" };
     const tk = todayKey();
@@ -944,7 +946,7 @@
     if (tr.logs[tk].sessions.some((s) => s && s.id === sessionId)) {
       return { ok: true, duplicate: true };
     }
-    const hrs = Math.max(0.01, Math.round((durationSec / 3600) * 100) / 100);
+    const hrs = Math.max(0.01, Math.round((safeDur / 3600) * 100) / 100);
     const subLabel = SUBJECT_LABELS[subjectId] || "Revision & Mock";
     tr.logs[tk].sessions.push({
       id: sessionId,
@@ -952,14 +954,14 @@
       subject: subLabel,
       chapter: "",
       intent: cleanText(`PYQ: ${sheetTitle}`, 80),
-      note: cleanText(`PYQ Machine (${mode}) — ${Math.round(durationSec / 60)} min`, 180),
+      note: cleanText(`PYQ Machine (${mode}) — ${Math.round(safeDur / 60)} min`, 180),
       brainDump: "",
       distractions: 0,
       mode: "flow",
       source: mode === "exam" ? "timer" : "manual",
       ts: Date.now(),
       report: {
-        phaseTotalsSec: { pyq: Math.min(57600, Math.round(durationSec)) },
+        phaseTotalsSec: { pyq: safeDur },
       },
     });
     try {
