@@ -41,11 +41,15 @@ _DATA_URI_RE = re.compile(r"data:image/[^;\s]+;base64,\S+", re.IGNORECASE)
 _AUTH_HEADER_RE = re.compile(r"(?i)\b(authorization)(\s*[:=]\s*)(bearer|basic|digest)\s+[^\r\n]+")
 _COOKIE_HEADER_RE = re.compile(r"(?i)\b((?:set-)?cookie)(\s*[:=]\s*)[^\r\n;]+")
 _SECRET_KV_RE = re.compile(
-    r"(?i)\b(authorization|bearer|x-sync-key|x-api-key|x-auth-token|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|token)\b"
+    r"(?i)\b(authorization|bearer|x-sync-key|x-api-key|x-auth-token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret|password|token)\b"
     r"(\s*[:=]\s*|\s+)([^\s,;\"']{6,})"
 )
+_OAUTH_CODE_PARAM_RE = re.compile(r"(?i)(?<=[?&])(code=)[^&\s]{8,}")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
 _BEARER_RE = re.compile(r"(?i)\b(Bearer|Basic|Digest)\s+[A-Za-z0-9._~+/=-]{8,}")
-_API_PREFIX_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{10,}|ya29\.[A-Za-z0-9._-]+|gh[po]_[A-Za-z0-9]{16,})")
+_API_PREFIX_RE = re.compile(
+    r"(?:\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{10,}|ya29\.[A-Za-z0-9._-]+|gh[po]_[A-Za-z0-9]{16,}|GOCSPX-[A-Za-z0-9_-]{12,})|(?<![A-Za-z0-9/])4/[A-Za-z0-9_-]{12,})"
+)
 _BASE64_BLOB_RE = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{40,}={0,2}(?![A-Za-z0-9+/_-])")
 
 _ANSI_RESET = "\x1b[0m"
@@ -134,7 +138,9 @@ def sanitize_log_message(raw: Any, max_len: int = MAX_MESSAGE_LEN) -> str:
     s = _COOKIE_HEADER_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", s)
     s = _AUTH_HEADER_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)} [redacted]", s)
     s = _BEARER_RE.sub(lambda m: f"{m.group(1)} [redacted]", s)
+    s = _OAUTH_CODE_PARAM_RE.sub(lambda m: f"{m.group(1)}[redacted]", s)
     s = _SECRET_KV_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", s)
+    s = _JWT_RE.sub("[redacted]", s)
     s = _API_PREFIX_RE.sub("[redacted]", s)
     s = _BASE64_BLOB_RE.sub("[redacted]", s)
     s = _WS_RE.sub(" ", s).strip()

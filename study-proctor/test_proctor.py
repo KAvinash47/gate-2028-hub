@@ -2180,5 +2180,73 @@ class PausePersistenceRegressionTests(unittest.TestCase):
                 httpd2.server_close()
 
 
+class Bug06SecurityTests(unittest.TestCase):
+    def test_activity_log_redacts_jwt_oauth_codes_and_client_secrets_without_false_positives(self) -> None:
+        from proctor.activity_log import sanitize_log_message
+
+        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456"
+        oauth_code = "4/0AeaYSHDummyCode123456789"
+        cs_val = "GOCSPX-DummySecretValue123456"
+
+        r_jwt = sanitize_log_message(f"tab: {jwt}")
+        self.assertNotIn("eyJhbGciOiJIUzI1NiJ9", r_jwt)
+        self.assertNotIn("abc123def456", r_jwt)
+        self.assertIn("[redacted]", r_jwt)
+
+        r_url = sanitize_log_message(f"http://localhost/callback?code={oauth_code}&state=abc")
+        self.assertNotIn(oauth_code, r_url)
+        self.assertIn("code=[redacted]", r_url)
+
+        r_qcode = sanitize_log_message("https://example.com/auth?foo=1&code=plainoauthcode99&next=home")
+        self.assertNotIn("plainoauthcode99", r_qcode)
+        self.assertIn("code=[redacted]", r_qcode)
+
+        r_cs = sanitize_log_message(f"client_secret={cs_val}")
+        self.assertNotIn(cs_val, r_cs)
+        self.assertIn("client_secret=[redacted]", r_cs)
+
+        r_bare_cs = sanitize_log_message(f"opened note {cs_val}")
+        self.assertNotIn(cs_val, r_bare_cs)
+
+        # Avoid over-redacting normal programming titles or date URLs
+        self.assertEqual(sanitize_log_message("C pointers code = 1 tutorial"), "C pointers code = 1 tutorial")
+        date_url = "https://example.com/2026/04/12345678901234"
+        self.assertEqual(sanitize_log_message(date_url), date_url)
+
+    def test_draft_store_rejects_future_saved_at_and_ntfs_junctions(self) -> None:
+        from proctor.draft_store import (
+            DRAFT_TTL_MS,
+            MAX_FUTURE_SKEW_MS,
+            DraftStore,
+            validate_draft_payload,
+            validate_log_snapshot,
+        )
+
+        now_ms = 1_766_600_000_000
+        # Far-future and just-beyond-skew timestamps MUST be rejected
+        for bad_ts in (now_ms + MAX_FUTURE_SKEW_MS + 1, 9_999_999_999_999, now_ms - DRAFT_TTL_MS - 1, 0):
+            self.assertIsNone(
+                validate_draft_payload({"sessionId": "s1", "savedAtMs": bad_ts, "state": "paused"}, now_ms=now_ms)
+            )
+            self.assertIsNone(
+                validate_log_snapshot({"sessionId": "s1", "savedAtMs": bad_ts, "entries": []}, now_ms=now_ms)
+            )
+        # Modest clock skew within 5-minute tolerance MUST still be accepted
+        self.assertIsNotNone(
+            validate_draft_payload({"sessionId": "s1", "savedAtMs": now_ms + 60_000, "state": "paused"}, now_ms=now_ms)
+        )
+        self.assertIsNotNone(
+            validate_log_snapshot({"sessionId": "s1", "savedAtMs": now_ms + 60_000, "entries": []}, now_ms=now_ms)
+        )
+
+        # Windows NTFS junction defense (simulated cross-platform via os.path.isjunction)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = DraftStore(runtime_dir=Path(tmp) / "rt", now_ms_fn=lambda: now_ms)
+            with patch("proctor.draft_store.os.path.isjunction", return_value=True, create=True):
+                self.assertTrue(DraftStore._is_link_or_junction(store.runtime_dir))
+                self.assertIsNone(store.save_active_draft({"sessionId": "s1", "savedAtMs": now_ms, "state": "paused"}))
+                self.assertIsNone(store.load_active_draft("s1"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

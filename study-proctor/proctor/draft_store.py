@@ -24,6 +24,7 @@ MAX_DRAFT_BYTES = 8192
 MAX_LAST_LOG_BYTES = 65536
 MAX_LOG_ENTRIES = 250
 DRAFT_TTL_MS = 86_400_000  # 24 hours
+MAX_FUTURE_SKEW_MS = 300_000  # 5 minutes future clock-skew tolerance
 MAX_PHASE_SEC = 57600
 MAX_DRAFT_TITLES = 14
 MAX_DRAFT_TITLE_LEN = 100
@@ -108,7 +109,7 @@ def validate_draft_payload(raw: Any, now_ms: int | None = None) -> dict[str, Any
 
     cur_ms = int(now_ms if now_ms is not None else time.time() * 1000)
     saved_ms = _safe_finite_int(raw.get("savedAtMs"), lo=0, hi=9_999_999_999_999)
-    if saved_ms <= 0 or (cur_ms - saved_ms) > DRAFT_TTL_MS:
+    if saved_ms <= 0 or (cur_ms - saved_ms) > DRAFT_TTL_MS or saved_ms > (cur_ms + MAX_FUTURE_SKEW_MS):
         return None
 
     raw_state = str(raw.get("state", "paused") or "paused").strip().lower()
@@ -263,7 +264,7 @@ def validate_log_snapshot(raw: Any, now_ms: int | None = None) -> dict[str, Any]
 
     cur_ms = int(now_ms if now_ms is not None else time.time() * 1000)
     saved_ms = _safe_finite_int(raw.get("savedAtMs"), lo=0, hi=9_999_999_999_999)
-    if saved_ms <= 0 or (cur_ms - saved_ms) > DRAFT_TTL_MS:
+    if saved_ms <= 0 or (cur_ms - saved_ms) > DRAFT_TTL_MS or saved_ms > (cur_ms + MAX_FUTURE_SKEW_MS):
         return None
 
     sid = str(raw.get("sessionId", "") or "").strip()
@@ -343,9 +344,18 @@ class DraftStore:
         return self._dir / LAST_LOG_FILENAME
 
     @staticmethod
-    def _is_symlink_or_unsafe(path: Path) -> bool:
+    def _is_link_or_junction(path: Path) -> bool:
+        if path.is_symlink():
+            return True
+        isjunction = getattr(os.path, "isjunction", None)
+        if callable(isjunction) and isjunction(path):
+            return True
+        return False
+
+    @classmethod
+    def _is_symlink_or_unsafe(cls, path: Path) -> bool:
         try:
-            if path.is_symlink():
+            if cls._is_link_or_junction(path):
                 return True
             if path.exists() and not path.is_file():
                 return True
@@ -355,13 +365,13 @@ class DraftStore:
 
     def _safe_unlink(self, path: Path) -> None:
         try:
-            if path.is_symlink() or path.exists():
+            if self._is_link_or_junction(path) or path.exists():
                 path.unlink()
         except OSError:
             pass
 
     def _atomic_write_json(self, target: Path, payload: dict[str, Any], max_bytes: int) -> bool:
-        if self._dir.is_symlink():
+        if self._is_link_or_junction(self._dir):
             return False
         if self._is_symlink_or_unsafe(target):
             return False
@@ -370,7 +380,7 @@ class DraftStore:
             return False
         try:
             self._dir.mkdir(parents=True, exist_ok=True)
-            if self._dir.is_symlink():
+            if self._is_link_or_junction(self._dir):
                 return False
             fd, tmp_name = tempfile.mkstemp(prefix=".draft_", suffix=".tmp", dir=str(self._dir))
             try:
@@ -394,7 +404,7 @@ class DraftStore:
             return False
 
     def _safe_read_json(self, target: Path, max_bytes: int) -> dict[str, Any] | None:
-        if self._dir.is_symlink() or self._is_symlink_or_unsafe(target):
+        if self._is_link_or_junction(self._dir) or self._is_symlink_or_unsafe(target):
             return None
         try:
             if not target.exists():
