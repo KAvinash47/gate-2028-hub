@@ -38,8 +38,39 @@
   const PRE_RESTORE_META_KEY = "gate_2028_pre_restore_meta_v1";
   const GDRIVE_OAUTH_STATE_KEY = "gate_2028_gdrive_oauth_state_v1";
   const GDRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
+  const GDRIVE_REFRESH_BUFFER_MS = 120000; // Silently refresh when < 2 min left
   let gdrivePendingReconcile = false;
   let gdriveRedirectError = "";
+  let gdriveRedirectNotice = null; // { type: "linked" | "error", reason?: string }
+  let gdrivePermanentLinked = false;
+  let gdrivePermanentUpdatedAtMs = 0;
+  let gdrivePermanentNeedsReconnect = false;
+  let gdrivePermanentRefreshInFlight = null;
+
+  function consumeGdrivePermanentReturnParam() {
+    try {
+      const url = new URL(window.location.href);
+      const gdriveParam = url.searchParams.get("gdrive");
+      if (!gdriveParam) return;
+      const reasonParam = url.searchParams.get("reason") || "";
+      url.searchParams.delete("gdrive");
+      url.searchParams.delete("reason");
+      const nextUrl = url.pathname + url.search + url.hash;
+      try {
+        history.replaceState(null, "", nextUrl);
+      } catch {
+        // ignore history API errors
+      }
+      if (gdriveParam === "linked") {
+        gdriveRedirectNotice = { type: "linked" };
+      } else if (gdriveParam === "error") {
+        const safeReason = reasonParam.replace(/[^a-zA-Z0-9_ -]/g, "").slice(0, 64);
+        gdriveRedirectNotice = { type: "error", reason: safeReason || "oauth_error" };
+      }
+    } catch {
+      // ignore invalid location URL
+    }
+  }
 
   function makeRandomStateHex(bytesLen = 16) {
     const arr = new Uint8Array(bytesLen);
@@ -229,6 +260,8 @@
     webPushEnabled: false,
     vapidPublicKey: "",
     legacySyncKeyEnabled: false,
+    gdrivePermanentEnabled: false,
+    gdriveCallbackUrl: "",
     loaded: false,
     error: false,
   };
@@ -309,6 +342,123 @@
 
   function gdriveHasLiveToken() {
     return Boolean(gdriveAccessToken && Date.now() < gdriveTokenExpiresAtMs - 15000);
+  }
+
+  function gdriveTokenExpiringSoon() {
+    return !gdriveAccessToken || Date.now() >= gdriveTokenExpiresAtMs - GDRIVE_REFRESH_BUFFER_MS;
+  }
+
+  function hasRenderAuth() {
+    return Boolean(config.apiBase && isValidApiBase(config.apiBase) && (googleUser || sessionToken || config.accessKey));
+  }
+
+  function canUsePermanentGdrive() {
+    return Boolean(publicConfig.gdrivePermanentEnabled && gdrivePermanentLinked && hasRenderAuth());
+  }
+
+  async function refreshPermanentGdriveToken() {
+    if (!publicConfig.gdrivePermanentEnabled || !hasRenderAuth()) {
+      return { ok: false, unconfigured: true };
+    }
+    if (gdrivePermanentRefreshInFlight) {
+      return gdrivePermanentRefreshInFlight;
+    }
+    gdrivePermanentRefreshInFlight = (async () => {
+      try {
+        const res = await fetchWithTimeout(
+          buildUrl("/api/v1/gdrive/access-token", config.apiBase),
+          {
+            method: "GET",
+            credentials: "include",
+            headers: buildHeaders(null, false),
+            cache: "no-store",
+          },
+          WARMUP_TIMEOUT_MS
+        );
+        if (res.status === 401 || res.status === 403) {
+          return { ok: false, unauthorized: true };
+        }
+        if (res.status === 503) {
+          return { ok: false, unconfigured: true };
+        }
+        if (!res.ok) {
+          return { ok: false, transient: true };
+        }
+        const data = await res.json().catch(() => null);
+        if (data && data.ok && typeof data.accessToken === "string" && data.accessToken.trim()) {
+          const expiresInSec = Math.max(60, Number(data.expiresIn) || 3500);
+          // Token lives strictly in memory — never written to localStorage/sessionStorage
+          gdriveAccessToken = data.accessToken.trim();
+          gdriveTokenExpiresAtMs = Date.now() + expiresInSec * 1000;
+          gdrivePermanentLinked = true;
+          gdrivePermanentNeedsReconnect = false;
+          if (gdriveState === "disconnected" || gdriveState === "paused") {
+            gdriveState = "connected";
+            gdriveStatusNote = "Linked forever · auto-refresh active";
+            setStatus("Drive synced", "ok");
+          }
+          if (typeof refreshGdriveUI === "function") refreshGdriveUI();
+          return { ok: true, accessToken: gdriveAccessToken };
+        }
+        if (data && data.needsReconnect) {
+          gdrivePermanentLinked = false;
+          gdrivePermanentNeedsReconnect = true;
+          gdriveMarkPaused("Permanent Drive link expired — click Enable Permanent Sync to relink", getGdrivePendingUpload());
+          return { ok: false, needsReconnect: true };
+        }
+        gdrivePermanentLinked = false;
+        gdrivePermanentNeedsReconnect = false;
+        if (typeof refreshGdriveUI === "function") refreshGdriveUI();
+        return { ok: false, linked: false };
+      } catch {
+        return { ok: false, transient: true };
+      } finally {
+        gdrivePermanentRefreshInFlight = null;
+      }
+    })();
+    return gdrivePermanentRefreshInFlight;
+  }
+
+  async function fetchPermanentGdriveStatus(overrideBase) {
+    const base = typeof overrideBase === "string" ? overrideBase.trim().replace(/\/+$/, "") : config.apiBase;
+    if (!publicConfig.gdrivePermanentEnabled || !base || !isValidApiBase(base) || !(googleUser || sessionToken || config.accessKey)) {
+      return { linked: false, updatedAtMs: 0 };
+    }
+    try {
+      const res = await fetchWithTimeout(
+        buildUrl("/api/v1/gdrive/status", base),
+        {
+          method: "GET",
+          credentials: "include",
+          headers: buildHeaders(null, false),
+          cache: "no-store",
+        },
+        WARMUP_TIMEOUT_MS
+      );
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (data && data.ok) {
+          gdrivePermanentLinked = Boolean(data.linked);
+          gdrivePermanentUpdatedAtMs = Number(data.updatedAtMs) || 0;
+          if (gdrivePermanentLinked) gdrivePermanentNeedsReconnect = false;
+          return { linked: gdrivePermanentLinked, updatedAtMs: gdrivePermanentUpdatedAtMs };
+        }
+      }
+    } catch {
+      // ignore silently
+    }
+    return { linked: gdrivePermanentLinked, updatedAtMs: gdrivePermanentUpdatedAtMs };
+  }
+
+  async function ensureFreshDriveToken() {
+    if (gdriveHasLiveToken() && !gdriveTokenExpiringSoon()) {
+      return true;
+    }
+    if (canUsePermanentGdrive()) {
+      const res = await refreshPermanentGdriveToken();
+      if (res.ok) return true;
+    }
+    return gdriveHasLiveToken();
   }
 
   function gdriveMarkPaused(note = "Drive paused — reconnect (1 click)", preservePending = false) {
@@ -1342,7 +1492,10 @@
     return `gate2028_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   }
 
-  async function gdriveFetch(url, options = {}) {
+  async function gdriveFetch(url, options = {}, _retried = false) {
+    if (!gdriveHasLiveToken() || (gdriveTokenExpiringSoon() && canUsePermanentGdrive())) {
+      await ensureFreshDriveToken();
+    }
     if (!gdriveHasLiveToken()) {
       gdriveMarkPaused();
       const err = new Error("Drive session expired — click Reconnect Google Drive.");
@@ -1363,6 +1516,14 @@
       GDRIVE_TIMEOUT_MS
     );
     if (res.status === 401) {
+      if (!_retried && canUsePermanentGdrive()) {
+        gdriveAccessToken = "";
+        gdriveTokenExpiresAtMs = 0;
+        const ref = await refreshPermanentGdriveToken();
+        if (ref.ok) {
+          return gdriveFetch(url, options, true);
+        }
+      }
       gdriveMarkPaused("Drive token expired — click Reconnect Google Drive (1 click).", true);
       const err = new Error("Drive token expired — click Reconnect Google Drive (1 click).");
       err.isAuthExpired = true;
@@ -1643,6 +1804,9 @@
   }
 
   async function uploadToGoogleDrive({ reason = "manual", skipDailySnapshot = false } = {}) {
+    if (!gdriveHasLiveToken() || (gdriveTokenExpiringSoon() && canUsePermanentGdrive())) {
+      await ensureFreshDriveToken();
+    }
     if (!gdriveHasLiveToken()) {
       gdriveMarkPaused();
       return { ok: false, authExpired: true };
@@ -1749,7 +1913,7 @@
   }
 
   function syncDriveNow(reason = "manual") {
-    if (!gdriveHasLiveToken()) {
+    if (!gdriveHasLiveToken() && !canUsePermanentGdrive()) {
       setGdrivePendingUpload(true);
       if (gdriveState === "connected" || gdriveState === "syncing") {
         gdriveMarkPaused("Drive paused — reconnect (1 click)", true);
@@ -1764,7 +1928,7 @@
   function scheduleGdriveUpload() {
     if (!gdriveConfig.autoSync) return;
     if (gdriveState === "disconnected" || gdriveState === "conflict") return;
-    if (!gdriveHasLiveToken()) {
+    if (!gdriveHasLiveToken() && !canUsePermanentGdrive()) {
       setGdrivePendingUpload(true);
       if (gdriveState === "connected" || gdriveState === "syncing") {
         gdriveMarkPaused("Drive paused — reconnect (1 click)", true);
@@ -1774,7 +1938,7 @@
     setGdrivePendingUpload(true);
     clearTimeout(gdriveUploadTimer);
     gdriveUploadTimer = setTimeout(() => {
-      if (gdriveConfig.autoSync && gdriveHasLiveToken()) {
+      if (gdriveConfig.autoSync && (gdriveHasLiveToken() || canUsePermanentGdrive())) {
         uploadToGoogleDrive({ reason: "auto" });
       } else if (gdriveState === "connected") {
         gdriveMarkPaused("Drive paused — reconnect (1 click)", true);
@@ -1964,7 +2128,7 @@
     pendingPayloads[appKey] = payload;
 
     let driveUploadPromise = null;
-    if (immediate && gdriveConfig.autoSync && gdriveHasLiveToken() && gdriveState !== "disconnected" && gdriveState !== "conflict") {
+    if (immediate && gdriveConfig.autoSync && (gdriveHasLiveToken() || canUsePermanentGdrive()) && gdriveState !== "disconnected" && gdriveState !== "conflict") {
       setGdrivePendingUpload(true);
       clearTimeout(gdriveUploadTimer);
       gdriveUploadTimer = null;
@@ -2119,6 +2283,8 @@
         webPushEnabled: false,
         vapidPublicKey: "",
         legacySyncKeyEnabled: false,
+        gdrivePermanentEnabled: false,
+        gdriveCallbackUrl: "",
         loaded: false,
         error: false,
       };
@@ -2141,6 +2307,8 @@
         webPushEnabled: Boolean(data.webPushEnabled),
         vapidPublicKey: typeof data.vapidPublicKey === "string" ? data.vapidPublicKey.trim() : "",
         legacySyncKeyEnabled: Boolean(data.legacySyncKeyEnabled),
+        gdrivePermanentEnabled: Boolean(data.gdrivePermanentEnabled),
+        gdriveCallbackUrl: typeof data.gdriveCallbackUrl === "string" ? data.gdriveCallbackUrl.trim() : "",
         loaded: true,
         error: false,
       };
@@ -2587,7 +2755,10 @@
         <section class="sync-section sync-section-primary" aria-label="Google Drive Cloud Sync">
           <div class="sync-section-head">
             <h4 class="sync-section-title">Google Drive Backup &amp; Sync (drive.file)</h4>
-            <span id="gdrive-status-badge" class="sync-pill">Not connected</span>
+            <div class="sync-row" style="gap:6px;">
+              <span id="gdrive-permanent-badge" class="sync-pill is-ok" hidden>Linked forever</span>
+              <span id="gdrive-status-badge" class="sync-pill">Not connected</span>
+            </div>
           </div>
 
           <div class="gdrive-config-row">
@@ -2604,10 +2775,12 @@
           <p id="gdrive-status-meta" class="sync-hint">Paste your free Google OAuth Web Client ID and click Connect Google Drive. OAuth token stays in memory only — never saved to browser storage.</p>
 
           <div class="sync-row">
+            <button id="btn-gdrive-permanent" class="btn btn-primary sync-btn-sm" type="button" hidden>Enable Permanent Sync (No Expiry)</button>
             <button id="btn-gdrive-connect" class="btn btn-primary sync-btn-sm" type="button">Connect Google Drive</button>
             <button id="btn-gdrive-redirect" class="btn btn-secondary sync-btn-sm" type="button" title="Sign in inside this tab — bypasses popup blockers &amp; works on mobile PWAs">Same-tab login</button>
             <button id="btn-gdrive-backup-now" class="btn btn-secondary sync-btn-sm" type="button" disabled>Backup to Drive Now</button>
             <button id="btn-gdrive-restore-now" class="btn btn-secondary sync-btn-sm" type="button" disabled>Restore from Drive</button>
+            <button id="btn-gdrive-permanent-disconnect" class="btn btn-ghost sync-btn-sm" type="button" hidden>Unlink permanent sync</button>
             <button id="btn-gdrive-disconnect" class="btn btn-ghost sync-btn-sm" type="button" hidden>Disconnect</button>
           </div>
 
@@ -2823,9 +2996,12 @@
     // Also make sure .sync-optional-details & .sync-history-details triangles align cleanly
     // (already styled via *-summary-left::before)
     const gdriveBadge = dialog.querySelector("#gdrive-status-badge");
+    const gdrivePermanentBadge = dialog.querySelector("#gdrive-permanent-badge");
     const gdriveClientInput = dialog.querySelector("#gdrive-client-id");
     const gdriveAutoToggle = dialog.querySelector("#gdrive-auto-sync");
     const gdriveMetaEl = dialog.querySelector("#gdrive-status-meta");
+    const btnGdrivePermanent = dialog.querySelector("#btn-gdrive-permanent");
+    const btnGdrivePermanentDisconnect = dialog.querySelector("#btn-gdrive-permanent-disconnect");
     const btnGdriveConnect = dialog.querySelector("#btn-gdrive-connect");
     const btnGdriveRedirect = dialog.querySelector("#btn-gdrive-redirect");
     const btnGdriveBackup = dialog.querySelector("#btn-gdrive-backup-now");
@@ -2920,6 +3096,34 @@
     function renderGdriveSection() {
       gdriveAutoToggle.checked = Boolean(gdriveConfig.autoSync);
       btnRestoreUndo.hidden = !lastPreRestoreBackup;
+
+      // Permanent zero-click sync UI (strictly gated on backend flag + Render auth)
+      const permEnabled = Boolean(publicConfig.gdrivePermanentEnabled);
+      const permAuthed = hasRenderAuth();
+      if (permEnabled && permAuthed) {
+        if (gdrivePermanentLinked) {
+          gdrivePermanentBadge.hidden = false;
+          btnGdrivePermanent.hidden = true;
+          btnGdrivePermanentDisconnect.hidden = false;
+          btnGdriveConnect.classList.remove("btn-primary");
+          btnGdriveConnect.classList.add("btn-secondary");
+        } else {
+          gdrivePermanentBadge.hidden = true;
+          btnGdrivePermanent.hidden = false;
+          btnGdrivePermanent.textContent = gdrivePermanentNeedsReconnect
+            ? "Relink Permanent Sync (No Expiry)"
+            : "Enable Permanent Sync (No Expiry)";
+          btnGdrivePermanentDisconnect.hidden = true;
+          btnGdriveConnect.classList.remove("btn-primary");
+          btnGdriveConnect.classList.add("btn-secondary");
+        }
+      } else {
+        gdrivePermanentBadge.hidden = true;
+        btnGdrivePermanent.hidden = true;
+        btnGdrivePermanentDisconnect.hidden = true;
+        btnGdriveConnect.classList.add("btn-primary");
+        btnGdriveConnect.classList.remove("btn-secondary");
+      }
 
       // Auto-prefill publicConfig.googleClientId if user hasn't saved one yet
       if (!gdriveClientInput.value.trim()) {
@@ -3548,6 +3752,82 @@
       renderGdriveSection();
     });
 
+    btnGdrivePermanent.addEventListener("click", async () => {
+      if (!publicConfig.gdrivePermanentEnabled || !hasRenderAuth()) {
+        showErr("Sign in to your Render backend (or enter your Sync Access Key) first.");
+        return;
+      }
+      try {
+        showErr("");
+        showOk("Opening Google Drive permanent link...");
+        btnGdrivePermanent.disabled = true;
+        const returnTo = encodeURIComponent(window.location.origin);
+        const res = await fetchWithTimeout(
+          buildUrl(`/api/v1/gdrive/auth-url?returnTo=${returnTo}`, config.apiBase),
+          {
+            method: "GET",
+            credentials: "include",
+            headers: buildHeaders(null, false),
+            cache: "no-store",
+          },
+          SYNC_TIMEOUT_MS
+        );
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data || !data.ok || typeof data.url !== "string") {
+          showErr((data && data.error) || "Could not start permanent Google Drive linking.");
+          btnGdrivePermanent.disabled = false;
+          return;
+        }
+        let targetUrl;
+        try {
+          targetUrl = new URL(data.url);
+        } catch {
+          showErr("Server returned an invalid Google OAuth URL.");
+          btnGdrivePermanent.disabled = false;
+          return;
+        }
+        if (targetUrl.origin !== "https://accounts.google.com" || targetUrl.pathname !== "/o/oauth2/v2/auth") {
+          showErr("Blocked unexpected OAuth redirect destination.");
+          btnGdrivePermanent.disabled = false;
+          return;
+        }
+        window.location.assign(targetUrl.toString());
+      } catch {
+        btnGdrivePermanent.disabled = false;
+        showErr("Network error while starting permanent Google Drive sync.");
+      }
+    });
+
+    btnGdrivePermanentDisconnect.addEventListener("click", async () => {
+      if (!hasRenderAuth()) return;
+      try {
+        btnGdrivePermanentDisconnect.disabled = true;
+        await fetchWithTimeout(
+          buildUrl("/api/v1/gdrive/disconnect", config.apiBase),
+          {
+            method: "POST",
+            credentials: "include",
+            headers: buildHeaders(null, false),
+          },
+          SYNC_TIMEOUT_MS
+        );
+      } catch {
+        // ignore network error; still clear local memory state
+      } finally {
+        btnGdrivePermanentDisconnect.disabled = false;
+      }
+      gdrivePermanentLinked = false;
+      gdrivePermanentNeedsReconnect = false;
+      gdrivePermanentUpdatedAtMs = 0;
+      gdriveAccessToken = "";
+      gdriveTokenExpiresAtMs = 0;
+      gdriveState = "disconnected";
+      gdriveStatusNote = "";
+      setStatus(config.enabled ? "Cloud synced" : "Saved locally", config.enabled ? "ok" : "muted");
+      renderGdriveSection();
+      showOk("Permanent Google Drive sync unlinked (existing Drive backup files kept safely).");
+    });
+
     btnGdriveConnect.addEventListener("click", connectAndReconcileDrive);
 
     btnGdriveRedirect.addEventListener("click", () => {
@@ -3923,9 +4203,38 @@
       await fetchPublicConfig(base);
       renderGdriveSection(); // auto-prefill publicConfig.googleClientId if present
       await fetchCurrentUser(base);
+      await fetchPermanentGdriveStatus(base);
       await fetchPushStatus(base);
+      renderGdriveSection();
       renderGoogleSection();
       renderPushSection();
+    }
+
+    async function bootstrapPermanentGdriveIfEnabled(forceUpload = false) {
+      if (!config.apiBase || !isValidApiBase(config.apiBase)) return;
+      if (!config.enabled && !forceUpload) return;
+      await fetchPublicConfig(config.apiBase);
+      if (!publicConfig.gdrivePermanentEnabled) {
+        renderGdriveSection();
+        return;
+      }
+      if (!config.accessKey && !sessionToken && !googleUser) {
+        await fetchCurrentUser(config.apiBase);
+      }
+      if (!hasRenderAuth()) {
+        renderGdriveSection();
+        return;
+      }
+      const res = await refreshPermanentGdriveToken();
+      if (res.ok) {
+        if (getGdrivePendingUpload() || forceUpload) {
+          if (hasAnyUserStudyData()) {
+            await uploadToGoogleDrive({ reason: "auto-permanent" });
+          }
+        }
+      } else {
+        renderGdriveSection();
+      }
     }
 
     openSyncModalFn = () => {
@@ -4208,6 +4517,23 @@
       }
     });
 
+    let gdriveJustLinked = false;
+    if (gdriveRedirectNotice) {
+      const notice = gdriveRedirectNotice;
+      gdriveRedirectNotice = null;
+      if (notice.type === "linked") {
+        gdriveJustLinked = true;
+        gdrivePermanentLinked = true;
+        gdrivePermanentNeedsReconnect = false;
+        notifyUser("Permanent Google Drive sync linked (no hourly expiry)!");
+        showOk("Permanent Google Drive sync linked — automatic background backups enabled.");
+      } else {
+        const msg = `Could not link permanent Google Drive sync (${notice.reason || "oauth_error"}).`;
+        notifyUser(msg);
+        showErr(msg);
+      }
+    }
+
     if (gdrivePendingReconcile && gdriveHasLiveToken()) {
       gdrivePendingReconcile = false;
       if (!dialog.open) dialog.showModal();
@@ -4218,11 +4544,13 @@
       gdriveRedirectError = "";
       if (!dialog.open) dialog.showModal();
       showErr(msg);
+    } else if (config.enabled || gdriveJustLinked) {
+      bootstrapPermanentGdriveIfEnabled(gdriveJustLinked);
     }
   }
 
   window.addEventListener("online", () => {
-    if (gdriveState === "connected" && gdriveHasLiveToken() && gdriveConfig.autoSync) {
+    if (gdriveState === "connected" && (gdriveHasLiveToken() || canUsePermanentGdrive()) && gdriveConfig.autoSync) {
       scheduleGdriveUpload();
     }
     if (!config.enabled || authFailed) return;
@@ -4274,6 +4602,7 @@
     if (btn) btn.hidden = false;
   });
 
+  consumeGdrivePermanentReturnParam();
   consumeGdriveRedirectToken();
 
   if (document.readyState === "loading") {

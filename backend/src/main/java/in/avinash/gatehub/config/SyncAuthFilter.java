@@ -111,8 +111,11 @@ public class SyncAuthFilter extends OncePerRequestFilter {
             return;
         }
 
-        // Auth endpoints exempt from session/key requirement (still rate-limited & size-capped above)
-        if ("/api/v1/auth/google".equals(path) || "/api/v1/auth/logout".equals(path)) {
+        // Auth endpoints & Google OAuth callback exempt from session/key requirement
+        // (callback is a direct browser redirect from Google, verified by HMAC state token)
+        if ("/api/v1/auth/google".equals(path)
+                || "/api/v1/auth/logout".equals(path)
+                || "/api/v1/gdrive/callback".equals(path)) {
             chain.doFilter(req, res);
             return;
         }

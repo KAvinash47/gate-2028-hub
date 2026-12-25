@@ -58,3 +58,8 @@ app:
     vapid-public-key: ${VAPID_PUBLIC_KEY:}
     vapid-private-key: ${VAPID_PRIVATE_KEY:}
     vapid-subject: ${VAPID_SUBJECT:mailto:k.avinash000001@gmail.com}
+  gdrive:
+    client-id: ${GOOGLE_CLIENT_ID:}
+    client-secret: ${GOOGLE_CLIENT_SECRET:}
+    token-enc-key: ${GDRIVE_TOKEN_ENC_KEY:}
+    callback-url: ${GDRIVE_CALLBACK_URL:https://gate-2028-hub-api.onrender.com/api/v1/gdrive/callback}
