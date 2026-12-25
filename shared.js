@@ -488,7 +488,8 @@
       { group: "Pages", icon: "page", label: "Roadmap", subtitle: "Monthly schedule & subject bank", keywords: "index home planner schedule months", run: () => { location.href = "index.html"; } },
       { group: "Pages", icon: "page", label: "Daily tracker", subtitle: "Focus timer, heatmap & backlog", keywords: "tracker study log timer pomodoro heatmap", run: () => { location.href = "tracker.html"; } },
       { group: "Pages", icon: "page", label: "Syllabus", subtitle: "GATE '27 chapters, SRS & notes", keywords: "syllabus checklist chapters srs pyq", run: () => { location.href = "syllabus.html"; } },
-      { group: "Pages", icon: "page", label: "Mock FLTs", subtitle: "Full-length test scores & error analysis", keywords: "mocks flt test analyzer scores accuracy", run: () => { location.href = "mocks.html"; } }
+      { group: "Pages", icon: "page", label: "Mock FLTs", subtitle: "Full-length test scores & error analysis", keywords: "mocks flt test analyzer scores accuracy", run: () => { location.href = "mocks.html"; } },
+      { group: "Pages", icon: "page", label: "PYQ Machine", subtitle: "CBT runner, virtual calculator & PYQ bank", keywords: "pyq cbt practice sheet virtual calculator gateoverflow", run: () => { location.href = "mocks.html?tab=pyq"; } }
     );
 
     // Quick Actions

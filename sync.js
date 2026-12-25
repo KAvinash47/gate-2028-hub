@@ -12,8 +12,11 @@
     syllabus: "gate_2028_syllabus_v1",
     mocks: "gate2028_mocks_v1",
     schedule: "gate_2028_schedule_v1",
+    pyq: "gate_2028_pyq_v1",
   };
   const LEGACY_KEYS = ["planner", "tracker", "syllabus", "mocks"];
+  // Keys stored exclusively in Google Drive (never sent to Render/Neon 256 KB API)
+  const DRIVE_ONLY_KEYS = new Set(["schedule", "pyq"]);
   const SCHEDULE_PRIORITIES = new Set(["high", "normal", "low"]);
   const SCHEDULE_STATUSES = new Set(["planned", "done", "postponed", "skipped"]);
   const SCHEDULE_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -132,6 +135,7 @@
     syllabus: "Syllabus",
     mocks: "Mocks",
     schedule: "Schedule",
+    pyq: "PYQ Bank",
   };
 
   let pushTimers = {};
@@ -609,6 +613,11 @@
         const sch = JSON.parse(schRaw);
         if (sch && Array.isArray(sch.items) && sch.items.some((it) => it && !it.deleted)) return true;
       }
+      const pyqRaw = localStorage.getItem(KEY_MAP.pyq);
+      if (pyqRaw) {
+        const pyq = JSON.parse(pyqRaw);
+        if (pyq && ((Array.isArray(pyq.sheets) && pyq.sheets.some((s) => s && !s.deleted)) || (pyq.questionStats && typeof pyq.questionStats === "object" && Object.keys(pyq.questionStats).length > 0))) return true;
+      }
     } catch {
       // ignore parse errors
     }
@@ -986,6 +995,64 @@
       .slice(0, Math.max(1, Math.min(50, limit)));
   }
 
+  function sanitizePyqStateSync(raw) {
+    if (window.GatePyqStore && typeof window.GatePyqStore.sanitizePyqState === "function") {
+      return window.GatePyqStore.sanitizePyqState(raw);
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return { version: 1, updatedAtMs: 0, sheets: [], questionStats: {}, attempts: [] };
+    }
+    const clean = sanitizeDeep(raw);
+    return {
+      version: 1,
+      updatedAtMs: Math.max(0, Math.floor(Number(clean.updatedAtMs) || 0)),
+      sheets: Array.isArray(clean.sheets) ? clean.sheets.slice(0, 150) : [],
+      questionStats: clean.questionStats && typeof clean.questionStats === "object" && !Array.isArray(clean.questionStats) ? clean.questionStats : {},
+      attempts: Array.isArray(clean.attempts) ? clean.attempts.slice(0, 300) : [],
+    };
+  }
+
+  function mergePyqStatesSync(localRaw, remoteRaw) {
+    if (window.GatePyqStore && typeof window.GatePyqStore.mergePyqStates === "function") {
+      return window.GatePyqStore.mergePyqStates(localRaw, remoteRaw);
+    }
+    const local = sanitizePyqStateSync(localRaw);
+    const remote = sanitizePyqStateSync(remoteRaw);
+    const sMap = new Map();
+    for (const s of local.sheets) if (s && s.id) sMap.set(s.id, s);
+    for (const s of remote.sheets) {
+      if (!s || !s.id) continue;
+      const p = sMap.get(s.id);
+      if (!p || (s.updatedAtMs || 0) > (p.updatedAtMs || 0) || ((s.updatedAtMs || 0) === (p.updatedAtMs || 0) && s.deleted && !p.deleted)) sMap.set(s.id, s);
+    }
+    const qKeys = new Set([...Object.keys(local.questionStats), ...Object.keys(remote.questionStats)]);
+    const questionStats = {};
+    for (const k of qKeys) {
+      if (FORBIDDEN_KEYS.has(k)) continue;
+      const ls = local.questionStats[k];
+      const rs = remote.questionStats[k];
+      if (!ls) questionStats[k] = rs;
+      else if (!rs) questionStats[k] = ls;
+      else if ((rs.updatedAtMs || 0) > (ls.updatedAtMs || 0)) questionStats[k] = rs;
+      else if ((ls.updatedAtMs || 0) > (rs.updatedAtMs || 0)) questionStats[k] = ls;
+      else questionStats[k] = (rs.deleted && !ls.deleted) ? rs : ls;
+    }
+    const aMap = new Map();
+    for (const a of local.attempts) if (a && a.id) aMap.set(a.id, a);
+    for (const a of remote.attempts) {
+      if (!a || !a.id) continue;
+      const p = aMap.get(a.id);
+      if (!p || (a.updatedAtMs || 0) > (p.updatedAtMs || 0) || ((a.updatedAtMs || 0) === (p.updatedAtMs || 0) && a.deleted && !p.deleted)) aMap.set(a.id, a);
+    }
+    const sheets = Array.from(sMap.values()).slice(0, 150);
+    const attempts = Array.from(aMap.values()).slice(0, 300);
+    let maxTs = Math.max(local.updatedAtMs || 0, remote.updatedAtMs || 0);
+    for (const s of sheets) if ((s.updatedAtMs || 0) > maxTs) maxTs = s.updatedAtMs;
+    for (const st of Object.values(questionStats)) if (st && (st.updatedAtMs || 0) > maxTs) maxTs = st.updatedAtMs;
+    for (const a of attempts) if ((a.updatedAtMs || 0) > maxTs) maxTs = a.updatedAtMs;
+    return { version: 1, updatedAtMs: maxTs, sheets, questionStats, attempts };
+  }
+
   function summarizeAppKey(appKey, obj) {
     if (!obj || typeof obj !== "object") return "0 items";
     if (appKey === "planner") {
@@ -1058,6 +1125,14 @@
       const planned = active.filter((it) => it.status === "planned" || it.status === "postponed").length;
       return `${planned} scheduled · ${done} done`;
     }
+    if (appKey === "pyq") {
+      const activeSheets = Array.isArray(obj.sheets) ? obj.sheets.filter((s) => s && !s.deleted) : [];
+      const totalQs = activeSheets.reduce((a, s) => a + (Array.isArray(s.questions) ? s.questions.length : 0), 0);
+      const attempted = obj.questionStats && typeof obj.questionStats === "object"
+        ? Object.values(obj.questionStats).filter((st) => st && !st.deleted && (Number(st.attempts) || 0) > 0).length
+        : 0;
+      return `${activeSheets.length} sheet${activeSheets.length === 1 ? "" : "s"} · ${totalQs} Qs · ${attempted} done`;
+    }
     return "object";
   }
 
@@ -1126,7 +1201,11 @@
     const nowMs = Date.now();
     for (const [ak, obj] of Object.entries(cleanData)) {
       if (!KEY_MAP[ak] || !obj || typeof obj !== "object" || Array.isArray(obj)) continue;
-      const sanitized = ak === "schedule" ? sanitizeScheduleState(obj) : sanitizeDeep(obj);
+      const sanitized = ak === "schedule"
+        ? sanitizeScheduleState(obj)
+        : ak === "pyq"
+          ? sanitizePyqStateSync(obj)
+          : sanitizeDeep(obj);
       const ser = JSON.stringify(sanitized);
       localStorage.setItem(KEY_MAP[ak], ser);
       try { localStorage.setItem(`${KEY_MAP[ak]}_bak`, ser); } catch {}
@@ -1527,7 +1606,7 @@
   async function verifyAndSummarizeBundle(parsedValue, strippedKeys = 0, label = GDRIVE_BACKUP_FILENAME) {
     const cleanData = extractCleanBundleData(parsedValue);
     if (!Object.keys(cleanData).length) {
-      throw new Error("No recognized GATE 2028 data (planner, tracker, syllabus, mocks, schedule) found in backup.");
+      throw new Error("No recognized GATE 2028 data (planner, tracker, syllabus, mocks, schedule, pyq) found in backup.");
     }
     const timestamps = (parsedValue.timestamps && typeof parsedValue.timestamps === "object" && !Array.isArray(parsedValue.timestamps))
       ? parsedValue.timestamps
@@ -1762,6 +1841,7 @@
   }
 
   async function pushNow(appKey, payload, conflictRetried = false) {
+    if (DRIVE_ONLY_KEYS.has(appKey)) return false;
     if (!config.enabled || !KEY_MAP[appKey] || !isValidApiBase(config.apiBase)) return false;
     if (authFailed) {
       setStatus("Sign in or check sync key", "warn");
@@ -1848,6 +1928,17 @@
     pendingPayloads[appKey] = payload;
     scheduleGdriveUpload();
 
+    if (DRIVE_ONLY_KEYS.has(appKey)) {
+      if (gdriveState === "syncing") setStatus("Uploading to Drive...", "busy");
+      else if (gdriveState === "paused") setStatus("Drive paused", "warn");
+      else if (gdriveState === "connected" && gdriveHasLiveToken()) {
+        setStatus(gdriveConfig.autoSync ? "Drive synced" : "Saved locally", gdriveConfig.autoSync ? "ok" : "muted");
+      } else {
+        setStatus("Saved locally", "muted");
+      }
+      return;
+    }
+
     if (!config.enabled || !isValidApiBase(config.apiBase)) {
       if (gdriveState === "syncing") {
         setStatus("Uploading to Drive...", "busy");
@@ -1873,6 +1964,7 @@
   function flush() {
     if (!config.enabled || authFailed || !isValidApiBase(config.apiBase)) return;
     for (const appKey of Object.keys(pendingPayloads)) {
+      if (DRIVE_ONLY_KEYS.has(appKey)) continue;
       clearTimeout(pushTimers[appKey]);
       clearRetry(appKey);
       const payload = pendingPayloads[appKey];
@@ -1894,6 +1986,7 @@
   }
 
   async function pullAndReconcile(appKey, forceToast = false) {
+    if (DRIVE_ONLY_KEYS.has(appKey)) return;
     if (!config.enabled || !KEY_MAP[appKey] || !isValidApiBase(config.apiBase)) return;
     setStatus("Checking cloud...", "busy");
     try {
@@ -3054,7 +3147,7 @@
           return;
         }
 
-        // Auto-merge if the ONLY difference is the tombstone-safe schedule key (laptop + phone harmony)
+        // Auto-merge if the ONLY difference is tombstone-safe Drive-only keys (schedule / pyq)
         const legacySubset = (obj) => {
           const out = {};
           for (const k of LEGACY_KEYS) {
@@ -3064,24 +3157,39 @@
         };
         const localLegacySha = await sha256Hex(canonicalJsonString(legacySubset(localData)));
         const driveLegacySha = await sha256Hex(canonicalJsonString(legacySubset(driveBundle.data)));
-        const onlyScheduleChanged = Boolean(
+        const hasDriveOnlyDiff = Boolean(
           localLegacySha
           && driveLegacySha
           && localLegacySha === driveLegacySha
-          && (localData.schedule || driveBundle.data.schedule)
+          && (localData.schedule || driveBundle.data.schedule || localData.pyq || driveBundle.data.pyq)
         );
-        if (onlyScheduleChanged) {
-          const mergedSchedule = mergeScheduleStates(localData.schedule, driveBundle.data.schedule);
-          const serSch = JSON.stringify(mergedSchedule);
-          localStorage.setItem(KEY_MAP.schedule, serSch);
-          try { localStorage.setItem(`${KEY_MAP.schedule}_bak`, serSch); } catch {}
-          setLocalTs("schedule", mergedSchedule.updatedAtMs || Date.now());
-          if (typeof onRemoteHandlers.schedule === "function") {
-            onRemoteHandlers.schedule(mergedSchedule);
+        if (hasDriveOnlyDiff) {
+          const mergedNames = [];
+          if (localData.schedule || driveBundle.data.schedule) {
+            const mergedSchedule = mergeScheduleStates(localData.schedule, driveBundle.data.schedule);
+            const serSch = JSON.stringify(mergedSchedule);
+            localStorage.setItem(KEY_MAP.schedule, serSch);
+            try { localStorage.setItem(`${KEY_MAP.schedule}_bak`, serSch); } catch {}
+            setLocalTs("schedule", mergedSchedule.updatedAtMs || Date.now());
+            if (typeof onRemoteHandlers.schedule === "function") {
+              onRemoteHandlers.schedule(mergedSchedule);
+            }
+            mergedNames.push("schedule");
           }
-          const res = await uploadToGoogleDrive({ reason: "schedule-merge" });
+          if (localData.pyq || driveBundle.data.pyq) {
+            const mergedPyq = mergePyqStatesSync(localData.pyq, driveBundle.data.pyq);
+            const serPyq = JSON.stringify(mergedPyq);
+            localStorage.setItem(KEY_MAP.pyq, serPyq);
+            try { localStorage.setItem(`${KEY_MAP.pyq}_bak`, serPyq); } catch {}
+            setLocalTs("pyq", mergedPyq.updatedAtMs || Date.now());
+            if (typeof onRemoteHandlers.pyq === "function") {
+              onRemoteHandlers.pyq(mergedPyq);
+            }
+            mergedNames.push("PYQ bank");
+          }
+          const res = await uploadToGoogleDrive({ reason: "drive-only-merge" });
           if (res.ok) {
-            showOk("Synced & merged schedule cleanly across devices (tombstone-safe).");
+            showOk(`Synced & merged ${mergedNames.join(" + ")} cleanly across devices (tombstone-safe).`);
             if (historyDetails.open) loadDriveSnapshots();
           } else {
             gdriveState = gdriveHasLiveToken() ? "connected" : "paused";
@@ -3277,6 +3385,18 @@
           );
           dataToApply.schedule = mergedSchedule;
         }
+        const hasAnyPyq = Boolean(
+          (c.localBundleData && c.localBundleData.pyq)
+          || (c.remoteBundle && c.remoteBundle.data && c.remoteBundle.data.pyq)
+        );
+        let mergedPyq = null;
+        if (hasAnyPyq) {
+          mergedPyq = mergePyqStatesSync(
+            c.localBundleData ? c.localBundleData.pyq : null,
+            c.remoteBundle.data ? c.remoteBundle.data.pyq : null
+          );
+          dataToApply.pyq = mergedPyq;
+        }
         const appliedKeys = applyBundleDataToLocal(dataToApply, c.remoteBundle.timestamps);
         const nowMs = Date.now();
         gdriveConfig.fileId = c.remoteMeta && c.remoteMeta.id ? c.remoteMeta.id : gdriveConfig.fileId;
@@ -3290,17 +3410,26 @@
         gdriveStatusNote = `Restored from Drive · ${formatDateTimeShort(nowMs)}`;
         setStatus("Drive synced", "ok");
         renderGdriveSection();
-        // If merged schedule added local-only changes not present on Drive, push merged state back
+        // If merged schedule/pyq added local-only changes not present on Drive, push merged state back
         const driveSchSha = c.remoteBundle.data.schedule
           ? await sha256Hex(canonicalJsonString({ schedule: c.remoteBundle.data.schedule }))
           : "";
         const mergedSchSha = mergedSchedule
           ? await sha256Hex(canonicalJsonString({ schedule: mergedSchedule }))
           : "";
-        if (mergedSchedule && driveSchSha !== mergedSchSha && gdriveHasLiveToken()) {
-          await uploadToGoogleDrive({ reason: "conflict-keep-cloud-merged-schedule" });
+        const drivePyqSha = c.remoteBundle.data.pyq
+          ? await sha256Hex(canonicalJsonString({ pyq: c.remoteBundle.data.pyq }))
+          : "";
+        const mergedPyqSha = mergedPyq
+          ? await sha256Hex(canonicalJsonString({ pyq: mergedPyq }))
+          : "";
+        if (((mergedSchedule && driveSchSha !== mergedSchSha) || (mergedPyq && drivePyqSha !== mergedPyqSha)) && gdriveHasLiveToken()) {
+          await uploadToGoogleDrive({ reason: "conflict-keep-cloud-merged-drive-only" });
         }
-        showOk(`Restored ${appliedKeys.join(", ")} from Google Drive${mergedSchedule ? " (merged schedule preserved)" : ""}. Previous data saved for Undo.`);
+        const mergedTags = [];
+        if (mergedSchedule) mergedTags.push("schedule");
+        if (mergedPyq) mergedTags.push("PYQ bank");
+        showOk(`Restored ${appliedKeys.join(", ")} from Google Drive${mergedTags.length ? ` (merged ${mergedTags.join(" + ")} preserved)` : ""}. Previous data saved for Undo.`);
         notifyUser(`Restored ${appliedKeys.length} modules from Drive`);
         return;
       }
@@ -4125,5 +4254,8 @@
     buildVerifiedBundleObject,
     sanitizeScheduleState,
     mergeScheduleStates,
+    sanitizePyqState: sanitizePyqStateSync,
+    mergePyqStates: mergePyqStatesSync,
+    DRIVE_ONLY_KEYS: Array.from(DRIVE_ONLY_KEYS),
   };
 })();

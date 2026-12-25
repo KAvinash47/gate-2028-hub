@@ -1,0 +1,1745 @@
+/* GATE 2028 Hub — PYQ Machine Library, Smart Re-Drills & Full-Bleed CBT Runner (Zero unsafe innerHTML!) */
+(() => {
+  "use strict";
+
+  const Store = window.GatePyqStore;
+  const Parser = window.GatePyqParser;
+  const Calc = window.GatePyqCalc;
+
+  if (!Store || !Parser) return;
+
+  let initialized = false;
+  let rootEl = null;
+  let state = Store.createDefaultState();
+  let lastDeletedSheet = null;
+  let undoDeleteTimer = null;
+
+  // Active CBT Runner session state
+  let session = null;
+  let tickInterval = null;
+  let saveDraftTimer = null;
+
+  // Reusable modal/overlay refs
+  let cbtOverlay = null;
+  let padPanel = null;
+  let padTextarea = null;
+  let previewDialog = null;
+  let pasteDialog = null;
+  let bookmarkletDialog = null;
+  let resultsDialog = null;
+  let mobilePaletteOpen = false;
+  let bookmarkPickerOpenFor = null;
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function clearNode(node) {
+    if (!node) return;
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function notify(msg) {
+    if (window.GateShared && typeof window.GateShared.showToast === "function") {
+      window.GateShared.showToast(msg);
+      return;
+    }
+    const toast = document.getElementById("toast");
+    if (!toast) return;
+    toast.classList.remove("has-action");
+    toast.textContent = String(msg || "");
+    toast.hidden = false;
+    setTimeout(() => { toast.hidden = true; }, 3200);
+  }
+
+  function showUndoDeleteToast(sheetTitle) {
+    const toast = document.getElementById("toast");
+    if (!toast) {
+      notify(`Deleted "${sheetTitle}".`);
+      return;
+    }
+    clearTimeout(undoDeleteTimer);
+    clearNode(toast);
+    toast.classList.add("has-action");
+    toast.appendChild(el("span", "", `Deleted "${sheetTitle}"`));
+    const undoBtn = el("button", "toast-action-btn", "Undo");
+    undoBtn.type = "button";
+    undoBtn.addEventListener("click", () => {
+      if (!lastDeletedSheet) return;
+      const target = state.sheets.find((s) => s.id === lastDeletedSheet.id);
+      if (target) {
+        target.deleted = false;
+        target.updatedAtMs = Date.now();
+        Store.saveState(state);
+        renderLibrary();
+        notify(`Restored "${target.title}".`);
+      }
+      lastDeletedSheet = null;
+      toast.hidden = true;
+      toast.classList.remove("has-action");
+    });
+    toast.appendChild(undoBtn);
+    toast.hidden = false;
+    undoDeleteTimer = setTimeout(() => {
+      lastDeletedSheet = null;
+      toast.hidden = true;
+      toast.classList.remove("has-action");
+    }, 6500);
+  }
+
+  function fmtMmSs(totalSec) {
+    const s = Math.max(0, Math.floor(totalSec));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+    return `${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+  }
+
+  function persistState() {
+    const res = Store.saveState(state);
+    if (!res.ok) notify(res.error || "Storage error.");
+  }
+
+  function getActiveSheets() {
+    return (state.sheets || []).filter((s) => s && !s.deleted);
+  }
+
+  // ---- Modals: Import Preview, Paste Sheet, Bookmarklet, Results ----
+  function ensureModals() {
+    if (!previewDialog) {
+      previewDialog = el("dialog", "modal pyq-modal");
+      previewDialog.id = "modal-pyq-preview";
+      previewDialog.setAttribute("aria-label", "Preview PYQ Sheet Import");
+      document.body.appendChild(previewDialog);
+    }
+    if (!pasteDialog) {
+      pasteDialog = el("dialog", "modal pyq-modal");
+      pasteDialog.id = "modal-pyq-paste";
+      pasteDialog.setAttribute("aria-label", "Paste PYQ Sheet Text");
+      document.body.appendChild(pasteDialog);
+    }
+    if (!bookmarkletDialog) {
+      bookmarkletDialog = el("dialog", "modal pyq-modal");
+      bookmarkletDialog.id = "modal-pyq-bookmarklet";
+      bookmarkletDialog.setAttribute("aria-label", "GateOverflow Bookmarklet");
+      document.body.appendChild(bookmarkletDialog);
+    }
+    if (!resultsDialog) {
+      resultsDialog = el("dialog", "modal pyq-modal");
+      resultsDialog.id = "modal-pyq-results";
+      resultsDialog.setAttribute("aria-label", "PYQ Attempt Results");
+      document.body.appendChild(resultsDialog);
+    }
+  }
+
+  function openPreviewModal(parseResult, sourceHint) {
+    ensureModals();
+    clearNode(previewDialog);
+    const inner = el("div", "modal-inner");
+
+    const head = el("div", "modal-head");
+    head.appendChild(el("h3", "modal-title", "Preview & Confirm Import"));
+    const closeBtn = el("button", "icon-btn", "×");
+    closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "Close preview");
+    closeBtn.addEventListener("click", () => previewDialog.close());
+    head.appendChild(closeBtn);
+    inner.appendChild(head);
+
+    if (!parseResult.ok || !parseResult.sheet) {
+      const errBox = el("div", "form-error-msg", (parseResult.errors || ["Could not parse sheet."]).join(" "));
+      inner.appendChild(errBox);
+      const foot = el("div", "modal-foot");
+      const okBtn = el("button", "btn btn-secondary", "Close");
+      okBtn.type = "button";
+      okBtn.addEventListener("click", () => previewDialog.close());
+      foot.appendChild(okBtn);
+      inner.appendChild(foot);
+      previewDialog.appendChild(inner);
+      if (!previewDialog.open) previewDialog.showModal();
+      return;
+    }
+
+    const sheet = parseResult.sheet;
+    const sum = parseResult.summary;
+    if (sourceHint === "sample") sheet.source = "curated";
+
+    // Editable title & subject row
+    const metaRow = el("div", "field-row");
+    const titleField = el("label", "field");
+    titleField.appendChild(el("span", "field-label", "Sheet title"));
+    const titleInput = el("input", "input");
+    titleInput.type = "text";
+    titleInput.maxLength = 160;
+    titleInput.value = sheet.title;
+    titleField.appendChild(titleInput);
+
+    const subField = el("label", "field");
+    subField.appendChild(el("span", "field-label", "Subject"));
+    const subSel = el("select", "input");
+    for (const [sid, sname] of Object.entries(Store.SUBJECT_LABELS)) {
+      const opt = el("option", "", sname);
+      opt.value = sid;
+      if (sid === sheet.subjectId) opt.selected = true;
+      subSel.appendChild(opt);
+    }
+    subField.appendChild(subSel);
+    metaRow.appendChild(titleField);
+    metaRow.appendChild(subField);
+    inner.appendChild(metaRow);
+
+    // Summary badges
+    const badges = el("div", "pyq-preview-stats");
+    badges.appendChild(el("span", "pyq-badge pyq-badge-subject", `${sum.total} Qs · ${sum.totalMarks} Marks`));
+    badges.appendChild(el("span", "pyq-badge", `${sum.mcq} MCQ · ${sum.msq} MSQ · ${sum.nat} NAT`));
+    badges.appendChild(el("span", `pyq-badge ${sum.answered === sum.total ? "pyq-badge-ok" : "pyq-badge-warn"}`, `${sum.answered}/${sum.total} Answers`));
+    badges.appendChild(el("span", "pyq-badge", `${sum.withSolutions} Solutions`));
+    badges.appendChild(el("span", "pyq-badge", `${sum.withUrls} Source URLs`));
+    if (sum.duplicateCount > 0) {
+      badges.appendChild(el("span", "pyq-badge pyq-badge-lucky", `${sum.duplicateCount} linked to existing history`));
+    }
+    inner.appendChild(badges);
+
+    if (sum.warnings && sum.warnings.length > 0) {
+      const wb = el("div", "pyq-warn-box", sum.warnings.slice(0, 6).join(" · "));
+      inner.appendChild(wb);
+    }
+
+    // Question preview table
+    const tw = el("div", "pyq-preview-table-wrap");
+    const tbl = el("table", "pyq-md-table");
+    const thead = el("thead");
+    const hrow = el("tr");
+    ["Q#", "Type", "Marks", "Answer", "ID", "Exam Tag"].forEach((h) => hrow.appendChild(el("th", "", h)));
+    thead.appendChild(hrow);
+    tbl.appendChild(thead);
+    const tbody = el("tbody");
+    for (const q of sheet.questions) {
+      const tr = el("tr");
+      tr.appendChild(el("td", "", `Q${q.qNum}`));
+      tr.appendChild(el("td", "", q.type));
+      tr.appendChild(el("td", "", String(q.marks)));
+      let ansTxt = "—";
+      if (q.type === "NAT") {
+        ansTxt = q.natAnswer !== null
+          ? `${q.natAnswer}${q.natMin !== null && q.natMax !== null ? ` [${q.natMin}–${q.natMax}]` : ""}`
+          : "Missing";
+      } else {
+        ansTxt = q.answer.length ? q.answer.join(",") : "Missing";
+      }
+      tr.appendChild(el("td", "", ansTxt));
+      tr.appendChild(el("td", "", q.id));
+      tr.appendChild(el("td", "", q.examTag || q.section));
+      tbody.appendChild(tr);
+    }
+    tbl.appendChild(tbody);
+    tw.appendChild(tbl);
+    inner.appendChild(tw);
+
+    const foot = el("div", "modal-foot");
+    const cancelBtn = el("button", "btn btn-ghost", "Cancel");
+    cancelBtn.type = "button";
+    cancelBtn.addEventListener("click", () => previewDialog.close());
+    const saveBtn = el("button", "btn btn-primary", `Save Sheet (${sum.total} Qs)`);
+    saveBtn.type = "button";
+    saveBtn.addEventListener("click", () => {
+      const cleanTitle = titleInput.value.trim().slice(0, 160) || sheet.title;
+      const chosenSub = subSel.value || sheet.subjectId;
+      const now = Date.now();
+      const finalSheet = Store.sanitizeSheet({
+        ...sheet,
+        title: cleanTitle,
+        subjectId: chosenSub,
+        questions: sheet.questions.map((q) => ({ ...q, subjectId: chosenSub })),
+        updatedAtMs: now,
+        createdAtMs: sheet.createdAtMs || now,
+        deleted: false,
+      }, 0);
+      if (!finalSheet) {
+        notify("Could not save sheet.");
+        return;
+      }
+      const existIdx = state.sheets.findIndex((s) => s.id === finalSheet.id);
+      if (existIdx !== -1) {
+        state.sheets[existIdx] = finalSheet;
+      } else {
+        if (getActiveSheets().length >= Store.MAX_SHEETS) {
+          notify(`Maximum ${Store.MAX_SHEETS} sheets reached.`);
+          return;
+        }
+        state.sheets.unshift(finalSheet);
+      }
+      persistState();
+      previewDialog.close();
+      renderLibrary();
+      notify(`Saved "${finalSheet.title}" (${finalSheet.questions.length} Qs · ${finalSheet.totalMarks} marks).`);
+    });
+    foot.appendChild(cancelBtn);
+    foot.appendChild(saveBtn);
+    inner.appendChild(foot);
+
+    previewDialog.appendChild(inner);
+    if (!previewDialog.open) previewDialog.showModal();
+  }
+
+  function openPasteModal() {
+    ensureModals();
+    clearNode(pasteDialog);
+    const inner = el("div", "modal-inner");
+    const head = el("div", "modal-head");
+    head.appendChild(el("h3", "modal-title", "Paste PYQ Sheet (.md / .json / .txt)"));
+    const closeBtn = el("button", "icon-btn", "×");
+    closeBtn.type = "button";
+    closeBtn.addEventListener("click", () => pasteDialog.close());
+    head.appendChild(closeBtn);
+    inner.appendChild(head);
+
+    inner.appendChild(el("p", "modal-desc", "Paste a formatted Markdown sheet, canonical JSON sheet, or a single GateOverflow bookmarklet JSON clip."));
+    const ta = el("textarea", "input textarea");
+    ta.rows = 12;
+    ta.placeholder = "# Subject — PYQ Sheet\n\n### Q1. `[GATE CSE 2025]` *(1-Mark MCQ)*\nQuestion text...\n- (A) ...\n- (B) ...";
+    inner.appendChild(ta);
+
+    const foot = el("div", "modal-foot");
+    const cancelBtn = el("button", "btn btn-ghost", "Cancel");
+    cancelBtn.type = "button";
+    cancelBtn.addEventListener("click", () => pasteDialog.close());
+    const parseBtn = el("button", "btn btn-primary", "Parse & Preview");
+    parseBtn.type = "button";
+    parseBtn.addEventListener("click", () => {
+      const res = Parser.parseSheetInput(ta.value, "paste.md", state.questionStats);
+      pasteDialog.close();
+      openPreviewModal(res, "paste");
+    });
+    foot.appendChild(cancelBtn);
+    foot.appendChild(parseBtn);
+    inner.appendChild(foot);
+    pasteDialog.appendChild(inner);
+    if (!pasteDialog.open) pasteDialog.showModal();
+  }
+
+  function openBookmarkletModal() {
+    ensureModals();
+    clearNode(bookmarkletDialog);
+    const inner = el("div", "modal-inner");
+    const head = el("div", "modal-head");
+    head.appendChild(el("h3", "modal-title", "GateOverflow 1-Click Bookmarklet"));
+    const closeBtn = el("button", "icon-btn", "×");
+    closeBtn.type = "button";
+    closeBtn.addEventListener("click", () => bookmarkletDialog.close());
+    head.appendChild(closeBtn);
+    inner.appendChild(head);
+
+    inner.appendChild(el("p", "modal-desc", "Read-only personal study clipper: while viewing a single GateOverflow question page in your browser, click the bookmarklet to copy it as clean JSON, then paste it into PYQ Machine. Zero auto-fetching, zero Cloudflare bypass."));
+
+    const codeBox = el("textarea", "input textarea");
+    codeBox.readOnly = true;
+    codeBox.rows = 5;
+    codeBox.value = Parser.GATEOVERFLOW_BOOKMARKLET;
+    inner.appendChild(codeBox);
+
+    const foot = el("div", "modal-foot");
+    const copyBtn = el("button", "btn btn-primary", "Copy Bookmarklet");
+    copyBtn.type = "button";
+    copyBtn.addEventListener("click", () => {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(Parser.GATEOVERFLOW_BOOKMARKLET)
+          .then(() => notify("Copied GateOverflow bookmarklet! Save it as a browser bookmark URL."))
+          .catch(() => { codeBox.select(); notify("Select & copy the snippet manually."); });
+      } else {
+        codeBox.select();
+        notify("Select & copy the snippet manually.");
+      }
+    });
+    const closeFoot = el("button", "btn btn-ghost", "Close");
+    closeFoot.type = "button";
+    closeFoot.addEventListener("click", () => bookmarkletDialog.close());
+    foot.appendChild(closeFoot);
+    foot.appendChild(copyBtn);
+    inner.appendChild(foot);
+    bookmarkletDialog.appendChild(inner);
+    if (!bookmarkletDialog.open) bookmarkletDialog.showModal();
+  }
+
+  // ---- Library View ----
+  function renderLibrary() {
+    if (!rootEl) return;
+    clearNode(rootEl);
+
+    const draft = Store.loadActiveDraft();
+    if (draft && !session) {
+      const banner = el("div", "pyq-resume-banner");
+      const info = el("div", "pyq-resume-info");
+      info.appendChild(el("strong", "", `Resume active session: ${draft.sheetTitle || "PYQ Session"}`));
+      const remTxt = draft.mode === "exam" && draft.endAtMs
+        ? ` · ${fmtMmSs(Math.max(0, (draft.endAtMs - Date.now()) / 1000))} left`
+        : "";
+      const ansCount = draft.responses ? Object.keys(draft.responses).filter((k) => {
+        const v = draft.responses[k];
+        return Array.isArray(v) ? v.length > 0 : String(v || "").trim().length > 0;
+      }).length : 0;
+      info.appendChild(el("span", "", `Q${(draft.currentIdx || 0) + 1}/${draft.questionIds.length} · ${ansCount} answered · ${draft.mode.toUpperCase()}${remTxt}`));
+      const actions = el("div", "pyq-resume-actions");
+      const resumeBtn = el("button", "btn btn-primary pyq-cbt-btn-sm", "Resume");
+      resumeBtn.type = "button";
+      resumeBtn.addEventListener("click", () => resumeFromDraft(draft));
+      const discBtn = el("button", "btn btn-ghost pyq-cbt-btn-sm", "Discard");
+      discBtn.type = "button";
+      discBtn.addEventListener("click", () => {
+        Store.clearActiveDraft();
+        renderLibrary();
+        notify("Discarded saved session draft.");
+      });
+      actions.appendChild(resumeBtn);
+      actions.appendChild(discBtn);
+      banner.appendChild(info);
+      banner.appendChild(actions);
+      rootEl.appendChild(banner);
+    }
+
+    // Bank KPIs
+    const kpi = Store.computeBankKpis(state);
+    const kpiStrip = el("section", "pyq-kpi-strip");
+    kpiStrip.setAttribute("aria-label", "PYQ bank metrics");
+    const makeKpi = (label, val, unit, note) => {
+      const b = el("div", "stat-block");
+      b.appendChild(el("span", "stat-label", label));
+      const vr = el("div", "stat-value-row");
+      vr.appendChild(el("span", "stat-value", val));
+      if (unit) vr.appendChild(el("span", "stat-unit", unit));
+      b.appendChild(vr);
+      b.appendChild(el("span", "stat-note", note));
+      return b;
+    };
+    kpiStrip.appendChild(makeKpi("Attempted", String(kpi.attemptedQ), "Qs", `${getActiveSheets().length} active sheet(s)`));
+    kpiStrip.appendChild(makeKpi("Accuracy", kpi.attemptedQ > 0 ? kpi.accuracyPct.toFixed(1) : "—", "%", `${kpi.correctQ} right · ${kpi.wrongQ} wrong`));
+    kpiStrip.appendChild(makeKpi("Real score", kpi.attemptCount > 0 ? kpi.totalRealScore.toFixed(2) : "—", kpi.totalMaxScore > 0 ? `/ ${kpi.totalMaxScore}` : "", `${kpi.totalLucky} lucky guess(es) excluded`));
+    kpiStrip.appendChild(makeKpi("Avg time", kpi.avgSec > 0 ? String(kpi.avgSec) : "—", "sec/Q", kpi.avgSec > Store.SLOW_THRESHOLD_SEC ? "Watch >180s time sinks" : "Target <180s / Q"));
+    rootEl.appendChild(kpiStrip);
+
+    // Toolbar
+    const toolbar = el("div", "pyq-toolbar");
+    const leftGroup = el("div", "pyq-toolbar-group");
+
+    const fileLabel = el("label", "btn btn-primary");
+    fileLabel.tabIndex = 0;
+    fileLabel.appendChild(el("span", "", "Upload Sheet (.md/.json/.txt)"));
+    const fileInput = el("input");
+    fileInput.type = "file";
+    fileInput.accept = ".md,.json,.txt,text/markdown,application/json,text/plain";
+    fileInput.hidden = true;
+    fileInput.id = "pyq-upload-input";
+    fileInput.addEventListener("change", (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      if (file.size > Store.MAX_SHEET_BYTES) {
+        notify("File too large (>512 KB).");
+        fileInput.value = "";
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = Parser.parseSheetInput(String(reader.result || ""), file.name, state.questionStats);
+        openPreviewModal(res, "file");
+        fileInput.value = "";
+      };
+      reader.readAsText(file);
+    });
+    fileLabel.appendChild(fileInput);
+    leftGroup.appendChild(fileLabel);
+
+    const pasteBtn = el("button", "btn btn-secondary", "Paste Sheet Text");
+    pasteBtn.type = "button";
+    pasteBtn.addEventListener("click", openPasteModal);
+    leftGroup.appendChild(pasteBtn);
+
+    const sampleBtn = el("button", "btn btn-secondary", "Load Sample Sheet (CN 15Q No-OSI)");
+    sampleBtn.type = "button";
+    sampleBtn.id = "btn-pyq-load-sample";
+    sampleBtn.addEventListener("click", () => {
+      const res = Parser.parseSheetInput(Parser.SAMPLE_CN_SHEET_MD, "CN_PYQ_Practice_Sheet_Dec25.md", state.questionStats);
+      openPreviewModal(res, "sample");
+    });
+    leftGroup.appendChild(sampleBtn);
+
+    const rightGroup = el("div", "pyq-toolbar-group");
+    const bmBtn = el("button", "btn btn-ghost", "Copy GateOverflow Bookmarklet");
+    bmBtn.type = "button";
+    bmBtn.addEventListener("click", openBookmarkletModal);
+    rightGroup.appendChild(bmBtn);
+
+    const expBtn = el("button", "btn btn-ghost", "Export PYQ JSON");
+    expBtn.type = "button";
+    expBtn.addEventListener("click", () => {
+      const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "gate-2028-pyq-bank.json";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      notify("Exported gate-2028-pyq-bank.json");
+    });
+    rightGroup.appendChild(expBtn);
+
+    toolbar.appendChild(leftGroup);
+    toolbar.appendChild(rightGroup);
+    rootEl.appendChild(toolbar);
+
+    // Smart Re-Drills
+    const redrillPanel = el("section", "pyq-redrills-panel");
+    const rdHead = el("div", "pyq-redrills-head");
+    rdHead.appendChild(el("h3", "", "Smart Re-Drills"));
+    rdHead.appendChild(el("span", "stat-note", "Auto-built from your saved question history"));
+    redrillPanel.appendChild(rdHead);
+
+    const rdRow = el("div", "pyq-redrills-row");
+    const drillDefs = [
+      ["wrong", "Retry Wrong", true],
+      ["skipped", "Skipped Only", false],
+      ["lucky", "Lucky Guesses", true],
+      ["slow", "Slow >180s", false],
+      ["weak10", "Weak-Spot 10Q Sprint", true],
+    ];
+    for (const [kind, label, isHot] of drillDefs) {
+      const ds = Store.buildRedrillSheet(state, kind);
+      const btn = el("button", `pyq-drill-btn${isHot && ds.questions.length > 0 ? " is-hot" : ""}`);
+      btn.type = "button";
+      btn.dataset.drill = kind;
+      btn.disabled = ds.questions.length === 0;
+      btn.appendChild(el("span", "", label));
+      btn.appendChild(el("span", "pyq-drill-count", String(ds.questions.length)));
+      btn.addEventListener("click", () => startSession(ds, "practice"));
+      rdRow.appendChild(btn);
+    }
+    redrillPanel.appendChild(rdRow);
+    rootEl.appendChild(redrillPanel);
+
+    // Sheets Grid
+    const activeSheets = getActiveSheets();
+    if (activeSheets.length === 0) {
+      const empty = el("div", "pyq-empty-bank");
+      empty.appendChild(el("h3", "", "Your PYQ Machine is ready"));
+      empty.appendChild(el("p", "", "Import any verified .md / .json / .txt PYQ sheet, paste questions from GateOverflow, or launch the pre-bundled CN 15Q No-OSI sample sheet right now."));
+      const cta = el("button", "btn btn-primary", "Load Sample Sheet (CN 15Q No-OSI)");
+      cta.type = "button";
+      cta.addEventListener("click", () => {
+        const res = Parser.parseSheetInput(Parser.SAMPLE_CN_SHEET_MD, "CN_PYQ_Practice_Sheet_Dec25.md", state.questionStats);
+        openPreviewModal(res, "sample");
+      });
+      empty.appendChild(cta);
+      rootEl.appendChild(empty);
+      return;
+    }
+
+    const grid = el("div", "pyq-sheets-grid");
+    for (const sheet of activeSheets) {
+      const card = el("article", "pyq-sheet-card");
+      card.dataset.sheetId = sheet.id;
+
+      const top = el("div", "pyq-sheet-top");
+      const titleWrap = el("div");
+      titleWrap.appendChild(el("h3", "pyq-sheet-title", sheet.title));
+      const badges = el("div", "pyq-sheet-badges");
+      badges.appendChild(el("span", "pyq-badge pyq-badge-subject", Store.SUBJECT_LABELS[sheet.subjectId] || sheet.subjectId));
+      badges.appendChild(el("span", "pyq-badge", `${sheet.questions.length} Qs · ${sheet.totalMarks} marks`));
+      badges.appendChild(el("span", "pyq-badge", `${sheet.targetMin} min`));
+      titleWrap.appendChild(badges);
+      top.appendChild(titleWrap);
+      card.appendChild(top);
+
+      // Stats for this sheet
+      let doneQ = 0;
+      let corrQ = 0;
+      let wrongQ = 0;
+      for (const q of sheet.questions) {
+        const st = state.questionStats[q.id];
+        if (st && !st.deleted && st.attempts > 0) {
+          doneQ++;
+          if (st.lastStatus === "correct") corrQ++;
+          else if (st.lastStatus === "wrong") wrongQ++;
+        }
+      }
+      const completionPct = sheet.questions.length > 0 ? Math.round((doneQ / sheet.questions.length) * 100) : 0;
+      const sheetAcc = corrQ + wrongQ > 0 ? `${Math.round((corrQ / (corrQ + wrongQ)) * 100)}%` : "—";
+      const sheetAttempts = (state.attempts || []).filter((a) => !a.deleted && a.sheetId === sheet.id);
+      const bestScore = sheetAttempts.length > 0
+        ? Math.max(...sheetAttempts.map((a) => Number(a.rawScore) || 0)).toFixed(2)
+        : "—";
+
+      const metrics = el("div", "pyq-sheet-metrics");
+      const mm = (lbl, val) => {
+        const m = el("div", "pyq-mini-metric");
+        m.appendChild(el("span", "pyq-mini-label", lbl));
+        m.appendChild(el("span", "pyq-mini-val", val));
+        return m;
+      };
+      metrics.appendChild(mm("Completed", `${completionPct}% (${doneQ}/${sheet.questions.length})`));
+      metrics.appendChild(mm("Best score", bestScore === "—" ? "—" : `${bestScore}/${sheet.totalMarks}`));
+      metrics.appendChild(mm("Accuracy", sheetAcc));
+      card.appendChild(metrics);
+
+      const actions = el("div", "pyq-sheet-actions");
+      const pracBtn = el("button", "btn btn-primary pyq-cbt-btn-sm", doneQ > 0 ? "Resume / Practice" : "Practice Mode");
+      pracBtn.type = "button";
+      pracBtn.addEventListener("click", () => startSession(sheet, "practice"));
+      const examBtn = el("button", "btn btn-secondary pyq-cbt-btn-sm", "Exam Mode (CBT)");
+      examBtn.type = "button";
+      examBtn.addEventListener("click", () => startSession(sheet, "exam"));
+      actions.appendChild(pracBtn);
+      actions.appendChild(examBtn);
+
+      if (doneQ > 0) {
+        const revBtn = el("button", "btn btn-ghost pyq-cbt-btn-sm", "Review");
+        revBtn.type = "button";
+        revBtn.addEventListener("click", () => startSession(sheet, "review"));
+        actions.appendChild(revBtn);
+      }
+
+      const delBtn = el("button", "btn btn-ghost pyq-cbt-btn-sm", "Delete");
+      delBtn.type = "button";
+      delBtn.style.marginLeft = "auto";
+      delBtn.addEventListener("click", () => {
+        sheet.deleted = true;
+        sheet.updatedAtMs = Date.now();
+        lastDeletedSheet = sheet;
+        persistState();
+        renderLibrary();
+        showUndoDeleteToast(sheet.title);
+      });
+      actions.appendChild(delBtn);
+
+      card.appendChild(actions);
+      grid.appendChild(card);
+    }
+    rootEl.appendChild(grid);
+  }
+
+  // ---- CBT Focus Runner & Refresh Recovery ----
+  function startSession(sheet, mode) {
+    if (!sheet || !Array.isArray(sheet.questions) || sheet.questions.length === 0) {
+      notify("This sheet has no questions.");
+      return;
+    }
+    const now = Date.now();
+    const responses = {};
+    const confidence = {};
+    const checked = {};
+    const marked = {};
+    const visited = { [sheet.questions[0].id]: true };
+    const qTimers = {};
+
+    if (mode === "review") {
+      for (const q of sheet.questions) {
+        checked[q.id] = true;
+        visited[q.id] = true;
+        const st = state.questionStats[q.id];
+        if (st && st.lastConfidence) confidence[q.id] = st.lastConfidence;
+        if (st && st.lastSec) qTimers[q.id] = st.lastSec;
+      }
+    }
+
+    session = {
+      attemptId: `att-${now}-${Math.random().toString(36).slice(2, 6)}`,
+      sheet,
+      sheetId: sheet.id,
+      sheetTitle: sheet.title,
+      mode: mode === "review" ? "review" : (mode === "exam" ? "exam" : "practice"),
+      sectionFilter: "ALL",
+      currentIdx: 0,
+      startedAtMs: now,
+      endAtMs: mode === "exam" ? now + (sheet.targetMin || 40) * 60 * 1000 : 0,
+      responses,
+      confidence,
+      checked,
+      marked,
+      visited,
+      qTimers,
+      lastTickMs: now,
+      scratchpad: "",
+      submitted: mode === "review",
+      mistakeTags: {},
+      trapNotes: {},
+      flagged: {},
+    };
+
+    // Pre-fill existing personal trapNotes / mistakeTags / flagged
+    for (const q of sheet.questions) {
+      const st = state.questionStats[q.id];
+      if (st && !st.deleted) {
+        if (st.trapNote) session.trapNotes[q.id] = st.trapNote;
+        if (st.mistakeTag) session.mistakeTags[q.id] = st.mistakeTag;
+        if (st.flagged) session.flagged[q.id] = true;
+      }
+    }
+
+    mobilePaletteOpen = false;
+    bookmarkPickerOpenFor = null;
+    mountCbtOverlay();
+    scheduleDraftSave();
+    startTickLoop();
+    renderCbt();
+  }
+
+  function resumeFromDraft(draft) {
+    let sheet = getActiveSheets().find((s) => s.id === draft.sheetId);
+    if (!sheet && draft.sheetId && draft.sheetId.startsWith("redrill-")) {
+      sheet = Store.buildRedrillSheet(state, draft.sheetId.replace("redrill-", ""));
+    }
+    if (!sheet) {
+      Store.clearActiveDraft();
+      notify("Original sheet was deleted — draft cleared.");
+      renderLibrary();
+      return;
+    }
+    const now = Date.now();
+    session = {
+      attemptId: draft.attemptId || `att-${now}`,
+      sheet,
+      sheetId: sheet.id,
+      sheetTitle: sheet.title,
+      mode: draft.mode === "exam" ? "exam" : "practice",
+      sectionFilter: "ALL",
+      currentIdx: Math.max(0, Math.min(sheet.questions.length - 1, Number(draft.currentIdx) || 0)),
+      startedAtMs: Number(draft.startedAtMs) || now,
+      endAtMs: Number(draft.endAtMs) || 0,
+      responses: draft.responses && typeof draft.responses === "object" ? draft.responses : {},
+      confidence: draft.confidence && typeof draft.confidence === "object" ? draft.confidence : {},
+      checked: draft.checked && typeof draft.checked === "object" ? draft.checked : {},
+      marked: draft.marked && typeof draft.marked === "object" ? draft.marked : {},
+      visited: draft.visited && typeof draft.visited === "object" ? draft.visited : {},
+      qTimers: draft.qTimers && typeof draft.qTimers === "object" ? draft.qTimers : {},
+      lastTickMs: now,
+      scratchpad: typeof draft.scratchpad === "string" ? draft.scratchpad : "",
+      submitted: false,
+      mistakeTags: draft.mistakeTags && typeof draft.mistakeTags === "object" ? draft.mistakeTags : {},
+      trapNotes: draft.trapNotes && typeof draft.trapNotes === "object" ? draft.trapNotes : {},
+      flagged: draft.flagged && typeof draft.flagged === "object" ? draft.flagged : {},
+    };
+    mobilePaletteOpen = false;
+    bookmarkPickerOpenFor = null;
+    mountCbtOverlay();
+    startTickLoop();
+    renderCbt();
+  }
+
+  function scheduleDraftSave() {
+    if (!session || session.submitted || session.mode === "review") return;
+    clearTimeout(saveDraftTimer);
+    saveDraftTimer = setTimeout(() => {
+      if (!session || session.submitted || session.mode === "review") return;
+      Store.saveActiveDraft({
+        attemptId: session.attemptId,
+        sheetId: session.sheetId,
+        sheetTitle: session.sheetTitle,
+        questionIds: session.sheet.questions.map((q) => q.id),
+        mode: session.mode,
+        currentIdx: session.currentIdx,
+        startedAtMs: session.startedAtMs,
+        endAtMs: session.endAtMs,
+        responses: session.responses,
+        confidence: session.confidence,
+        checked: session.checked,
+        marked: session.marked,
+        visited: session.visited,
+        qTimers: session.qTimers,
+        scratchpad: session.scratchpad,
+        mistakeTags: session.mistakeTags,
+        trapNotes: session.trapNotes,
+        flagged: session.flagged,
+      });
+    }, 180);
+  }
+
+  function flushDraftNow() {
+    if (!session || session.submitted || session.mode === "review") return;
+    clearTimeout(saveDraftTimer);
+    Store.saveActiveDraft({
+      attemptId: session.attemptId,
+      sheetId: session.sheetId,
+      sheetTitle: session.sheetTitle,
+      questionIds: session.sheet.questions.map((q) => q.id),
+      mode: session.mode,
+      currentIdx: session.currentIdx,
+      startedAtMs: session.startedAtMs,
+      endAtMs: session.endAtMs,
+      responses: session.responses,
+      confidence: session.confidence,
+      checked: session.checked,
+      marked: session.marked,
+      visited: session.visited,
+      qTimers: session.qTimers,
+      scratchpad: session.scratchpad,
+      mistakeTags: session.mistakeTags,
+      trapNotes: session.trapNotes,
+      flagged: session.flagged,
+    });
+  }
+
+  function startTickLoop() {
+    stopTickLoop();
+    tickInterval = setInterval(() => {
+      if (!session || session.submitted || session.mode === "review") return;
+      const now = Date.now();
+      const deltaSec = Math.min(5, Math.max(0, (now - session.lastTickMs) / 1000));
+      session.lastTickMs = now;
+      const curQ = session.sheet.questions[session.currentIdx];
+      if (curQ) {
+        session.qTimers[curQ.id] = (Number(session.qTimers[curQ.id]) || 0) + deltaSec;
+      }
+      // Update timer pills lightweight (without re-rendering whole question DOM!)
+      const topTimer = document.getElementById("pyq-top-timer");
+      if (topTimer) {
+        if (session.mode === "exam" && session.endAtMs > 0) {
+          const remSec = Math.max(0, (session.endAtMs - now) / 1000);
+          topTimer.textContent = fmtMmSs(remSec);
+          topTimer.classList.toggle("is-warn", remSec <= 600 && remSec > 120);
+          topTimer.classList.toggle("is-urgent", remSec <= 120);
+          if (remSec <= 0) {
+            submitCurrentSession(true);
+            return;
+          }
+        } else {
+          topTimer.textContent = fmtMmSs((now - session.startedAtMs) / 1000);
+        }
+      }
+      const qTimerEl = document.getElementById("pyq-q-timer");
+      if (qTimerEl && curQ) {
+        const qSec = Math.floor(session.qTimers[curQ.id] || 0);
+        qTimerEl.textContent = `Q time ${fmtMmSs(qSec)}`;
+        qTimerEl.classList.toggle("is-slow", qSec > Store.SLOW_THRESHOLD_SEC);
+      }
+    }, 1000);
+  }
+
+  function stopTickLoop() {
+    if (tickInterval) {
+      clearInterval(tickInterval);
+      tickInterval = null;
+    }
+  }
+
+  function mountCbtOverlay() {
+    if (!cbtOverlay) {
+      cbtOverlay = el("div", "pyq-cbt-overlay");
+      cbtOverlay.id = "pyq-cbt-overlay";
+      cbtOverlay.setAttribute("role", "dialog");
+      cbtOverlay.setAttribute("aria-modal", "true");
+      document.body.appendChild(cbtOverlay);
+    }
+    if (!padPanel) {
+      padPanel = el("aside", "pyq-pad-panel");
+      padPanel.id = "pyq-pad-panel";
+      padPanel.hidden = true;
+      const head = el("div", "pyq-pad-head");
+      head.appendChild(el("strong", "", "Rough-Pad / Scratchpad"));
+      const closeBtn = el("button", "btn btn-ghost pyq-cbt-btn-sm", "×");
+      closeBtn.type = "button";
+      closeBtn.addEventListener("click", () => { padPanel.hidden = true; });
+      head.appendChild(closeBtn);
+      padPanel.appendChild(head);
+      padPanel.appendChild(el("div", "pyq-pad-units", "1 B = 8 bits · 1 Kbps = 1000 bps · 1 ms = 1000 µs · Stop&Wait η = Tt/(Tt+2Pt)"));
+      padTextarea = el("textarea", "pyq-pad-textarea");
+      padTextarea.placeholder = "Scratch calculations here (auto-saved with session)...";
+      padTextarea.addEventListener("input", () => {
+        if (session) {
+          session.scratchpad = padTextarea.value;
+          scheduleDraftSave();
+        }
+      });
+      padPanel.appendChild(padTextarea);
+      document.body.appendChild(padPanel);
+    }
+    cbtOverlay.hidden = false;
+    document.body.classList.add("pyq-cbt-open");
+  }
+
+  function closeCbtOverlay(keepDraft) {
+    stopTickLoop();
+    if (Calc) Calc.close();
+    if (padPanel) padPanel.hidden = true;
+    if (keepDraft) flushDraftNow();
+    if (cbtOverlay) cbtOverlay.hidden = true;
+    document.body.classList.remove("pyq-cbt-open");
+    session = null;
+    renderLibrary();
+  }
+
+  function hasResponse(qId) {
+    if (!session) return false;
+    const v = session.responses[qId];
+    if (Array.isArray(v)) return v.length > 0;
+    return v !== undefined && v !== null && String(v).trim() !== "";
+  }
+
+  function getPaletteStateClass(q) {
+    if (!session) return "";
+    if (session.submitted || session.mode === "review" || (session.mode === "practice" && session.checked[q.id])) {
+      const res = Store.scoreQuestion(q, session.responses[q.id]);
+      if (hasResponse(q.id)) {
+        return res.status === "correct" ? "state-answered" : "review-wrong";
+      }
+      if (session.mode === "review") {
+        const st = state.questionStats[q.id];
+        if (st && st.lastStatus === "correct") return "state-answered";
+        if (st && st.lastStatus === "wrong") return "review-wrong";
+      }
+    }
+    const ans = hasResponse(q.id);
+    const mark = Boolean(session.marked[q.id]);
+    const vis = Boolean(session.visited[q.id]);
+    if (ans && mark) return "state-answered-marked";
+    if (mark) return "state-marked";
+    if (ans) return "state-answered";
+    if (vis) return "state-not-answered";
+    return "";
+  }
+
+  function goToQuestion(idx) {
+    if (!session) return;
+    const max = session.sheet.questions.length - 1;
+    session.currentIdx = Math.max(0, Math.min(max, idx));
+    const q = session.sheet.questions[session.currentIdx];
+    if (q) session.visited[q.id] = true;
+    bookmarkPickerOpenFor = null;
+    mobilePaletteOpen = false;
+    scheduleDraftSave();
+    renderCbt();
+  }
+
+  function setQuestionOption(q, optKey) {
+    if (!session || session.submitted || session.mode === "review") return;
+    if (session.mode === "practice" && session.checked[q.id]) return;
+    if (q.type === "MSQ") {
+      const cur = Array.isArray(session.responses[q.id]) ? session.responses[q.id].slice() : [];
+      const i = cur.indexOf(optKey);
+      if (i === -1) cur.push(optKey);
+      else cur.splice(i, 1);
+      session.responses[q.id] = cur.sort();
+    } else {
+      session.responses[q.id] = [optKey];
+    }
+    scheduleDraftSave();
+    renderCbt();
+  }
+
+  function saveQuestionStatImmediate(q, res, sec, conf) {
+    const now = Date.now();
+    const prev = state.questionStats[q.id] || {
+      qId: q.id,
+      attempts: 0,
+      correctCount: 0,
+      wrongCount: 0,
+      skippedCount: 0,
+      bestSec: null,
+      avgSec: 0,
+      lastSec: 0,
+      lastStatus: "skipped",
+      lastConfidence: null,
+      luckyGuess: false,
+      mistakeTag: null,
+      trapNote: "",
+      flagged: false,
+      subjectId: q.subjectId || session.sheet.subjectId || "general",
+      chapterId: q.chapterId || "",
+      updatedAtMs: now,
+      deleted: false,
+    };
+    const rSec = Math.round(sec || 0);
+    const nextAttempts = prev.attempts + 1;
+    const nextAvg = prev.attempts === 0 ? rSec : Math.round((prev.avgSec * prev.attempts + rSec) / nextAttempts);
+    const nextBest = res.status === "correct"
+      ? (prev.bestSec === null ? rSec : Math.min(prev.bestSec, rSec))
+      : prev.bestSec;
+    const userTrap = session && typeof session.trapNotes[q.id] === "string" ? session.trapNotes[q.id] : prev.trapNote;
+    const userTag = session && session.mistakeTags[q.id] ? session.mistakeTags[q.id] : prev.mistakeTag;
+    const userFlag = session ? Boolean(session.flagged[q.id]) : prev.flagged;
+
+    state.questionStats[q.id] = {
+      ...prev,
+      attempts: nextAttempts,
+      correctCount: prev.correctCount + (res.status === "correct" ? 1 : 0),
+      wrongCount: prev.wrongCount + (res.status === "wrong" ? 1 : 0),
+      skippedCount: prev.skippedCount + (res.status === "skipped" ? 1 : 0),
+      bestSec: nextBest,
+      avgSec: nextAvg,
+      lastSec: rSec,
+      lastStatus: res.status,
+      lastConfidence: conf || prev.lastConfidence || null,
+      luckyGuess: res.status === "correct" && (conf === "guess"),
+      mistakeTag: userTag || null,
+      trapNote: userTrap || "",
+      flagged: userFlag,
+      updatedAtMs: now,
+      deleted: false,
+    };
+  }
+
+  function submitCurrentSession(autoSubmitted) {
+    if (!session || session.submitted) return;
+    stopTickLoop();
+    session.submitted = true;
+    const now = Date.now();
+    const durationSec = Math.max(1, Math.round((now - session.startedAtMs) / 1000));
+    const score = Store.scoreAttempt(
+      session.sheet.questions,
+      session.responses,
+      session.confidence,
+      session.qTimers
+    );
+
+    const syllabusMistakes = [];
+    for (const item of score.perQuestion) {
+      session.checked[item.q.id] = true;
+      saveQuestionStatImmediate(item.q, item, item.sec, item.conf);
+      if (item.status === "wrong" || item.isLucky || item.isSlow) {
+        syllabusMistakes.push({
+          subjectId: item.q.subjectId || session.sheet.subjectId || "general",
+          chapterId: item.q.chapterId || "",
+          reason: item.isLucky ? "guess" : (item.isSlow && item.status === "correct" ? "time" : (session.mistakeTags[item.q.id] || "concept")),
+          note: session.trapNotes[item.q.id] || item.q.examTag || "",
+        });
+      }
+    }
+
+    const attemptSummary = {
+      id: session.attemptId,
+      sheetId: session.sheetId,
+      sheetTitle: session.sheetTitle,
+      mode: session.mode,
+      startedAtMs: session.startedAtMs,
+      submittedAtMs: now,
+      durationSec,
+      rawScore: score.rawScore,
+      realScore: score.realScore,
+      maxScore: score.maxScore,
+      correct: score.correct,
+      wrong: score.wrong,
+      skipped: score.skipped,
+      luckyGuesses: score.luckyGuesses,
+      slowCount: score.slowCount,
+      negLoss: score.negLoss,
+      loggedToTracker: false,
+      updatedAtMs: now,
+      deleted: false,
+    };
+    state.attempts.unshift(attemptSummary);
+    Store.clearActiveDraft();
+
+    const sylRes = Store.syncMistakesToSyllabus(syllabusMistakes, session.sheetTitle, session.attemptId);
+    persistState();
+    renderCbt();
+    openResultsModal(attemptSummary, score, sylRes.linked, autoSubmitted);
+  }
+
+  function openResultsModal(attemptSummary, score, syllabusLinkedCount, autoSubmitted) {
+    ensureModals();
+    clearNode(resultsDialog);
+    const inner = el("div", "modal-inner");
+    const head = el("div", "modal-head");
+    head.appendChild(el("h3", "modal-title", autoSubmitted ? "Time Up — Sheet Submitted" : "Attempt Summary"));
+    const closeBtn = el("button", "icon-btn", "×");
+    closeBtn.type = "button";
+    closeBtn.addEventListener("click", () => resultsDialog.close());
+    head.appendChild(closeBtn);
+    inner.appendChild(head);
+
+    inner.appendChild(el("p", "modal-desc", `${attemptSummary.sheetTitle} · ${attemptSummary.mode.toUpperCase()} · ${fmtMmSs(attemptSummary.durationSec)}`));
+
+    const grid = el("div", "pyq-results-grid");
+    const mk = (lbl, val, sub) => {
+      const c = el("div", "pyq-res-card");
+      c.appendChild(el("span", "", lbl));
+      c.appendChild(el("strong", "", val));
+      c.appendChild(el("span", "", sub));
+      return c;
+    };
+    grid.appendChild(mk("Raw Score", `${score.rawScore.toFixed(2)}`, `out of ${score.maxScore.toFixed(2)}`));
+    grid.appendChild(mk("Real Score", `${score.realScore.toFixed(2)}`, "excl. lucky guesses"));
+    grid.appendChild(mk("Accuracy", `${score.accuracyPct.toFixed(1)}%`, `${score.correct}C · ${score.wrong}W · ${score.skipped}S`));
+    grid.appendChild(mk("Neg Leak", score.negLoss > 0 ? `-${score.negLoss.toFixed(2)}` : "0.00", `${score.luckyGuesses} lucky · ${score.slowCount} slow`));
+    inner.appendChild(grid);
+
+    // Section breakdown
+    const tw = el("div", "pyq-preview-table-wrap");
+    const tbl = el("table", "pyq-md-table");
+    const th = el("thead");
+    const hr = el("tr");
+    ["Section", "Score", "C / W / S", "Avg sec"].forEach((t) => hr.appendChild(el("th", "", t)));
+    th.appendChild(hr);
+    tbl.appendChild(th);
+    const tb = el("tbody");
+    for (const s of score.sections) {
+      const tr = el("tr");
+      tr.appendChild(el("td", "", s.section));
+      tr.appendChild(el("td", "", `${s.score.toFixed(2)} / ${s.maxScore.toFixed(2)}`));
+      tr.appendChild(el("td", "", `${s.correct} / ${s.wrong} / ${s.skipped}`));
+      tr.appendChild(el("td", "", `${s.avgSec}s`));
+      tb.appendChild(tr);
+    }
+    tbl.appendChild(tb);
+    tw.appendChild(tbl);
+    inner.appendChild(tw);
+
+    if (syllabusLinkedCount > 0) {
+      inner.appendChild(el("div", "pyq-badge pyq-badge-subject", `Queued ${syllabusLinkedCount} weak chapter(s) into Syllabus Due Today (checked boxes preserved!)`));
+    }
+
+    // Tracker auto-log option (avoids double-counting if Tracker timer is actively running!)
+    const timerRunning = Store.isTrackerTimerRunning();
+    const logLabel = el("label", "autolink-toggle");
+    const logChk = el("input");
+    logChk.type = "checkbox";
+    logChk.checked = !timerRunning && attemptSummary.durationSec >= 30;
+    logLabel.appendChild(logChk);
+    logLabel.appendChild(el("span", "", timerRunning
+      ? "Log session to Daily Tracker (OFF — live Tracker timer detected to avoid double-counting)"
+      : `Log ${Math.max(1, Math.round(attemptSummary.durationSec / 60))} min session to Daily Tracker (idempotent)`));
+    inner.appendChild(logLabel);
+
+    const foot = el("div", "modal-foot");
+    const revBtn = el("button", "btn btn-secondary", "Review Solutions");
+    revBtn.type = "button";
+    revBtn.addEventListener("click", () => resultsDialog.close());
+
+    const retryBtn = el("button", "btn btn-secondary", "Retry Wrong");
+    retryBtn.type = "button";
+    retryBtn.disabled = score.wrong === 0;
+    retryBtn.addEventListener("click", () => {
+      if (logChk.checked && !attemptSummary.loggedToTracker) {
+        const res = Store.logAttemptToTracker(attemptSummary.sheetTitle, session ? session.sheet.subjectId : "general", attemptSummary.durationSec, attemptSummary.id, attemptSummary.mode);
+        if (res.ok) attemptSummary.loggedToTracker = true;
+        persistState();
+      }
+      resultsDialog.close();
+      const rd = Store.buildRedrillSheet(state, "wrong");
+      startSession(rd, "practice");
+    });
+
+    const libBtn = el("button", "btn btn-primary", "Done & Back to Library");
+    libBtn.type = "button";
+    libBtn.addEventListener("click", () => {
+      if (logChk.checked && !attemptSummary.loggedToTracker) {
+        const res = Store.logAttemptToTracker(attemptSummary.sheetTitle, session ? session.sheet.subjectId : "general", attemptSummary.durationSec, attemptSummary.id, attemptSummary.mode);
+        if (res.ok) {
+          attemptSummary.loggedToTracker = true;
+          notify("Logged PYQ session to Daily Tracker.");
+        }
+        persistState();
+      }
+      resultsDialog.close();
+      closeCbtOverlay(false);
+    });
+    foot.appendChild(revBtn);
+    foot.appendChild(retryBtn);
+    foot.appendChild(libBtn);
+    inner.appendChild(foot);
+    resultsDialog.appendChild(inner);
+    if (!resultsDialog.open) resultsDialog.showModal();
+  }
+
+  function renderCbt() {
+    if (!session || !cbtOverlay) return;
+    clearNode(cbtOverlay);
+
+    const qs = session.sheet.questions;
+    const curQ = qs[session.currentIdx];
+    const isRevealed = session.submitted || session.mode === "review" || (session.mode === "practice" && session.checked[curQ.id]);
+
+    // Topbar
+    const topbar = el("header", "pyq-cbt-topbar");
+    const titleGrp = el("div", "pyq-cbt-title-group");
+    titleGrp.appendChild(el("span", "pyq-cbt-title", session.sheetTitle));
+
+    const sections = ["ALL"];
+    for (const q of qs) {
+      const sn = (q.section || "General").split("—")[0].trim();
+      if (!sections.includes(sn)) sections.push(sn);
+    }
+    if (sections.length > 2) {
+      const secBar = el("div", "pyq-cbt-sections");
+      for (const secLabel of sections) {
+        const stBtn = el("button", `pyq-sec-tab${session.sectionFilter === secLabel ? " is-active" : ""}`, secLabel === "ALL" ? "All" : secLabel);
+        stBtn.type = "button";
+        stBtn.addEventListener("click", () => {
+          session.sectionFilter = secLabel;
+          if (secLabel !== "ALL") {
+            const firstIdx = qs.findIndex((q) => (q.section || "General").split("—")[0].trim() === secLabel);
+            if (firstIdx !== -1) goToQuestion(firstIdx);
+            return;
+          }
+          renderCbt();
+        });
+        secBar.appendChild(stBtn);
+      }
+      titleGrp.appendChild(secBar);
+    }
+    topbar.appendChild(titleGrp);
+
+    const controls = el("div", "pyq-cbt-controls");
+    const timerPill = el("span", "pyq-timer-pill");
+    timerPill.id = "pyq-top-timer";
+    if (session.mode === "exam" && session.endAtMs > 0) {
+      const rem = Math.max(0, (session.endAtMs - Date.now()) / 1000);
+      timerPill.textContent = fmtMmSs(rem);
+      timerPill.classList.toggle("is-warn", rem <= 600 && rem > 120);
+      timerPill.classList.toggle("is-urgent", rem <= 120);
+    } else {
+      timerPill.textContent = fmtMmSs((Date.now() - session.startedAtMs) / 1000);
+    }
+    controls.appendChild(timerPill);
+
+    const calcBtn = el("button", "btn btn-secondary pyq-cbt-btn-sm", "Calc");
+    calcBtn.type = "button";
+    calcBtn.id = "btn-pyq-calc";
+    calcBtn.title = "Virtual Calculator (Alt+C)";
+    calcBtn.addEventListener("click", () => { if (Calc) Calc.toggle(); });
+    controls.appendChild(calcBtn);
+
+    const padBtn = el("button", "btn btn-secondary pyq-cbt-btn-sm", "Pad");
+    padBtn.type = "button";
+    padBtn.id = "btn-pyq-pad";
+    padBtn.title = "Rough-Pad (Alt+P)";
+    padBtn.addEventListener("click", () => {
+      if (!padPanel) return;
+      padPanel.hidden = !padPanel.hidden;
+      if (!padPanel.hidden && padTextarea) {
+        padTextarea.value = session.scratchpad || "";
+        padTextarea.focus();
+      }
+    });
+    controls.appendChild(padBtn);
+
+    if (!session.submitted && session.mode !== "review") {
+      const subBtn = el("button", "btn btn-primary pyq-cbt-btn-sm", session.mode === "exam" ? "Submit" : "Finish");
+      subBtn.type = "button";
+      subBtn.id = "btn-pyq-submit";
+      subBtn.addEventListener("click", () => submitCurrentSession(false));
+      controls.appendChild(subBtn);
+    }
+
+    const exitBtn = el("button", "btn btn-ghost pyq-cbt-btn-sm", "Exit");
+    exitBtn.type = "button";
+    exitBtn.addEventListener("click", () => closeCbtOverlay(!session.submitted && session.mode !== "review"));
+    controls.appendChild(exitBtn);
+
+    topbar.appendChild(controls);
+    cbtOverlay.appendChild(topbar);
+
+    // Body split: Question Pane + Palette Pane
+    const body = el("div", "pyq-cbt-body");
+    const qPane = el("main", "pyq-q-pane");
+    const qInner = el("div", "pyq-q-inner");
+
+    // Question header
+    const qHead = el("div", "pyq-q-head");
+    const metaL = el("div", "pyq-q-meta-left");
+    metaL.appendChild(el("span", "pyq-q-num", `Q${curQ.qNum}`));
+    if (curQ.examTag) metaL.appendChild(el("span", "pyq-exam-tag", curQ.examTag));
+    const negTxt = curQ.type === "MCQ" ? (curQ.marks === 2 ? "−0.67" : "−0.33") : "0";
+    metaL.appendChild(el("span", "pyq-marks-pill", `+${curQ.marks} / ${negTxt} · ${curQ.type}`));
+    qHead.appendChild(metaL);
+
+    const qSecNow = Math.floor(session.qTimers[curQ.id] || 0);
+    const qTimerEl = el("span", `pyq-q-timer${qSecNow > Store.SLOW_THRESHOLD_SEC ? " is-slow" : ""}`, `Q time ${fmtMmSs(qSecNow)}`);
+    qTimerEl.id = "pyq-q-timer";
+    qHead.appendChild(qTimerEl);
+    qInner.appendChild(qHead);
+
+    // Confidence chips
+    const confRow = el("div", "pyq-conf-row");
+    confRow.appendChild(el("span", "pyq-conf-label", "Confidence:"));
+    for (const [ck, clbl] of [["sure", "Sure"], ["50-50", "50-50"], ["guess", "Guess"]]) {
+      const cb = el("button", `pyq-conf-btn${session.confidence[curQ.id] === ck ? " is-active" : ""}`, clbl);
+      cb.type = "button";
+      cb.dataset.conf = ck;
+      cb.addEventListener("click", () => {
+        session.confidence[curQ.id] = session.confidence[curQ.id] === ck ? null : ck;
+        scheduleDraftSave();
+        renderCbt();
+      });
+      confRow.appendChild(cb);
+    }
+    qInner.appendChild(confRow);
+
+    // Question stem (Safe DOM Markdown renderer!)
+    const stemCard = el("div", "pyq-stem-card");
+    Parser.renderSafeMarkdown(stemCard, curQ.stemMd);
+    qInner.appendChild(stemCard);
+
+    // Options or NAT input
+    const evalRes = isRevealed ? Store.scoreQuestion(curQ, session.responses[curQ.id]) : null;
+    if (curQ.type === "NAT") {
+      const natBox = el("div", "pyq-nat-box");
+      natBox.appendChild(el("span", "field-label", "Enter Numerical Answer (decimals & negative allowed)"));
+      const row = el("div", "pyq-nat-input-row");
+      const natInput = el("input", "input pyq-nat-input");
+      natInput.type = "text";
+      natInput.inputMode = "decimal";
+      natInput.id = "pyq-nat-input";
+      natInput.placeholder = "e.g. 88.34";
+      natInput.value = session.responses[curQ.id] !== undefined ? String(session.responses[curQ.id]) : "";
+      natInput.disabled = isRevealed;
+      natInput.addEventListener("input", () => {
+        session.responses[curQ.id] = natInput.value;
+        scheduleDraftSave();
+      });
+      natInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          if (session.mode === "practice" && !isRevealed) checkPracticeQuestion(curQ);
+          else if (session.currentIdx < qs.length - 1) goToQuestion(session.currentIdx + 1);
+        }
+      });
+      row.appendChild(natInput);
+      natBox.appendChild(row);
+      qInner.appendChild(natBox);
+    } else {
+      const optsWrap = el("div", "pyq-options-list");
+      if (curQ.type === "MSQ") {
+        optsWrap.appendChild(el("span", "stat-note", "MSQ: Select ALL correct options (exact match, no negative marking)"));
+      }
+      const userArr = Array.isArray(session.responses[curQ.id]) ? session.responses[curQ.id] : [];
+      for (const opt of curQ.options) {
+        const isSel = userArr.includes(opt.key);
+        const isAns = curQ.answer.includes(opt.key);
+        let cls = "pyq-option-btn";
+        if (isRevealed) {
+          if (isAns) cls += " is-correct";
+          else if (isSel && !isAns) cls += " is-wrong";
+        } else if (isSel) {
+          cls += " is-selected";
+        }
+        const ob = el("button", cls);
+        ob.type = "button";
+        ob.dataset.optKey = opt.key;
+        ob.disabled = isRevealed;
+        ob.appendChild(el("span", "pyq-opt-key", opt.key));
+        const txtSpan = el("span");
+        Parser.renderSafeMarkdown(txtSpan, opt.textMd);
+        ob.appendChild(txtSpan);
+        ob.addEventListener("click", () => setQuestionOption(curQ, opt.key));
+        optsWrap.appendChild(ob);
+      }
+      qInner.appendChild(optsWrap);
+    }
+
+    // Question Action Bar
+    const qAct = el("div", "pyq-q-actions");
+    const leftAct = el("div", "pyq-q-actions-group");
+    if (!session.submitted && session.mode !== "review") {
+      const clearBtn = el("button", "btn btn-ghost pyq-cbt-btn-sm", "Clear");
+      clearBtn.type = "button";
+      clearBtn.addEventListener("click", () => {
+        delete session.responses[curQ.id];
+        delete session.checked[curQ.id];
+        scheduleDraftSave();
+        renderCbt();
+      });
+      leftAct.appendChild(clearBtn);
+
+      const markBtn = el("button", `btn pyq-cbt-btn-sm ${session.marked[curQ.id] ? "btn-primary" : "btn-secondary"}`, session.marked[curQ.id] ? "Marked" : "Mark for Review");
+      markBtn.type = "button";
+      markBtn.addEventListener("click", () => {
+        session.marked[curQ.id] = !session.marked[curQ.id];
+        scheduleDraftSave();
+        renderCbt();
+      });
+      leftAct.appendChild(markBtn);
+    }
+    const flagBtn = el("button", `btn pyq-cbt-btn-sm ${session.flagged[curQ.id] ? "btn-primary" : "btn-ghost"}`, session.flagged[curQ.id] ? "Trap Flagged" : "Flag Trap");
+    flagBtn.type = "button";
+    flagBtn.addEventListener("click", () => {
+      session.flagged[curQ.id] = !session.flagged[curQ.id];
+      if (state.questionStats[curQ.id]) {
+        state.questionStats[curQ.id].flagged = session.flagged[curQ.id];
+        state.questionStats[curQ.id].updatedAtMs = Date.now();
+        persistState();
+      }
+      scheduleDraftSave();
+      renderCbt();
+    });
+    leftAct.appendChild(flagBtn);
+    qAct.appendChild(leftAct);
+
+    const rightAct = el("div", "pyq-q-actions-group");
+    const prevBtn = el("button", "btn btn-secondary pyq-cbt-btn-sm", "← Prev");
+    prevBtn.type = "button";
+    prevBtn.disabled = session.currentIdx === 0;
+    prevBtn.addEventListener("click", () => goToQuestion(session.currentIdx - 1));
+    rightAct.appendChild(prevBtn);
+
+    if (session.mode === "practice" && !isRevealed) {
+      const checkBtn = el("button", "btn btn-primary pyq-cbt-btn-sm", "Check Answer");
+      checkBtn.type = "button";
+      checkBtn.id = "btn-pyq-check";
+      checkBtn.addEventListener("click", () => checkPracticeQuestion(curQ));
+      rightAct.appendChild(checkBtn);
+    }
+
+    const nextBtn = el("button", `btn pyq-cbt-btn-sm ${isRevealed || session.mode === "exam" ? "btn-primary" : "btn-secondary"}`, session.currentIdx === qs.length - 1 ? "Finish" : "Next →");
+    nextBtn.type = "button";
+    nextBtn.addEventListener("click", () => {
+      if (session.currentIdx === qs.length - 1) {
+        if (!session.submitted && session.mode !== "review") submitCurrentSession(false);
+      } else {
+        goToQuestion(session.currentIdx + 1);
+      }
+    });
+    rightAct.appendChild(nextBtn);
+    qAct.appendChild(rightAct);
+    qInner.appendChild(qAct);
+
+    // Revealed Solution Drawer
+    if (isRevealed) {
+      const solBox = el("section", "pyq-sol-box");
+      const solHead = el("div", "pyq-sol-head");
+      const isLucky = evalRes && evalRes.status === "correct" && session.confidence[curQ.id] === "guess";
+      let verdictTxt = "Official Solution";
+      let vCls = "is-skipped";
+      if (session.mode !== "review" || hasResponse(curQ.id)) {
+        if (evalRes.status === "correct") {
+          verdictTxt = `Correct (+${curQ.marks})`;
+          vCls = "is-correct";
+        } else if (evalRes.status === "wrong") {
+          const pen = curQ.type === "MCQ" ? (curQ.marks === 2 ? "−0.67" : "−0.33") : "0";
+          verdictTxt = `Wrong (${pen})`;
+          vCls = "is-wrong";
+        } else {
+          verdictTxt = "Skipped (0)";
+          vCls = "is-skipped";
+        }
+      }
+      const vWrap = el("div", "pyq-q-meta-left");
+      vWrap.appendChild(el("span", `pyq-sol-verdict ${vCls}`, verdictTxt));
+      if (isLucky) {
+        vWrap.appendChild(el("span", "pyq-badge pyq-badge-lucky", "Lucky Guess!"));
+      }
+      let ansLabel = "";
+      if (curQ.type === "NAT") {
+        ansLabel = curQ.natAnswer !== null
+          ? `Answer: ${curQ.natAnswer}${curQ.natMin !== null && curQ.natMax !== null ? ` (range ${curQ.natMin}–${curQ.natMax})` : ""}`
+          : "Answer key missing";
+      } else {
+        ansLabel = curQ.answer.length ? `Answer: (${curQ.answer.join(", ")})` : "Answer key missing";
+      }
+      vWrap.appendChild(el("span", "pyq-badge", ansLabel));
+      solHead.appendChild(vWrap);
+
+      if (curQ.sourceUrl && Store.isSafeHttpsUrl(curQ.sourceUrl)) {
+        const srcA = el("a", "pyq-inline-link", `${curQ.sourceLabel || "GateOverflow"} ↗`);
+        srcA.href = curQ.sourceUrl;
+        srcA.target = "_blank";
+        srcA.rel = "noopener noreferrer";
+        solHead.appendChild(srcA);
+      }
+      solBox.appendChild(solHead);
+
+      if (curQ.solutionStepsMd && curQ.solutionStepsMd.length > 0) {
+        const stepsDiv = el("div");
+        Parser.renderSafeMarkdown(stepsDiv, curQ.solutionStepsMd.map((s) => `- ${s}`).join("\n"));
+        solBox.appendChild(stepsDiv);
+      }
+
+      if (curQ.trapNote) {
+        const tc = el("div", "pyq-trap-card");
+        tc.appendChild(el("strong", "", "GATE Trap: "));
+        const sp = el("span");
+        Parser.renderSafeMarkdown(sp, curQ.trapNote);
+        tc.appendChild(sp);
+        solBox.appendChild(tc);
+      }
+
+      // Mistake tag chips
+      const mRow = el("div", "pyq-mistake-row");
+      mRow.appendChild(el("span", "pyq-conf-label", "Mistake tag:"));
+      for (const mk of ["concept", "silly", "time", "guess"]) {
+        const mb = el("button", `pyq-mistake-chip${session.mistakeTags[curQ.id] === mk ? " is-active" : ""}`, mk);
+        mb.type = "button";
+        mb.addEventListener("click", () => {
+          session.mistakeTags[curQ.id] = session.mistakeTags[curQ.id] === mk ? null : mk;
+          if (state.questionStats[curQ.id]) {
+            state.questionStats[curQ.id].mistakeTag = session.mistakeTags[curQ.id];
+            state.questionStats[curQ.id].updatedAtMs = Date.now();
+            persistState();
+          }
+          scheduleDraftSave();
+          renderCbt();
+        });
+        mRow.appendChild(mb);
+      }
+      solBox.appendChild(mRow);
+
+      // Personal trapNote + Bookmark Formula button
+      const noteRow = el("div", "pyq-trap-note-row");
+      const noteInput = el("input", "input");
+      noteInput.type = "text";
+      noteInput.maxLength = 400;
+      noteInput.placeholder = "Your personal trap note (saved forever)...";
+      noteInput.value = session.trapNotes[curQ.id] || "";
+      noteInput.addEventListener("change", () => {
+        session.trapNotes[curQ.id] = noteInput.value.trim();
+        if (state.questionStats[curQ.id]) {
+          state.questionStats[curQ.id].trapNote = session.trapNotes[curQ.id];
+          state.questionStats[curQ.id].updatedAtMs = Date.now();
+          persistState();
+        }
+        scheduleDraftSave();
+        notify("Trap note saved.");
+      });
+      noteRow.appendChild(noteInput);
+
+      const bmBtn = el("button", "btn btn-secondary pyq-cbt-btn-sm", "+ Bookmark Formula");
+      bmBtn.type = "button";
+      bmBtn.id = "btn-pyq-bookmark-formula";
+      bmBtn.addEventListener("click", () => {
+        bookmarkPickerOpenFor = bookmarkPickerOpenFor === curQ.id ? null : curQ.id;
+        renderCbt();
+      });
+      noteRow.appendChild(bmBtn);
+      solBox.appendChild(noteRow);
+
+      if (bookmarkPickerOpenFor === curQ.id) {
+        solBox.appendChild(buildBookmarkPicker(curQ));
+      }
+
+      qInner.appendChild(solBox);
+    }
+
+    qPane.appendChild(qInner);
+    body.appendChild(qPane);
+
+    // Right TCS iON Question Palette
+    const pal = el("aside", `pyq-palette-pane${mobilePaletteOpen ? " is-mobile-open" : ""}`);
+    pal.id = "pyq-palette-pane";
+    const palHead = el("div", "pyq-palette-head");
+    palHead.appendChild(el("h3", "", "Question Palette"));
+    const closePalBtn = el("button", "btn btn-ghost pyq-cbt-btn-sm pyq-mobile-pal-close", "Hide");
+    closePalBtn.type = "button";
+    closePalBtn.style.display = mobilePaletteOpen ? "inline-flex" : "none";
+    closePalBtn.addEventListener("click", () => {
+      mobilePaletteOpen = false;
+      renderCbt();
+    });
+    palHead.appendChild(closePalBtn);
+    pal.appendChild(palHead);
+
+    let cAns = 0;
+    let cNoAns = 0;
+    let cMark = 0;
+    let cAnsMark = 0;
+    const pGrid = el("div", "pyq-palette-grid");
+    qs.forEach((q, idx) => {
+      const stCls = getPaletteStateClass(q);
+      if (stCls === "state-answered-marked") cAnsMark++;
+      else if (stCls === "state-answered") cAns++;
+      else if (stCls === "state-marked") cMark++;
+      else if (stCls === "state-not-answered") cNoAns++;
+
+      const pb = el("button", `pyq-pal-btn ${stCls}${idx === session.currentIdx ? " is-current" : ""}`, String(q.qNum));
+      pb.type = "button";
+      pb.addEventListener("click", () => goToQuestion(idx));
+      pGrid.appendChild(pb);
+    });
+    pal.appendChild(pGrid);
+
+    const legend = el("div", "pyq-pal-legend");
+    const mkLeg = (sw, txt) => {
+      const it = el("div", "pyq-leg-item");
+      it.appendChild(el("span", `pyq-leg-swatch ${sw}`));
+      it.appendChild(el("span", "", txt));
+      return it;
+    };
+    legend.appendChild(mkLeg("sw-ans", `Answered (${cAns})`));
+    legend.appendChild(mkLeg("sw-noans", `Not Ans (${cNoAns})`));
+    legend.appendChild(mkLeg("sw-mark", `Marked (${cMark})`));
+    legend.appendChild(mkLeg("sw-ansmark", `Ans+Mark (${cAnsMark})`));
+    pal.appendChild(legend);
+
+    pal.appendChild(el("p", "pyq-kbd-hint", "Keys: A–D / 1–4 pick · ←/→ move · Enter check/next · M mark · C clear · Alt+C calc · Alt+P pad"));
+    body.appendChild(pal);
+    cbtOverlay.appendChild(body);
+
+    // Mobile sticky palette toggle pill
+    const totalAns = qs.filter((q) => hasResponse(q.id)).length;
+    const mobToggle = el("button", "btn btn-primary pyq-cbt-btn-sm pyq-mobile-pal-toggle", `Palette · ${totalAns}/${qs.length}`);
+    mobToggle.type = "button";
+    mobToggle.addEventListener("click", () => {
+      mobilePaletteOpen = !mobilePaletteOpen;
+      renderCbt();
+    });
+    cbtOverlay.appendChild(mobToggle);
+  }
+
+  function buildBookmarkPicker(curQ) {
+    const row = el("div", "pyq-bookmark-row");
+    const subs = Store.getSyllabusSubjects();
+    if (subs.length === 0) {
+      row.appendChild(el("span", "stat-note", "Open Syllabus once to initialize chapters for Formula Vault bookmarking."));
+      return row;
+    }
+    const subSel = el("select", "input compact-select");
+    subs.forEach((s) => {
+      const o = el("option", "", s.name);
+      o.value = s.id;
+      if (s.id === (curQ.subjectId || session.sheet.subjectId)) o.selected = true;
+      subSel.appendChild(o);
+    });
+    const chSel = el("select", "input compact-select");
+    const fillCh = () => {
+      clearNode(chSel);
+      const sub = subs.find((s) => s.id === subSel.value) || subs[0];
+      (sub.chapters || []).forEach((c) => {
+        const o = el("option", "", c.title);
+        o.value = c.id;
+        chSel.appendChild(o);
+      });
+    };
+    subSel.addEventListener("change", fillCh);
+    fillCh();
+
+    const textIn = el("input", "input");
+    textIn.type = "text";
+    textIn.style.flex = "1";
+    textIn.style.minWidth = "180px";
+    textIn.maxLength = 400;
+    textIn.value = curQ.trapNote || (curQ.solutionStepsMd && curQ.solutionStepsMd[0]) || "";
+    textIn.placeholder = "Formula / key rule to save...";
+
+    const saveBtn = el("button", "btn btn-primary pyq-cbt-btn-sm", "Save to Vault");
+    saveBtn.type = "button";
+    saveBtn.addEventListener("click", () => {
+      const res = Store.bookmarkFormulaToSyllabus(
+        subSel.value,
+        chSel.value,
+        curQ.examTag || `PYQ Q${curQ.qNum}`,
+        textIn.value,
+        curQ.examTag || ""
+      );
+      if (res.ok) {
+        notify(res.duplicate ? `Already in ${res.chapterTitle}.` : `Bookmarked to ${res.chapterTitle} Formula Vault!`);
+        bookmarkPickerOpenFor = null;
+        renderCbt();
+      } else {
+        notify(res.error || "Could not bookmark formula.");
+      }
+    });
+
+    row.appendChild(subSel);
+    row.appendChild(chSel);
+    row.appendChild(textIn);
+    row.appendChild(saveBtn);
+    return row;
+  }
+
+  function checkPracticeQuestion(q) {
+    if (!session || session.mode !== "practice") return;
+    session.checked[q.id] = true;
+    const res = Store.scoreQuestion(q, session.responses[q.id]);
+    saveQuestionStatImmediate(q, res, session.qTimers[q.id] || 0, session.confidence[q.id] || null);
+    persistState();
+    scheduleDraftSave();
+    renderCbt();
+  }
+
+  function handleKeydown(e) {
+    if (!session || !cbtOverlay || cbtOverlay.hidden) return;
+    // Alt+C / Alt+P work globally inside CBT
+    if (e.altKey && !e.ctrlKey && !e.metaKey) {
+      const k = e.key.toLowerCase();
+      if (k === "c") { e.preventDefault(); if (Calc) Calc.toggle(); return; }
+      if (k === "p") {
+        e.preventDefault();
+        if (padPanel) {
+          padPanel.hidden = !padPanel.hidden;
+          if (!padPanel.hidden && padTextarea) { padTextarea.value = session.scratchpad || ""; padTextarea.focus(); }
+        }
+        return;
+      }
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const tag = e.target && e.target.tagName ? e.target.tagName.toUpperCase() : "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target && e.target.isContentEditable)) return;
+    if (Calc && Calc.isOpen() && e.target && e.target.closest && e.target.closest("#pyq-calc-panel")) return;
+
+    const curQ = session.sheet.questions[session.currentIdx];
+    if (!curQ) return;
+    const low = e.key.toLowerCase();
+
+    if (e.key === "ArrowLeft") { e.preventDefault(); goToQuestion(session.currentIdx - 1); return; }
+    if (e.key === "ArrowRight") { e.preventDefault(); goToQuestion(session.currentIdx + 1); return; }
+    if (low === "m" && !session.submitted && session.mode !== "review") {
+      e.preventDefault();
+      session.marked[curQ.id] = !session.marked[curQ.id];
+      scheduleDraftSave();
+      renderCbt();
+      return;
+    }
+    if (low === "c" && !session.submitted && session.mode !== "review") {
+      e.preventDefault();
+      delete session.responses[curQ.id];
+      delete session.checked[curQ.id];
+      scheduleDraftSave();
+      renderCbt();
+      return;
+    }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (session.mode === "practice" && !session.checked[curQ.id]) checkPracticeQuestion(curQ);
+      else if (session.currentIdx < session.sheet.questions.length - 1) goToQuestion(session.currentIdx + 1);
+      return;
+    }
+    if (curQ.type !== "NAT" && !session.submitted && session.mode !== "review") {
+      const keyMap = { "1": "A", "2": "B", "3": "C", "4": "D", a: "A", b: "B", c: "C", d: "D" };
+      const chosen = keyMap[low];
+      if (chosen && curQ.options.some((o) => o.key === chosen)) {
+        e.preventDefault();
+        setQuestionOption(curQ, chosen);
+      }
+    }
+  }
+
+  function init(mountEl) {
+    rootEl = mountEl || document.getElementById("pyq-view");
+    if (!rootEl) return;
+    state = Store.loadState();
+    if (!initialized) {
+      initialized = true;
+      document.addEventListener("keydown", handleKeydown);
+      window.addEventListener("pagehide", flushDraftNow);
+      window.addEventListener("storage", (e) => {
+        if (e.key === Store.STORAGE_KEY && e.newValue) {
+          try {
+            state = Store.sanitizePyqState(JSON.parse(e.newValue));
+            if (!session) renderLibrary();
+          } catch {
+            // ignore
+          }
+        }
+      });
+      if (window.GateSync && typeof window.GateSync.register === "function") {
+        window.GateSync.register("pyq", (remote) => {
+          if (remote) {
+            state = Store.sanitizePyqState(remote);
+            if (!session) renderLibrary();
+          }
+        });
+      }
+    }
+    renderLibrary();
+  }
+
+  window.GatePyqCbt = {
+    init,
+    renderLibrary,
+    openSampleSheet: () => {
+      const res = Parser.parseSheetInput(Parser.SAMPLE_CN_SHEET_MD, "CN_PYQ_Practice_Sheet_Dec25.md", state.questionStats);
+      openPreviewModal(res, "sample");
+    },
+    isSessionOpen: () => Boolean(session),
+  };
+})();

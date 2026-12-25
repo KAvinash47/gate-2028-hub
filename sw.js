@@ -1,5 +1,5 @@
 /* GATE 2028 Hub Service Worker — Offline-First App Shell + Web Push Reminders */
-const CACHE_NAME = "gate-2028-hub-v21";
+const CACHE_NAME = "gate-2028-hub-v22";
 const CORE_ASSETS = [
   "./",
   "./index.html",
@@ -10,12 +10,17 @@ const CORE_ASSETS = [
   "./tracker.css",
   "./syllabus.css",
   "./mocks.css",
+  "./pyq.css",
   "./shared.css",
   "./shared.js",
   "./app.js",
   "./tracker.js",
   "./syllabus.js",
   "./mocks.js",
+  "./pyq-store.js",
+  "./pyq-parser.js",
+  "./pyq-calc.js",
+  "./pyq-cbt.js",
   "./sync.js",
   "./manifest.json",
   "./icons/icon-192.png",

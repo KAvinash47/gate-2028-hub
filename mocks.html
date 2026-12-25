@@ -13,6 +13,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="mocks.css">
+  <link rel="stylesheet" href="pyq.css">
   <link rel="stylesheet" href="shared.css">
   <script src="shared.js"></script>
 </head>
@@ -85,6 +86,16 @@
   </header>
 
   <main id="main-content" class="container main-layout">
+    <!-- Segmented Sub-Tabs: FLT Analytics | PYQ Machine (preserves crisp 4-tab top nav!) -->
+    <div class="mocks-subtabs-bar">
+      <div class="mocks-subtabs" role="tablist" aria-label="Mocks sections">
+        <button id="subtab-flt" class="mocks-subtab-btn is-active" type="button" role="tab" aria-selected="true" aria-controls="flt-view">FLT Analytics</button>
+        <button id="subtab-pyq" class="mocks-subtab-btn" type="button" role="tab" aria-selected="false" aria-controls="pyq-view">PYQ Machine</button>
+      </div>
+      <span id="mocks-subtab-meta" class="mocks-subtab-meta">Full-length tests &amp; error leaks</span>
+    </div>
+
+    <div id="flt-view" role="tabpanel" aria-labelledby="subtab-flt" style="display:flex;flex-direction:column;gap:20px;">
     <!-- KPI Strip -->
     <section class="mocks-kpi-strip" aria-label="Mock test performance metrics">
       <div class="stat-block">
@@ -275,6 +286,9 @@
         </table>
       </div>
     </section>
+    </div>
+
+    <section id="pyq-view" class="pyq-root" role="tabpanel" aria-labelledby="subtab-pyq" hidden></section>
   </main>
 
   <footer class="app-footer">
@@ -433,6 +447,10 @@
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
   <script src="sync.js"></script>
+  <script src="pyq-store.js"></script>
+  <script src="pyq-parser.js"></script>
+  <script src="pyq-calc.js"></script>
+  <script src="pyq-cbt.js"></script>
   <script src="mocks.js"></script>
 </body>
 </html>

@@ -1210,9 +1210,55 @@
 
   render();
 
-  // Lightweight PWA shortcut: ./mocks.html?action=new opens Add Mock modal cleanly
+  // Sub-tab switching: FLT Analytics | PYQ Machine (?tab=pyq deep-link)
+  const subtabFlt = document.getElementById("subtab-flt");
+  const subtabPyq = document.getElementById("subtab-pyq");
+  const fltView = document.getElementById("flt-view");
+  const pyqView = document.getElementById("pyq-view");
+  const subtabMeta = document.getElementById("mocks-subtab-meta");
+  let pyqInited = false;
+
+  function switchMocksTab(tabName, updateUrl = true) {
+    const isPyq = tabName === "pyq";
+    if (subtabFlt) {
+      subtabFlt.classList.toggle("is-active", !isPyq);
+      subtabFlt.setAttribute("aria-selected", isPyq ? "false" : "true");
+    }
+    if (subtabPyq) {
+      subtabPyq.classList.toggle("is-active", isPyq);
+      subtabPyq.setAttribute("aria-selected", isPyq ? "true" : "false");
+    }
+    if (fltView) fltView.hidden = isPyq;
+    if (pyqView) pyqView.hidden = !isPyq;
+    if (subtabMeta) {
+      subtabMeta.textContent = isPyq
+        ? "CBT runner, virtual calculator & Drive-only PYQ bank"
+        : "Full-length tests & error leaks";
+    }
+    if (isPyq && !pyqInited && window.GatePyqCbt && typeof window.GatePyqCbt.init === "function") {
+      pyqInited = true;
+      window.GatePyqCbt.init(pyqView);
+    } else if (isPyq && pyqInited && window.GatePyqCbt && typeof window.GatePyqCbt.renderLibrary === "function") {
+      window.GatePyqCbt.renderLibrary();
+    }
+    if (updateUrl && window.history && window.history.replaceState) {
+      const url = new URL(location.href);
+      if (isPyq) url.searchParams.set("tab", "pyq");
+      else url.searchParams.delete("tab");
+      window.history.replaceState({}, document.title, url.pathname + url.search + url.hash);
+    }
+  }
+
+  if (subtabFlt) subtabFlt.addEventListener("click", () => switchMocksTab("flt"));
+  if (subtabPyq) subtabPyq.addEventListener("click", () => switchMocksTab("pyq"));
+
+  // Lightweight PWA shortcut: ./mocks.html?action=new opens Add Mock modal cleanly, ?tab=pyq opens PYQ Machine
   const qp = new URLSearchParams(location.search);
+  if (qp.get("tab") === "pyq") {
+    switchMocksTab("pyq", false);
+  }
   if (qp.get("action") === "new") {
+    switchMocksTab("flt", false);
     openMockModal(null);
     if (window.history && window.history.replaceState) {
       window.history.replaceState({}, document.title, location.pathname + location.hash);
