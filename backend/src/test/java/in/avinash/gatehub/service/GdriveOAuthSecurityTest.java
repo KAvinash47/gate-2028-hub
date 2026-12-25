@@ -11,6 +11,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -27,6 +28,7 @@ import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.sql.ResultSet;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -34,6 +36,7 @@ import java.util.Base64;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -42,7 +45,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -223,7 +228,155 @@ public final class GdriveOAuthSecurityTest {
         assertEquals(2, http.requests.size(), "only 1 additional Google token exchange during race");
         assertEquals(2, jdbc.updateCount.get(), "only 1 additional DB upsert during race");
 
-        System.out.println("PASS: GdriveOAuthSecurityTest (all 9 BUG-01 checks passed)");
+        testInvalidGrantCompareAndDelete();
+
+        System.out.println("PASS: GdriveOAuthSecurityTest (all 10 BUG-01 + BUG-04 checks passed)");
+    }
+
+    private static void testInvalidGrantCompareAndDelete() throws Exception {
+        record TokenRow(String ownerId, String encRefresh, String encIv, String scope, long updatedAtMs) {}
+        AtomicReference<TokenRow> dbRow = new AtomicReference<>();
+        CountDownLatch oldRefreshInFlight = new CountDownLatch(1);
+        CountDownLatch newLinkCommitted = new CountDownLatch(1);
+
+        JdbcTemplate casJdbc = new JdbcTemplate() {
+            @Override
+            public <T> List<T> query(String sql, RowMapper<T> rm, Object... args) {
+                TokenRow r = dbRow.get();
+                if (r == null || !r.ownerId.equals(args[0])) return List.of();
+                ResultSet rs = (ResultSet) Proxy.newProxyInstance(
+                        ResultSet.class.getClassLoader(),
+                        new Class<?>[]{ResultSet.class},
+                        (p, m, a) -> switch (m.getName()) {
+                            case "getString" -> switch ((String) a[0]) {
+                                case "enc_refresh" -> r.encRefresh;
+                                case "enc_iv" -> r.encIv;
+                                case "token_scope" -> r.scope;
+                                default -> "";
+                            };
+                            case "getLong" -> r.updatedAtMs;
+                            default -> null;
+                        }
+                );
+                try {
+                    return List.of(rm.mapRow(rs, 0));
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+
+            @Override
+            public int update(String sql, Object... args) {
+                String s = sql.trim().toUpperCase(Locale.ROOT);
+                if (s.startsWith("INSERT INTO GDRIVE_TOKENS")) {
+                    dbRow.set(new TokenRow((String) args[0], (String) args[1], (String) args[2], (String) args[3], (Long) args[5]));
+                    return 1;
+                }
+                if (s.startsWith("DELETE FROM GDRIVE_TOKENS")) {
+                    assertTrue(sql.contains("enc_refresh") && sql.contains("enc_iv"),
+                            "invalid_grant delete must be conditioned on enc_refresh and enc_iv");
+                    TokenRow cur = dbRow.get();
+                    if (cur != null && cur.ownerId.equals(args[0])
+                            && cur.encRefresh.equals(args[1]) && cur.encIv.equals(args[2])) {
+                        dbRow.set(null);
+                        return 1;
+                    }
+                    return 0;
+                }
+                return 0;
+            }
+        };
+
+        HttpClient raceHttp = new HttpClient() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> HttpResponse<T> send(HttpRequest req, HttpResponse.BodyHandler<T> h) {
+                String body = RecordingHttpClient.readBody(req);
+                int status;
+                String json;
+                if (body.contains("grant_type=refresh_token")) {
+                    oldRefreshInFlight.countDown();
+                    try {
+                        newLinkCommitted.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    status = 400;
+                    json = "{\"error\":\"invalid_grant\"}";
+                } else {
+                    status = 200;
+                    json = "{\"access_token\":\"at_new\",\"refresh_token\":\"rt_new\",\"scope\":\"https://www.googleapis.com/auth/drive.file\",\"expires_in\":3599}";
+                }
+                final int fStatus = status;
+                final String fJson = json;
+                return (HttpResponse<T>) Proxy.newProxyInstance(
+                        HttpResponse.class.getClassLoader(),
+                        new Class<?>[]{HttpResponse.class},
+                        (p, m, a) -> switch (m.getName()) {
+                            case "statusCode" -> fStatus;
+                            case "body" -> fJson;
+                            case "request" -> req;
+                            case "uri" -> req.uri();
+                            case "headers" -> java.net.http.HttpHeaders.of(Collections.emptyMap(), (k, v) -> true);
+                            case "version" -> Version.HTTP_1_1;
+                            case "previousResponse", "sslSession" -> Optional.empty();
+                            default -> null;
+                        }
+                );
+            }
+            @Override public Optional<CookieHandler> cookieHandler() { return Optional.empty(); }
+            @Override public Optional<Duration> connectTimeout() { return Optional.empty(); }
+            @Override public Redirect followRedirects() { return Redirect.NEVER; }
+            @Override public Optional<ProxySelector> proxy() { return Optional.empty(); }
+            @Override public javax.net.ssl.SSLContext sslContext() { return null; }
+            @Override public javax.net.ssl.SSLParameters sslParameters() { return null; }
+            @Override public Optional<Authenticator> authenticator() { return Optional.empty(); }
+            @Override public Version version() { return Version.HTTP_1_1; }
+            @Override public Optional<java.util.concurrent.Executor> executor() { return Optional.empty(); }
+            @Override public <T> CompletableFuture<HttpResponse<T>> sendAsync(HttpRequest r, HttpResponse.BodyHandler<T> h) { throw new UnsupportedOperationException(); }
+            @Override public <T> CompletableFuture<HttpResponse<T>> sendAsync(HttpRequest r, HttpResponse.BodyHandler<T> h, HttpResponse.PushPromiseHandler<T> p) { throw new UnsupportedOperationException(); }
+        };
+
+        GdriveOAuthService svc = new GdriveOAuthService(casJdbc, MAPPER, raceHttp);
+        setField(svc, "clientId", "test-client-id.apps.googleusercontent.com");
+        setField(svc, "clientSecret", "test-client-secret-placeholder");
+        setField(svc, "tokenEncKey", TEST_SECRET);
+        setField(svc, "sessionSecret", "");
+        setField(svc, "callbackUrl", CALLBACK_URL);
+        setField(svc, "allowedOriginsRaw", ALLOWED_ORIGIN);
+        svc.init();
+
+        // Seed initial token via legitimate OAuth link
+        var init1 = svc.buildAuthUrl("google:u1", ALLOWED_ORIGIN);
+        String st1 = parseQuery(URI.create(init1.url()).getRawQuery()).get("state");
+        assertTrue(svc.handleCallback("code_old", st1, null, init1.bindCookieValue()).success(), "seed link must succeed");
+        String oldCipher = dbRow.get().encRefresh;
+
+        // Thread 1 starts refresh on old token
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        Future<GdriveOAuthService.MintResult> f1 = pool.submit(() -> svc.mintFreshAccessToken("google:u1"));
+        assertTrue(oldRefreshInFlight.await(5, TimeUnit.SECONDS), "old refresh must enter flight");
+
+        // Thread 2 re-links brand-new token while stale refresh is in flight
+        var init2 = svc.buildAuthUrl("google:u1", ALLOWED_ORIGIN);
+        String st2 = parseQuery(URI.create(init2.url()).getRawQuery()).get("state");
+        assertTrue(svc.handleCallback("code_new", st2, null, init2.bindCookieValue()).success(), "re-link must succeed");
+        String newCipher = dbRow.get().encRefresh;
+        assertTrue(!newCipher.equals(oldCipher), "new encrypted row must differ from old row");
+        newLinkCommitted.countDown();
+
+        // Stale invalid_grant must NOT delete the new token or return NEEDS_RECONNECT
+        GdriveOAuthService.MintResult staleRes = f1.get(5, TimeUnit.SECONDS);
+        pool.shutdown();
+        assertEquals(GdriveOAuthService.MintStatus.ERROR, staleRes.status(), "stale invalid_grant must return retryable ERROR");
+        assertEquals("token_replaced", staleRes.reason(), "stale invalid_grant reason must be token_replaced");
+        assertTrue(dbRow.get() != null && newCipher.equals(dbRow.get().encRefresh), "brand-new token must survive stale invalid_grant");
+
+        // Genuine invalid_grant (when row matches) MUST still delete the row and return NEEDS_RECONNECT
+        GdriveOAuthService.MintResult genuineRes = svc.mintFreshAccessToken("google:u1");
+        assertEquals(GdriveOAuthService.MintStatus.NEEDS_RECONNECT, genuineRes.status(), "genuine invalid_grant must return NEEDS_RECONNECT");
+        assertEquals("invalid_grant", genuineRes.reason(), "genuine invalid_grant reason must be invalid_grant");
+        assertTrue(dbRow.get() == null, "genuine invalid_grant must delete the matching row");
     }
 
     private static String buildLegacyState(String ownerId, String returnOrigin) throws Exception {

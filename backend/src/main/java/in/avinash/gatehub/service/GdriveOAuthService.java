@@ -392,9 +392,20 @@ public class GdriveOAuthService {
 
             String errCode = json != null ? json.path("error").asText("") : "";
             if ("invalid_grant".equals(errCode)) {
-                jdbcTemplate.update("DELETE FROM gdrive_tokens WHERE owner_id = ?", ownerId);
-                log.info("Removed expired or revoked Google Drive refresh token row (invalid_grant).");
-                return MintResult.needsReconnect("invalid_grant");
+                // Compare-and-delete against the exact encrypted row snapshot that produced invalid_grant,
+                // preventing a stale in-flight refresh from wiping a newly re-linked refresh token.
+                int deleted = jdbcTemplate.update(
+                        "DELETE FROM gdrive_tokens WHERE owner_id = ? AND enc_refresh = ? AND enc_iv = ?",
+                        ownerId,
+                        stored.encRefresh(),
+                        stored.encIv()
+                );
+                if (deleted > 0) {
+                    log.info("Removed expired or revoked Google Drive refresh token row (invalid_grant).");
+                    return MintResult.needsReconnect("invalid_grant");
+                }
+                log.info("Skipped deleting Google Drive refresh token after stale invalid_grant (row replaced or removed).");
+                return MintResult.error("token_replaced");
             }
 
             log.warn("Google Drive token refresh failed with HTTP {}", status);
