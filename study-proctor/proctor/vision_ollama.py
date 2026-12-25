@@ -14,6 +14,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from .activity_log import ACTIVITY_LOG, ActivityLog
 from .config import ProctorConfig
 from .window_tracker import WindowSnapshot
 
@@ -117,26 +118,26 @@ def capture_screen_jpeg_ram(max_width: int = 768, jpeg_quality: int = 65) -> byt
         raw_bytes = None
 
 
-def parse_classification_json(raw_text: str) -> tuple[str, float, str]:
-    """Parse strict JSON classification from model output safely."""
+def parse_classification_details(raw_text: str) -> tuple[str, float, str, str]:
+    """Parse strict JSON classification from model output safely, returning (category, confidence, reason, seen)."""
     text = (raw_text or "").strip()
     if not text:
-        return ("uncertain", 0.0, "empty_response")
+        return ("uncertain", 0.0, "empty_response", "")
 
     candidate = text
     if not (candidate.startswith("{") and candidate.endswith("}")):
         match = _JSON_OBJECT_RE.search(text)
         if not match:
-            return ("uncertain", 0.0, "invalid_json")
+            return ("uncertain", 0.0, "invalid_json", "")
         candidate = match.group(0)
 
     try:
         obj = json.loads(candidate)
     except (json.JSONDecodeError, ValueError):
-        return ("uncertain", 0.0, "invalid_json")
+        return ("uncertain", 0.0, "invalid_json", "")
 
     if not isinstance(obj, dict):
-        return ("uncertain", 0.0, "invalid_json")
+        return ("uncertain", 0.0, "invalid_json", "")
 
     cat = str(obj.get("category", "uncertain")).strip().lower()
     if cat not in _VALID_CATEGORIES:
@@ -153,6 +154,13 @@ def parse_classification_json(raw_text: str) -> tuple[str, float, str]:
     reason = " ".join(str(obj.get("reason", "")).strip().split())[:100]
     if not reason:
         reason = cat
+    seen = " ".join(str(obj.get("seen", "")).strip().split())[:90]
+    return (cat, conf, reason, seen)
+
+
+def parse_classification_json(raw_text: str) -> tuple[str, float, str]:
+    """Parse strict JSON classification from model output safely."""
+    cat, conf, reason, _seen = parse_classification_details(raw_text)
     return (cat, conf, reason)
 
 
@@ -163,9 +171,11 @@ class OllamaClassifier:
         self,
         config: ProctorConfig,
         screenshot_fn: Callable[[int, int], bytes | None] | None = None,
+        activity_log: ActivityLog | None = None,
     ) -> None:
         self._config = config
         self._screenshot_fn = screenshot_fn or capture_screen_jpeg_ram
+        self._log = activity_log if activity_log is not None else ACTIVITY_LOG
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[float, AIDecision]] = {}
         self._ollama_ok = False
@@ -202,6 +212,11 @@ class OllamaClassifier:
         cache_key = snapshot.normalized_key
         cached = self.get_cached(cache_key)
         if cached is not None:
+            self._log.emit(
+                "LLM",
+                f"Cache hit → {cached.category.upper()} ({cached.confidence:.2f}) | {cached.reason}",
+                level="ai",
+            )
             return cached
 
         with self._lock:
@@ -293,6 +308,7 @@ class OllamaClassifier:
 
         t = threading.Thread(target=_do_unload, name="proctor-ollama-unload", daemon=True)
         t.start()
+        self._log.emit("VRAM", f"Unloaded {model_name} (keep_alive: 0)", level="ok")
         return True
 
     def shutdown(self) -> None:
@@ -450,6 +466,11 @@ class OllamaClassifier:
         cache_key = snapshot.normalized_key
         cached = self.get_cached(cache_key)
         if cached is not None:
+            self._log.emit(
+                "LLM",
+                f"Cache hit → {cached.category.upper()} ({cached.confidence:.2f}) | {cached.reason}",
+                level="ai",
+            )
             return cached
 
         now = time.monotonic()
@@ -507,22 +528,35 @@ class OllamaClassifier:
                     self._config.ollama_jpeg_quality,
                 )
                 if shot_bytes:
+                    kb = max(1, int(round(len(shot_bytes) / 1024.0)))
                     jpeg_buf = bytearray(shot_bytes)
                     encoded = base64.b64encode(jpeg_buf)
                     img_b64_buf = bytearray(encoded)
                     payload["images"] = [img_b64_buf.decode("ascii")]
                     source_label = "ollama_vision"
+                    self._log.emit(
+                        "SHOT",
+                        f"Captured RAM screenshot ({self._config.ollama_max_width}px JPEG, {kb} KB) → sending to {model}",
+                        level="ai",
+                    )
 
             with self._lock:
                 self._last_call_ts = time.monotonic()
 
+            t_call = time.monotonic()
             resp = self._http_json("/api/generate", payload, timeout=self._config.ollama_timeout_sec)
             # Retry without "think" key once if Ollama rejected an unknown parameter
             if resp is None and "think" in payload:
                 payload.pop("think", None)
                 resp = self._http_json("/api/generate", payload, timeout=self._config.ollama_timeout_sec)
+            elapsed_ms = int(round((time.monotonic() - t_call) * 1000.0))
 
             if not resp:
+                self._log.emit(
+                    "LLM",
+                    f"({elapsed_ms:,}ms) No response from {model} (timeout/offline) → UNCERTAIN",
+                    level="warn",
+                )
                 return AIDecision(
                     category="uncertain",
                     confidence=0.0,
@@ -536,7 +570,14 @@ class OllamaClassifier:
                 self._loaded_model_name = model
 
             raw_response = str(resp.get("response", ""))
-            cat, conf, reason = parse_classification_json(raw_response)
+            cat, conf, reason, seen = parse_classification_details(raw_response)
+            seen_part = f'seen="{seen}" → ' if seen else ""
+            lvl = "warn" if cat == "distraction" else ("ok" if cat == "study" else "ai")
+            self._log.emit(
+                "LLM",
+                f"({elapsed_ms:,}ms) {seen_part}{cat.upper()} ({conf:.2f}) | {reason}",
+                level=lvl,
+            )
             decision = AIDecision(
                 category=cat,
                 confidence=conf,
@@ -560,3 +601,83 @@ class OllamaClassifier:
             jpeg_buf = None
             if "payload" in locals() and isinstance(payload, dict):
                 payload.pop("images", None)
+
+    def generate_text_json(
+        self,
+        system: str,
+        prompt: str,
+        timeout_sec: float = 11.0,
+        keep_alive: str = "30s",
+        num_predict: int = 220,
+    ) -> dict[str, Any] | None:
+        """
+        One-shot text-only JSON generation serialized on the single-worker executor
+        so RTX 3050 6 GB VRAM never runs two concurrent Ollama inferences.
+        Returns parsed dict or None on offline/busy/timeout/malformed JSON.
+        """
+        # Wait at most 2s if a Layer-3 vision job is currently running
+        with self._lock:
+            inflight = self._inflight_future
+        if inflight is not None and not inflight.done():
+            try:
+                inflight.result(timeout=2.0)
+            except Exception:
+                return None
+
+        status = self.probe(force=False)
+        if not status["ollamaOk"] or not status["ollamaModel"]:
+            return None
+
+        model = status["ollamaModel"]
+        bounded_timeout = max(1.0, min(11.0, float(timeout_sec)))
+        payload: dict[str, Any] = {
+            "model": model,
+            "system": str(system or ""),
+            "prompt": str(prompt or ""),
+            "stream": False,
+            "think": False,
+            "format": "json",
+            "keep_alive": str(keep_alive or "30s"),
+            "options": {
+                "temperature": 0,
+                "num_ctx": 4096,
+                "num_predict": max(64, min(400, int(num_predict))),
+            },
+        }
+
+        def _do_call() -> dict[str, Any] | None:
+            resp = self._http_json("/api/generate", payload, timeout=bounded_timeout)
+            if resp is None and "think" in payload:
+                payload.pop("think", None)
+                resp = self._http_json("/api/generate", payload, timeout=bounded_timeout)
+            return resp
+
+        try:
+            fut = self._executor.submit(_do_call)
+            resp = fut.result(timeout=bounded_timeout + 1.0)
+        except Exception:
+            return None
+
+        if not isinstance(resp, dict):
+            return None
+
+        with self._lock:
+            self._model_loaded = True
+            self._loaded_model_name = model
+
+        raw_text = str(resp.get("response", "") or "").strip()
+        if not raw_text:
+            return None
+        candidate = raw_text
+        if not (candidate.startswith("{") and candidate.endswith("}")):
+            # Extract outermost JSON object (supports nested arrays/objects)
+            first = candidate.find("{")
+            last = candidate.rfind("}")
+            if first == -1 or last <= first:
+                return None
+            candidate = candidate[first:last + 1]
+        try:
+            parsed = json.loads(candidate)
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None

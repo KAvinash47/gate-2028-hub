@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from .activity_log import ACTIVITY_LOG, ActivityLog
 from .config import FORBIDDEN_KEYS, ProctorConfig, save_config
 from .presence import PresenceResult, WebcamPresenceDetector
 from .vision_ollama import AIDecision, OllamaClassifier
@@ -66,6 +67,7 @@ class ProctorEngine:
         wall_time_fn: Callable[[], float] | None = None,
         config_path: Any = None,
         on_idle_exit: Callable[[], None] | None = None,
+        activity_log: ActivityLog | None = None,
     ) -> None:
         self.config = config
         self._window_provider = window_provider
@@ -75,6 +77,7 @@ class ProctorEngine:
         self._wall_now = wall_time_fn or time.time
         self._config_path = config_path
         self._on_idle_exit = on_idle_exit
+        self._log = activity_log if activity_log is not None else ACTIVITY_LOG
 
         self._lock = threading.Lock()
         self._stop_evt = threading.Event()
@@ -113,10 +116,15 @@ class ProctorEngine:
         self._last_category = "study"
         self._webcam_available: bool | None = None
         self._runtime_allowlist: set[str] = set()
+        self._last_logged_win: tuple[str, str] | None = None
+        self._last_logged_cam_unavail = ""
+        self._last_logged_cam_unavail_ts = -9999.0
 
         self._seq = 0
         self._events: collections.deque[ProctorEvent] = collections.deque(maxlen=200)
         self._hooks: dict[str, list[EventHook]] = {}
+        self._status_extenders: list[Callable[[dict[str, Any]], None]] = []
+        self._report_inflight = 0
 
     # ---- Plugin hook registry (extensible for posture, analytics, OCR, MCP export) ----
 
@@ -124,12 +132,39 @@ class ProctorEngine:
         with self._lock:
             self._hooks.setdefault(event_type, []).append(callback)
 
+    def register_status_extender(self, callback: Callable[[dict[str, Any]], None]) -> None:
+        with self._lock:
+            self._status_extenders.append(callback)
+
+    def set_status_extender(self, callback: Callable[[dict[str, Any]], None]) -> None:
+        self.register_status_extender(callback)
+
+    def begin_report(self) -> None:
+        """Refcounted guard preventing auto_exit_idle while end-of-session synthesis runs."""
+        with self._lock:
+            self._report_inflight += 1
+            self._last_activity_ts = self._now()
+
+    def end_report(self) -> None:
+        with self._lock:
+            self._report_inflight = max(0, self._report_inflight - 1)
+            self._last_activity_ts = self._now()
+
     def _emit_event_locked(self, event_type: str, payload: dict[str, Any]) -> list[tuple[EventHook, dict[str, Any]]]:
         self._seq += 1
         evt = ProctorEvent(seq=self._seq, type=event_type, ts=round(self._wall_now(), 3), payload=payload)
         self._events.append(evt)
         evt_dict = evt.to_dict()
         callbacks = list(self._hooks.get(event_type, ())) + list(self._hooks.get("*", ()))
+        return [(cb, dict(evt_dict)) for cb in callbacks]
+
+    def _emit_internal_hook_locked(self, event_type: str, payload: dict[str, Any]) -> list[tuple[EventHook, dict[str, Any]]]:
+        """Dispatch internal plugin hooks WITHOUT polluting client-facing self._events queue."""
+        callbacks = list(self._hooks.get(event_type, ()))
+        if not callbacks:
+            return []
+        evt_dict = {"type": event_type, "ts": round(self._wall_now(), 3)}
+        evt_dict.update(payload)
         return [(cb, dict(evt_dict)) for cb in callbacks]
 
     def _dispatch_hooks(self, items: list[tuple[EventHook, dict[str, Any]]]) -> None:
@@ -176,7 +211,9 @@ class ProctorEngine:
 
     def start(self, subject: str = "", chapter: str = "", notebook_mode: bool | None = None) -> dict[str, Any]:
         now = self._now()
+        hooks_to_run: list[tuple[EventHook, dict[str, Any]]] = []
         with self._lock:
+            prev_state = self._state
             self._state = "monitoring"
             self._ever_started = True
             self._idle_since_ts = None
@@ -195,6 +232,9 @@ class ProctorEngine:
             self._last_presence_poll_ts = -9999.0
             self._last_warning_ts = -9999.0
             self._last_category = "study"
+            self._last_logged_win = None
+            self._last_logged_cam_unavail = ""
+            self._last_logged_cam_unavail_ts = -9999.0
             self._last_decision = {
                 "category": "study",
                 "reason": "Monitoring started",
@@ -202,13 +242,33 @@ class ProctorEngine:
                 "confidence": 1.0,
             }
             nb = self._notebook_mode
+            sub_lbl = self._subject or "Study"
+            ch_lbl = f" — {self._chapter}" if self._chapter else ""
+            nb_lbl = " [notebook mode]" if nb else ""
+            hooks_to_run.extend(self._emit_internal_hook_locked("session_start", {
+                "subject": self._subject,
+                "chapter": self._chapter,
+                "notebookMode": nb,
+            }))
+            if prev_state != "monitoring":
+                hooks_to_run.extend(self._emit_internal_hook_locked("state_change", {
+                    "fromState": prev_state,
+                    "toState": "monitoring",
+                    "reason": "start",
+                }))
+        self._log.emit("SYS", f"Started monitoring: {sub_lbl}{ch_lbl}{nb_lbl}", level="ok")
         if nb:
             self._presence.release()
+            self._log.emit("CAM", "Notebook mode active — webcam released", level="cam")
+        if hooks_to_run:
+            self._dispatch_hooks(hooks_to_run)
         return self.get_status(since_seq=0)
 
-    def stop(self) -> dict[str, Any]:
+    def stop(self, unload_model: bool = True, reason: str = "stop") -> dict[str, Any]:
         now = self._now()
+        hooks_to_run: list[tuple[EventHook, dict[str, Any]]] = []
         with self._lock:
+            prev_state = self._state
             self._state = "idle"
             self._window_epoch += 1
             epoch = self._window_epoch
@@ -226,10 +286,24 @@ class ProctorEngine:
                 "source": "engine",
                 "confidence": 1.0,
             }
-        # Invalidate in-flight AI work, release webcam & free Ollama VRAM immediately
+            hooks_to_run.extend(self._emit_internal_hook_locked("session_stop", {
+                "reason": str(reason or "stop")[:64],
+                "subtractSec": 0,
+            }))
+            if prev_state != "idle":
+                hooks_to_run.extend(self._emit_internal_hook_locked("state_change", {
+                    "fromState": prev_state,
+                    "toState": "idle",
+                    "reason": str(reason or "stop")[:64],
+                }))
+        # Invalidate in-flight AI work; optionally defer unload_model() until after finalize-report
         self._classifier.set_active_window_epoch(epoch)
-        self._classifier.unload_model()
-        self._presence.release()
+        if unload_model:
+            self._classifier.unload_model()
+            self._presence.release()
+        self._log.emit("SYS", f"Stopped monitoring (reason={reason})", level="info")
+        if hooks_to_run:
+            self._dispatch_hooks(hooks_to_run)
         return self.get_status(since_seq=0)
 
     def set_notebook_mode(self, enabled: bool) -> dict[str, Any]:
@@ -243,6 +317,9 @@ class ProctorEngine:
                 self._state = "monitoring"
         if val:
             self._presence.release()
+            self._log.emit("CAM", "Notebook mode ON — webcam released", level="cam")
+        else:
+            self._log.emit("CAM", "Notebook mode OFF — webcam presence check active", level="cam")
         return self.get_status(since_seq=0)
 
     def allow_keyword(self, keyword: str = "", persistent: bool = False) -> dict[str, Any]:
@@ -278,6 +355,7 @@ class ProctorEngine:
             }
             persist_needed = bool(persistent)
         self._classifier.invalidate_cache_for_keyword(kw)
+        self._log.emit("ALLOW", f'Allowlisted "{kw}" ({"persistent" if persist_needed else "session"})', level="ok")
         if persist_needed:
             try:
                 save_config(self.config, self._config_path)
@@ -318,9 +396,19 @@ class ProctorEngine:
                 "confidence": 1.0,
             }
             hooks_to_run.extend(self._emit_event_locked("manual_pause", {"reason": clean_reason}))
+            hooks_to_run.extend(self._emit_internal_hook_locked("session_stop", {
+                "reason": "manual_pause",
+                "subtractSec": 0,
+            }))
+            hooks_to_run.extend(self._emit_internal_hook_locked("state_change", {
+                "fromState": "monitoring",
+                "toState": "idle",
+                "reason": "manual_pause",
+            }))
         self._classifier.set_active_window_epoch(epoch)
         self._classifier.unload_model()
         self._presence.release()
+        self._log.emit("SYS", f"Manual pause: {clean_reason}", level="warn")
         if hooks_to_run:
             self._dispatch_hooks(hooks_to_run)
         return self.get_status(since_seq=0)
@@ -350,7 +438,7 @@ class ProctorEngine:
             return False
         now = self._now()
         with self._lock:
-            if self._state != "idle" or self._idle_exit_triggered:
+            if self._state != "idle" or self._idle_exit_triggered or self._report_inflight > 0:
                 return False
             ref_ts = self._idle_since_ts if self._idle_since_ts is not None else self._last_activity_ts
             if self._last_activity_ts > ref_ts:
@@ -365,7 +453,7 @@ class ProctorEngine:
             if state not in ("monitoring", "paused_absent"):
                 self._last_tick_ts = now
                 limit = float(getattr(self.config, "auto_exit_idle_sec", 0.0) or 0.0)
-                if state == "idle" and limit > 0.0 and not self._idle_exit_triggered:
+                if state == "idle" and limit > 0.0 and not self._idle_exit_triggered and self._report_inflight == 0:
                     ref_ts = self._idle_since_ts if self._idle_since_ts is not None else self._last_activity_ts
                     if self._last_activity_ts > ref_ts:
                         ref_ts = self._last_activity_ts
@@ -375,6 +463,7 @@ class ProctorEngine:
                 if not fire_idle_exit:
                     return
         if fire_idle_exit:
+            self._log.emit("SYS", "Idle timeout reached — exiting cleanly", level="info")
             self._presence.release()
             cb = self._on_idle_exit
             if cb is not None:
@@ -404,10 +493,30 @@ class ProctorEngine:
         # Layer 2: Webcam presence check (runs in monitoring & paused_absent so we detect return!)
         if do_presence:
             pres = self._presence.check_presence()
+            cam_log_msg = ""
+            cam_log_lvl = "cam"
             with self._lock:
                 self._webcam_available = pres.available
                 if self._state in ("monitoring", "paused_absent") and not self._notebook_mode:
                     hooks_to_run.extend(self._apply_presence_locked(pres, now))
+                absent_int = int(round(self._absent_sec))
+                if not pres.available or pres.present is None:
+                    reason = str(pres.reason or "unavailable")[:60]
+                    if reason != self._last_logged_cam_unavail or (now - self._last_logged_cam_unavail_ts) >= 60.0:
+                        self._last_logged_cam_unavail = reason
+                        self._last_logged_cam_unavail_ts = now
+                        cam_log_msg = f"Webcam unavailable ({reason})"
+                else:
+                    self._last_logged_cam_unavail = ""
+                    if pres.present:
+                        fc = max(1, int(pres.faces))
+                        cam_log_msg = f"Face: present ({fc}/{fc}) | absent: {absent_int}s"
+                    else:
+                        cam_log_msg = f"Face: absent (0) | absent: {absent_int}s"
+                        if absent_int >= 30:
+                            cam_log_lvl = "warn"
+            if cam_log_msg:
+                self._log.emit("CAM", cam_log_msg, level=cam_log_lvl)
 
         # Layer 1 + Layer 3: Active window + non-blocking Ollama AI check
         if do_window:
@@ -442,6 +551,9 @@ class ProctorEngine:
                     decision_category = "uncertain"
                     decision_reason = ai_dec.reason
 
+            win_log_msg = ""
+            win_log_lvl = "info"
+            strike_log_msg = ""
             with self._lock:
                 self._active_snapshot = snap
                 self._last_category = decision_category
@@ -451,16 +563,69 @@ class ProctorEngine:
                     "source": decision_source,
                     "confidence": round(float(decision_conf), 2),
                 }
+                if snap is not None:
+                    win_disp = "ambiguous" if (win_cls.category == "ambiguous" and decision_category == "uncertain" and decision_reason in ("ollama_pending", "ollama_busy", "ollama_cooldown")) else decision_category
+                    win_state_key = (cur_key, win_disp)
+                    if win_state_key != self._last_logged_win:
+                        self._last_logged_win = win_state_key
+                        app_disp = (snap.app or "unknown")[:24]
+                        title_disp = (snap.title or "untitled")[:90]
+                        win_log_msg = f'{app_disp} | "{title_disp}" → {win_disp}'
+                        win_log_lvl = "ok" if decision_category == "study" else ("warn" if decision_category == "distraction" else "info")
                 if self._state == "monitoring":
+                    sample_dt = dt if dt > 0 else self.config.window_poll_sec
+                    hooks_to_run.extend(self._emit_internal_hook_locked("window_sample", {
+                        "app": snap.app if snap else "",
+                        "title": snap.title if snap else "",
+                        "normalizedKey": cur_key,
+                        "category": decision_category,
+                        "state": self._state,
+                        "dtSec": round(float(sample_dt), 3),
+                        "epoch": cur_epoch,
+                    }))
+                    prev_seq = self._seq
                     h, should_release = self._apply_window_decision_locked(
                         decision_category, decision_reason, snap, now
                     )
                     hooks_to_run.extend(h)
+                    for ev in reversed(self._events):
+                        if ev.seq <= prev_seq:
+                            break
+                        if ev.type == "warn":
+                            strike_log_msg = f"{ev.payload.get('strike')}/{ev.payload.get('maxStrikes')} warning popup shown ({ev.payload.get('app') or 'window'})"
+                            break
+                        if ev.type == "auto_pause_save":
+                            strike_log_msg = f"{ev.payload.get('strike')}/{ev.payload.get('maxStrikes')} auto-paused & subtracted {ev.payload.get('subtractSec')}s ({ev.payload.get('app') or 'window'})"
+                            break
                     release_camera = release_camera or should_release
-        elif state == "monitoring" and dt > 0:
-            # Between window polls, continue tracking distracted/study duration smoothly
+            if win_log_msg:
+                self._log.emit("WIN", win_log_msg, level=win_log_lvl)
+            if strike_log_msg:
+                self._log.emit("STRIKE", strike_log_msg, level="warn")
+        elif state in ("monitoring", "paused_absent") and dt > 0:
+            # Between window polls, continue tracking distracted/study/paused duration smoothly
             with self._lock:
-                if self._state == "monitoring":
+                if self._state == "paused_absent":
+                    hooks_to_run.extend(self._emit_internal_hook_locked("window_sample", {
+                        "app": "",
+                        "title": "",
+                        "normalizedKey": "",
+                        "category": "paused",
+                        "state": "paused_absent",
+                        "dtSec": round(float(dt), 3),
+                        "epoch": self._window_epoch,
+                    }))
+                elif self._state == "monitoring":
+                    snap_cur = self._active_snapshot
+                    hooks_to_run.extend(self._emit_internal_hook_locked("window_sample", {
+                        "app": snap_cur.app if snap_cur else "",
+                        "title": snap_cur.title if snap_cur else "",
+                        "normalizedKey": snap_cur.normalized_key if snap_cur else "",
+                        "category": self._last_category,
+                        "state": "monitoring",
+                        "dtSec": round(float(dt), 3),
+                        "epoch": self._window_epoch,
+                    }))
                     if self._last_category == "distraction":
                         self._distracted_sec += dt
                         self._study_streak_sec = 0.0
@@ -492,6 +657,11 @@ class ProctorEngine:
                     self._return_sec = 0.0
                     self._last_tick_ts = now
                     hooks.extend(self._emit_event_locked("auto_resume_present", {}))
+                    hooks.extend(self._emit_internal_hook_locked("state_change", {
+                        "fromState": "paused_absent",
+                        "toState": "monitoring",
+                        "reason": "auto_resume_present",
+                    }))
             else:
                 self._return_sec = 0.0
         else:
@@ -504,6 +674,11 @@ class ProctorEngine:
                     hooks.extend(
                         self._emit_event_locked("auto_pause_absent", {"absentSec": absent_total})
                     )
+                    hooks.extend(self._emit_internal_hook_locked("state_change", {
+                        "fromState": "monitoring",
+                        "toState": "paused_absent",
+                        "reason": "auto_pause_absent",
+                    }))
         return hooks
 
     def _apply_window_decision_locked(
@@ -574,6 +749,15 @@ class ProctorEngine:
                 },
             )
         )
+        hooks.extend(self._emit_internal_hook_locked("session_stop", {
+            "reason": "auto_pause_save",
+            "subtractSec": subtract_sec,
+        }))
+        hooks.extend(self._emit_internal_hook_locked("state_change", {
+            "fromState": "monitoring",
+            "toState": "paused_strikes",
+            "reason": "auto_pause_save",
+        }))
         return hooks, True
 
     # ---- Read-only status & events ----
@@ -585,7 +769,8 @@ class ProctorEngine:
             cam_avail = self._webcam_available
             if cam_avail is None:
                 cam_avail = self._presence.backend_available
-            return {
+            extenders = list(self._status_extenders)
+            status = {
                 "ok": True,
                 "state": self._state,
                 "monitoring": self._state == "monitoring",
@@ -605,6 +790,12 @@ class ProctorEngine:
                 "seq": self._seq,
                 "events": evts,
             }
+        for ext in extenders:
+            try:
+                ext(status)
+            except Exception:
+                pass
+        return status
 
     def get_health_info(self) -> dict[str, Any]:
         ollama = self._classifier.probe(force=False)

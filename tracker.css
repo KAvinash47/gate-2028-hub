@@ -46,6 +46,14 @@
   --heat-exempt: #efe3cf;
   --heat-exempt-stripe: #d8c09b;
 
+  /* Wave 6: Study phase timeline tokens */
+  --phase-revision: #1a7a47;
+  --phase-lecture: #2f6598;
+  --phase-notes: #b0731e;
+  --phase-pyq: #c84b31;
+  --phase-practice: #5b52a3;
+  --phase-other: #8f8a80;
+
   --shadow-sm: 0 1px 2px rgba(22, 22, 20, 0.05);
   --shadow-md: 0 10px 28px rgba(22, 22, 20, 0.09);
   --ring-focus: 0 0 0 3px rgba(200, 75, 49, 0.28);
@@ -1373,21 +1381,369 @@ textarea {
 .sessions-list {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  max-height: 140px;
+  gap: 8px;
+  max-height: 360px;
   overflow-y: auto;
+  padding-right: 2px;
 }
 
 .session-item {
   display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-inset);
+  border: 1px solid var(--line-hairline);
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.session-item-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
+.session-item-main {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: break-word;
+}
+
+.session-item-dump {
+  font-size: 0.74rem;
+  color: var(--ink-secondary);
+  margin-top: 3px;
+}
+
+/* Wave 5.9: Collapsible Live Proctor Activity Log Drawer */
+.proctor-log-drawer {
+  margin-top: 2px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.proctor-log-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line-hairline);
+  background-color: var(--bg-paper);
+  user-select: none;
+  transition: background-color var(--dur-fast) var(--ease-out),
+              border-color var(--dur-fast) var(--ease-out),
+              color var(--dur-fast) var(--ease-out);
+}
+
+.proctor-log-summary::-webkit-details-marker {
+  display: none;
+}
+
+.proctor-log-summary::before {
+  content: "▸";
+  font-size: 0.65rem;
+  color: var(--ink-tertiary);
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+
+.proctor-log-drawer[open] .proctor-log-summary::before {
+  transform: rotate(90deg);
+}
+
+.proctor-log-summary:hover {
+  background-color: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+.proctor-log-count {
+  font-size: 0.67rem;
+  font-variant-numeric: tabular-nums;
+  padding: 0 5px;
+  border-radius: 999px;
+  background-color: var(--bg-inset);
+  color: var(--ink-tertiary);
+}
+
+.proctor-log-panel {
+  margin-top: 6px;
+  border: 1px solid var(--line-hairline);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-inset);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.proctor-log-toolbar {
+  display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 9px;
-  border-radius: var(--radius-sm);
-  background-color: var(--bg-inset);
-  font-size: 0.8rem;
+  padding: 5px 9px;
+  border-bottom: 1px solid var(--line-hairline);
+  background-color: var(--bg-paper);
+}
+
+.proctor-log-hint {
+  font-size: 0.68rem;
+  color: var(--ink-tertiary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.proctor-log-body {
+  max-height: 210px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.72rem;
+  line-height: 1.4;
+  color: var(--ink-primary);
+}
+
+.proctor-log-empty {
+  color: var(--ink-tertiary);
+  font-style: italic;
+  padding: 4px 0;
+}
+
+.proctor-log-line {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.proctor-log-ts {
+  color: var(--ink-tertiary);
+  flex-shrink: 0;
   font-variant-numeric: tabular-nums;
+}
+
+.proctor-log-tag {
+  font-weight: 700;
+  flex-shrink: 0;
+  min-width: 58px;
+  color: var(--tier2-ink);
+}
+
+.proctor-log-tag.is-tag-SYS { color: var(--tier2-ink); }
+.proctor-log-tag.is-tag-WIN { color: var(--ink-secondary); }
+.proctor-log-tag.is-tag-SHOT,
+.proctor-log-tag.is-tag-LLM,
+.proctor-log-tag.is-tag-REPORT { color: var(--phase-practice); }
+.proctor-log-tag.is-tag-CAM { color: var(--tier1-ink); }
+.proctor-log-tag.is-tag-STRIKE { color: var(--warn-ink); }
+.proctor-log-tag.is-tag-ALLOW,
+.proctor-log-tag.is-tag-VRAM { color: var(--done-ink); }
+.proctor-log-tag.is-tag-PHASE { color: var(--tier3-ink); }
+
+.proctor-log-msg {
+  min-width: 0;
+  flex: 1 1 auto;
+  color: var(--ink-primary);
+}
+
+.proctor-log-line.is-warn .proctor-log-msg { color: var(--warn-ink); }
+.proctor-log-line.is-ok .proctor-log-msg { color: var(--done-ink); }
+.proctor-log-line.is-ai .proctor-log-msg { color: var(--tier2-ink); }
+.proctor-log-line.is-cam .proctor-log-msg { color: var(--tier1-ink); }
+
+/* Wave 6: Detected Subject suggestion chip */
+.proctor-subject-chip {
+  background-color: var(--tier2-bg);
+  border-color: var(--freeze-border, var(--line-strong));
+  color: var(--tier2-ink);
+}
+
+.btn-micro.is-primary-micro {
+  background-color: var(--tier2-bar);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+:root[data-theme="dark"] .btn-micro.is-primary-micro {
+  background-color: var(--tier2-ink);
+  color: #121210;
+}
+
+/* Wave 6: Warm dark tokens for phase bars */
+:root[data-theme="dark"] {
+  --phase-revision: #4bc17e;
+  --phase-lecture: #5b97d1;
+  --phase-notes: #e09e38;
+  --phase-pyq: #e26a4c;
+  --phase-practice: #948be0;
+  --phase-other: #757169;
+}
+
+/* Wave 6: Day Modal Session Report Card */
+.session-report-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-surface);
+  border: 1px solid var(--line-hairline);
+}
+
+.report-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.report-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 1.3;
+  white-space: nowrap;
+  background-color: var(--bg-inset);
+  color: var(--ink-secondary);
+  border: 1px solid var(--line-hairline);
+}
+
+.report-badge.is-habit-good {
+  background-color: var(--done-bg);
+  color: var(--done-ink);
+  border-color: transparent;
+}
+
+.report-badge.is-habit-pyq {
+  background-color: var(--signal-soft);
+  color: var(--signal-text, var(--signal));
+  border-color: var(--signal-border);
+}
+
+.report-badge.is-habit-warn {
+  background-color: var(--tier3-bg);
+  color: var(--tier3-ink);
+  border-color: transparent;
+}
+
+.report-badge.is-source {
+  margin-left: auto;
+  background-color: var(--bg-paper);
+  color: var(--ink-tertiary);
+  font-weight: 600;
+}
+
+.report-bar {
+  display: flex;
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  overflow: hidden;
+  background-color: var(--bg-inset);
+  gap: 1.5px;
+}
+
+.report-bar-seg {
+  height: 100%;
+  min-width: 3px;
+}
+
+.report-bar-seg.is-revision { background-color: var(--phase-revision); }
+.report-bar-seg.is-lecture { background-color: var(--phase-lecture); }
+.report-bar-seg.is-notes { background-color: var(--phase-notes); }
+.report-bar-seg.is-pyq { background-color: var(--phase-pyq); }
+.report-bar-seg.is-practice { background-color: var(--phase-practice); }
+.report-bar-seg.is-other { background-color: var(--phase-other); }
+
+.report-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 0.71rem;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.report-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.report-legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.report-legend-dot.is-revision { background-color: var(--phase-revision); }
+.report-legend-dot.is-lecture { background-color: var(--phase-lecture); }
+.report-legend-dot.is-notes { background-color: var(--phase-notes); }
+.report-legend-dot.is-pyq { background-color: var(--phase-pyq); }
+.report-legend-dot.is-practice { background-color: var(--phase-practice); }
+.report-legend-dot.is-other { background-color: var(--phase-other); }
+
+.report-topics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.report-topic-chip {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background-color: var(--bg-paper);
+  border: 1px solid var(--line-hairline);
+  font-size: 0.69rem;
+  font-weight: 600;
+  color: var(--ink-primary);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.report-summary {
+  font-size: 0.74rem;
+  line-height: 1.42;
+  color: var(--ink-secondary);
+  overflow-wrap: break-word;
+}
+
+.report-meta-note {
+  font-size: 0.69rem;
+  color: var(--ink-tertiary);
+}
+
+.report-pending {
+  font-size: 0.72rem;
+  color: var(--tier2-ink);
+  font-weight: 600;
+}
+
+#modal-day {
+  width: min(560px, calc(100% - 32px));
 }
 
 .modal {

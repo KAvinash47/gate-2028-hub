@@ -5,14 +5,17 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from . import VERSION
+from .activity_log import ACTIVITY_LOG, ActivityLog
 from .config import validate_json_safe
 from .engine import ProctorEngine
+from .reporter import build_deterministic_report, synthesize_report
 
 ALLOWED_ORIGINS = frozenset({
     "https://gate-2028-hub.vercel.app",
@@ -33,7 +36,9 @@ def get_memory_mb() -> float:
         return 0.0
 
 
-def make_handler(engine: ProctorEngine):
+def make_handler(engine: ProctorEngine, timeline: Any = None, activity_log: ActivityLog | None = None):
+    log_buf = activity_log if activity_log is not None else ACTIVITY_LOG
+
     class ProctorRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -203,6 +208,22 @@ def make_handler(engine: ProctorEngine):
                 self._send_json(HTTPStatus.OK, status, origin)
                 return
 
+            if path == "/api/proctor/logs":
+                engine.note_poll_activity()
+                qs = urllib.parse.parse_qs(parsed.query)
+                since_raw = qs.get("since", ["0"])[0]
+                try:
+                    since_seq = max(0, int(since_raw))
+                except ValueError:
+                    since_seq = 0
+                seq, entries = log_buf.get_since(since_seq)
+                self._send_json(HTTPStatus.OK, {
+                    "ok": True,
+                    "seq": seq,
+                    "entries": entries,
+                }, origin)
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"}, origin)
 
         def do_POST(self) -> None:  # noqa: N802
@@ -224,9 +245,106 @@ def make_handler(engine: ProctorEngine):
                 chapter = str(body.get("chapter", ""))[:120]
                 nb = body.get("notebookMode")
                 nb_val = bool(nb) if isinstance(nb, bool) else None
+                if timeline is not None and hasattr(timeline, "set_session_context"):
+                    try:
+                        timeline.set_session_context(
+                            recent_topics=body.get("recentTopics"),
+                            subject_catalog=body.get("subjectCatalog"),
+                        )
+                    except Exception:
+                        pass
                 status = engine.start(subject=subject, chapter=chapter, notebook_mode=nb_val)
                 status["memoryMb"] = get_memory_mb()
                 self._send_json(HTTPStatus.OK, status, origin)
+                return
+
+            if path == "/api/proctor/finalize-report":
+                t0 = time.monotonic()
+                logged_subject = str(body.get("loggedSubject", ""))[:64]
+                chapter = str(body.get("chapter", ""))[:120]
+                try:
+                    elapsed_sec = max(0.0, min(57600.0, float(body.get("elapsedSec", 0) or 0)))
+                except (TypeError, ValueError):
+                    elapsed_sec = 0.0
+                try:
+                    subtract_sec = max(0.0, min(57600.0, float(body.get("subtractSec", 0) or 0)))
+                except (TypeError, ValueError):
+                    subtract_sec = 0.0
+                try:
+                    distractions = max(0, min(999, int(body.get("distractions", 0) or 0)))
+                except (TypeError, ValueError):
+                    distractions = 0
+                stop_engine = body.get("stopEngine", True) is not False
+                unload_after = body.get("unloadModel", True) is not False
+
+                engine.begin_report()
+                try:
+                    # 1. Freeze engine state WITHOUT unloading VRAM yet!
+                    if stop_engine:
+                        engine.stop(unload_model=False, reason="finalize_report")
+                    # 2. Snapshot frozen timeline & trim Strike-3 subtractSec from tail
+                    if timeline is not None and hasattr(timeline, "snapshot_for_report"):
+                        snapshot = timeline.snapshot_for_report(
+                            subtract_sec=subtract_sec,
+                            elapsed_sec=elapsed_sec,
+                            logged_subject=logged_subject,
+                            chapter=chapter,
+                            notebook_mode=engine.get_status(0).get("notebookMode"),
+                            distractions=distractions,
+                        )
+                    else:
+                        snapshot = {
+                            "loggedSubject": logged_subject,
+                            "chapter": chapter,
+                            "notebookMode": bool(engine.get_status(0).get("notebookMode")),
+                            "elapsedSec": int(round(elapsed_sec)),
+                            "activeSec": 0,
+                            "pausedSec": 0,
+                            "distractions": distractions,
+                            "phaseTotalsSec": {},
+                            "timeline": [],
+                        }
+                    # 3. Run one-shot synthesis (strictly BEFORE unload_model!)
+                    clf = getattr(engine, "_classifier", None)
+                    try:
+                        report, used_fallback = synthesize_report(snapshot, classifier=clf, timeout_sec=11.0)
+                    except Exception:
+                        report = build_deterministic_report(snapshot)
+                        used_fallback = True
+                finally:
+                    # 4. Strictly AFTER synthesis finishes -> unload VRAM, release webcam, reset timeline, release idle-exit guard!
+                    if unload_after:
+                        clf = getattr(engine, "_classifier", None)
+                        if clf is not None and hasattr(clf, "unload_model"):
+                            try:
+                                clf.unload_model()
+                            except Exception:
+                                pass
+                    pres = getattr(engine, "_presence", None)
+                    if stop_engine and pres is not None and hasattr(pres, "release"):
+                        try:
+                            pres.release()
+                        except Exception:
+                            pass
+                    if stop_engine and timeline is not None and hasattr(timeline, "reset"):
+                        try:
+                            timeline.reset()
+                        except Exception:
+                            pass
+                    engine.end_report()
+
+                elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
+                log_buf.emit(
+                    "REPORT",
+                    f"Session summary ready (fallback={str(bool(used_fallback)).lower()}, {elapsed_ms / 1000.0:.1f}s)",
+                    level="ok" if not used_fallback else "warn",
+                )
+                self._send_json(HTTPStatus.OK, {
+                    "ok": True,
+                    "report": report,
+                    "fallback": bool(used_fallback),
+                    "elapsedMs": elapsed_ms,
+                }, origin)
                 return
 
             if path == "/api/proctor/stop":
@@ -268,5 +386,14 @@ def make_handler(engine: ProctorEngine):
     return ProctorRequestHandler
 
 
-def create_server(engine: ProctorEngine, host: str = "127.0.0.1", port: int = 8789) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer((host, int(port)), make_handler(engine))
+def create_server(
+    engine: ProctorEngine,
+    host: str = "127.0.0.1",
+    port: int = 8789,
+    timeline: Any = None,
+    activity_log: ActivityLog | None = None,
+) -> ThreadingHTTPServer:
+    return ThreadingHTTPServer(
+        (host, int(port)),
+        make_handler(engine, timeline=timeline, activity_log=activity_log),
+    )

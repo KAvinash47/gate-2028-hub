@@ -12,11 +12,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from proctor import VERSION  # noqa: E402
+from proctor.activity_log import ACTIVITY_LOG, enable_windows_vt, set_console_title  # noqa: E402
 from proctor.config import load_config  # noqa: E402
 from proctor.engine import ProctorEngine  # noqa: E402
 from proctor.notifier import DesktopNotifier  # noqa: E402
 from proctor.presence import WebcamPresenceDetector  # noqa: E402
 from proctor.server import create_server, get_memory_mb  # noqa: E402
+from proctor.timeline import TimelineTracker  # noqa: E402
 from proctor.vision_ollama import OllamaClassifier  # noqa: E402
 from proctor.window_tracker import Win32WindowProvider  # noqa: E402
 
@@ -65,6 +67,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    enable_windows_vt()
+    set_console_title("GATE 2028 — AI Study Proctor Live Log")
     cfg_path = Path(args.config) if args.config else None
     cfg = load_config(cfg_path)
 
@@ -125,11 +129,12 @@ def main() -> int:
         sound_enabled=cfg.popup_sound,
     )
     notifier.attach(engine)
+    timeline = TimelineTracker()
+    timeline.attach(engine)
 
     ollama_info = classifier.probe(force=True)
-    server = create_server(engine, host=cfg.host, port=cfg.port)
+    server = create_server(engine, host=cfg.host, port=cfg.port, timeline=timeline)
     server_holder.append(server)
-    engine.start_loop()
 
     _safe_print(f"GATE 2028 Local AI Study Proctor v{VERSION}")
     _safe_print(f"  Listening : http://{cfg.host}:{cfg.port}")
@@ -149,7 +154,14 @@ def main() -> int:
     if cfg.auto_exit_idle_sec > 0:
         _safe_print(f"  Auto-exit : after {int(cfg.auto_exit_idle_sec)}s continuously idle")
     _safe_print(f"  Memory    : {get_memory_mb()} MB RSS | Privacy: 0 images ever saved to disk")
-    _safe_print("Press Ctrl+C to stop.")
+    _safe_print("Press Ctrl+C to stop.\n")
+    ACTIVITY_LOG.emit(
+        "SYS",
+        f"Proctor v{VERSION} listening on http://{cfg.host}:{cfg.port} | "
+        + (f"Ollama: {ollama_info['ollamaModel']}" if ollama_info["ollamaOk"] else "Ollama: offline (rules mode)"),
+        level="ok",
+    )
+    engine.start_loop()
 
     def _handle_stop(signum, frame):  # noqa: ARG001
         raise KeyboardInterrupt

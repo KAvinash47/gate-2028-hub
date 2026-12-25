@@ -154,6 +154,7 @@ class ProctorConfig:
     vision_enabled: bool = True
     desktop_popups: bool = True
     popup_sound: bool = True
+    proctor_console: bool = True
     auto_exit_idle_sec: float = 0.0
 
     study_allowlist: list[str] = field(default_factory=lambda: list(DEFAULT_STUDY_ALLOWLIST))
@@ -187,6 +188,7 @@ class ProctorConfig:
             "vision_enabled": self.vision_enabled,
             "desktop_popups": self.desktop_popups,
             "popup_sound": self.popup_sound,
+            "proctor_console": self.proctor_console,
             "auto_exit_idle_sec": self.auto_exit_idle_sec,
             "study_allowlist": list(self.study_allowlist),
             "distraction_blocklist": list(self.distraction_blocklist),
@@ -231,6 +233,7 @@ class ProctorConfig:
             vision_enabled=bool(data.get("vision_enabled", True)),
             desktop_popups=bool(data.get("desktop_popups", True)),
             popup_sound=bool(data.get("popup_sound", True)),
+            proctor_console=bool(data.get("proctor_console", True)),
             auto_exit_idle_sec=_clamp_float(data.get("auto_exit_idle_sec"), 0.0, 0.0, 3600.0),
             study_allowlist=_normalize_keywords(data.get("study_allowlist"), DEFAULT_STUDY_ALLOWLIST),
             distraction_blocklist=_normalize_keywords(data.get("distraction_blocklist"), DEFAULT_DISTRACTION_BLOCKLIST),

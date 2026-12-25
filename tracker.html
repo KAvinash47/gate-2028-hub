@@ -187,6 +187,14 @@
           </div>
         </div>
 
+        <div id="proctor-subject-chip" class="timer-inline-banner proctor-subject-chip" role="status" aria-live="polite" hidden>
+          <span id="proctor-subject-chip-text" class="timer-inline-text"></span>
+          <div class="timer-inline-actions">
+            <button id="btn-proctor-subject-apply" type="button" class="btn-micro is-primary-micro">Switch</button>
+            <button id="btn-proctor-subject-dismiss" type="button" class="btn-micro">Dismiss</button>
+          </div>
+        </div>
+
         <div class="timer-body">
           <div class="clock-block">
             <div id="timer-ring-wrap" class="timer-ring-wrap">
@@ -251,6 +259,21 @@
             <button id="btn-proctor-notebook" type="button" class="proctor-pill-btn is-subtle" aria-pressed="false" title="Disable camera check while studying on paper" hidden>Notebook mode</button>
             <span id="proctor-meta" class="proctor-meta" hidden></span>
           </div>
+          <details id="proctor-log-drawer" class="proctor-log-drawer">
+            <summary class="proctor-log-summary">
+              <span class="proctor-log-title">Live log</span>
+              <span id="proctor-log-count" class="proctor-log-count">0</span>
+            </summary>
+            <div class="proctor-log-panel">
+              <div class="proctor-log-toolbar">
+                <span class="proctor-log-hint">RAM-only · 127.0.0.1:8789</span>
+                <button id="btn-proctor-log-clear" type="button" class="btn-micro">Clear</button>
+              </div>
+              <div id="proctor-log-body" class="proctor-log-body" role="log" aria-live="polite" aria-label="AI Proctor live activity log">
+                <div class="proctor-log-empty">Waiting for proctor events...</div>
+              </div>
+            </div>
+          </details>
           <div class="today-progress-meta">
             <span id="today-progress-text">0.0h logged today</span>
             <span id="today-remaining-text">3.0h left for today's goal</span>

@@ -14,6 +14,8 @@
   const PROCTOR_LAUNCH_POLL_DELAYS_MS = [1000, 1500, 2000, 3000];
   const PROCTOR_LNA_HINT_TEXT = "Allow local network access in Chrome address bar so this tab can reach AI Proctor.";
   const PROCTOR_POLL_MS = 3000;
+  const PROCTOR_LOG_POLL_MS = 2500;
+  const PROCTOR_LOG_MAX_ENTRIES = 250;
   const PROCTOR_OFFLINE_BACKOFF_MS = 10000;
   const DEFAULT_PAGE_TITLE = document.title || "Daily Consistency Tracker — GATE 2028";
   const TIMER_RING_CIRC = 2 * Math.PI * 98;
@@ -173,6 +175,290 @@
   const VALID_TIMER_MODES = new Set(["flow", "pomo25", "pomo50"]);
   const MODE_DURATION_MS = { flow: 0, pomo25: 25 * 60 * 1000, pomo50: 50 * 60 * 1000 };
 
+  // Wave 6: Session Analyst & Report Card schema constants
+  const VALID_STUDY_PHASES = ["revision", "lecture", "notes", "pyq", "practice", "other"];
+  const VALID_STUDY_PHASE_SET = new Set(VALID_STUDY_PHASES);
+  const PHASE_SHORT_LABELS = {
+    revision: "Rev",
+    lecture: "Lec",
+    notes: "Notes",
+    pyq: "PYQ",
+    practice: "Code",
+    other: "Study",
+  };
+  const VALID_REPORT_SOURCES = new Set(["ollama", "rules", "local_fallback"]);
+  const VALID_HABIT_TAGS = new Set([
+    "revision_first",
+    "pyq_applied",
+    "active_recall",
+    "lecture_heavy",
+    "zero_distraction",
+    "deep_block",
+    "subject_drift",
+    "short_session",
+  ]);
+  const HABIT_LABELS = {
+    revision_first: "Started with revision",
+    pyq_applied: "PYQ applied",
+    active_recall: "Active recall",
+    lecture_heavy: "Lecture heavy",
+    zero_distraction: "Zero distraction",
+    deep_block: "Deep block",
+    subject_drift: "Subject drift",
+    short_session: "Short session",
+  };
+  const MAX_FULL_REPORTS = 60;
+  const MAX_REPORT_BYTES = 4096;
+  const COMPACT_TRACKER_BYTES = 170000;
+  const MAX_PHASE_SEC = 57600;
+  const PROCTOR_FINALIZE_TIMEOUT_MS = 15000;
+  const CONCEPT_VALID_RE = /^[a-z0-9][a-z0-9 _/-]{0,39}$/;
+
+  const SUBJECT_KEYWORDS = {
+    "Computer Networks": ["subnet", "cidr", "ipv4", "ipv6", "tcp", "udp", "osi", "arp", "bgp", "ospf", "routing", "ethernet", "csma", "vlan", "nat", "dhcp", "dns", "http", "sliding window", "stop and wait", "go back n", "selective repeat", "crc", "hamming", "network"],
+    "Operating Systems": ["paging", "segmentation", "deadlock", "semaphore", "mutex", "process", "thread", "scheduling", "round robin", "sjf", "banker", "virtual memory", "thrashing", "tlb", "inode", "disk scheduling", "fork", "cpu scheduling", "operating system"],
+    "Databases (DBMS)": ["sql", "b+ tree", "b tree", "b-tree", "normalization", "bcnf", "3nf", "2nf", "serializability", "conflict serial", "transaction", "acid", "er diagram", "relational algebra", "functional dependency", "indexing", "dbms", "database"],
+    "Data Structures": ["linked list", "binary tree", "bst", "avl", "heap", "stack", "queue", "hashing", "trie", "segment tree", "fenwick", "data structure"],
+    "Algorithms": ["dijkstra", "bellman", "kruskal", "prim", "floyd", "dynamic programming", "greedy", "divide and conquer", "quicksort", "mergesort", "heapsort", "knapsack", "np complete", "asymptotic", "recurrence", "master theorem", "algorithm", "clrs"],
+    "Theory of Computation": ["dfa", "nfa", "regular expression", "pumping lemma", "cfg", "pda", "turing", "decidability", "undecidable", "rice theorem", "chomsky", "automata", "toc", "myhill"],
+    "Compiler Design": ["lexical", "parser", "ll(1)", "lr(0)", "slr", "lalr", "clr", "sdt", "three address", "tac", "dag", "basic block", "liveness", "first follow", "compiler"],
+    "COA": ["pipeline", "hazard", "cache", "alu", "ieee 754", "addressing mode", "microprogram", "control unit", "dma", "interrupt", "coa", "instruction set", "risc", "cisc"],
+    "Digital Logic": ["karnaugh", "k-map", "boolean", "flip flop", "jk flip", "d flip", "latch", "mux", "multiplexer", "decoder", "encoder", "counter", "register", "adder", "twos complement", "digital logic"],
+    "Discrete Mathematics": ["graph theory", "graph coloring", "poset", "hasse", "lattice", "group theory", "monoid", "combinatorics", "pigeonhole", "generating function", "proposition", "predicate", "discrete math", "discrete", "trees & graph"],
+    "Engineering Mathematics": ["eigenvalue", "eigenvector", "matrix", "determinant", "rank", "bayes", "poisson", "normal distribution", "probability", "calculus", "taylor", "derivative", "integral", "linear algebra"],
+    "C Programming": ["pointer", "malloc", "calloc", "recursion", "struct", "union", "typedef", "static variable", "c programming", "c language"],
+    "General Aptitude": ["aptitude", "verbal", "syllogism", "ratio", "permutation", "percentage", "data interpretation", "reasoning"],
+  };
+
+  function hasForbiddenKeyDeep(val, depth = 0) {
+    if (depth > 12) return true;
+    if (!val || typeof val !== "object") return false;
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (hasForbiddenKeyDeep(item, depth + 1)) return true;
+      }
+      return false;
+    }
+    for (const k of Object.keys(val)) {
+      if (FORBIDDEN_KEYS.has(k)) return true;
+      if (hasForbiddenKeyDeep(val[k], depth + 1)) return true;
+    }
+    return false;
+  }
+
+  function sanitizeReportPlainText(raw, maxLen) {
+    if (typeof raw !== "string") return "";
+    return raw
+      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "")
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
+      .replace(/<[^>]*>/g, "")
+      .replace(/[<>]/g, "")
+      .replace(/javascript\s*:/gi, "")
+      .replace(/\bon[a-z]+\s*=/gi, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, maxLen);
+  }
+
+  function normalizeConceptSlug(raw) {
+    if (typeof raw !== "string") return "";
+    const clean = sanitizeReportPlainText(raw, 48)
+      .toLowerCase()
+      .replace(/[^a-z0-9 _/-]+/g, " ")
+      .trim()
+      .replace(/\s+/g, "-")
+      .replace(/^[-_/]+|[-_/]+$/g, "")
+      .replace(/-{2,}/g, "-")
+      .slice(0, 40);
+    return CONCEPT_VALID_RE.test(clean) ? clean : "";
+  }
+
+  function clampPhaseSec(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return 0;
+    return Math.max(0, Math.min(MAX_PHASE_SEC, Math.round(n)));
+  }
+
+  function compactSessionReport(rep) {
+    const phaseTotalsSec = {};
+    for (const p of VALID_STUDY_PHASES) {
+      phaseTotalsSec[p] = clampPhaseSec(rep.phaseTotalsSec ? rep.phaseTotalsSec[p] : 0);
+    }
+    const out = {
+      v: 1,
+      source: VALID_REPORT_SOURCES.has(rep.source) ? rep.source : "rules",
+      compact: true,
+      activeSec: clampPhaseSec(rep.activeSec),
+      pausedSec: clampPhaseSec(rep.pausedSec),
+      phaseTotalsSec,
+      topics: Array.isArray(rep.topics)
+        ? rep.topics.map((t) => sanitizeReportPlainText(t, 48)).filter(Boolean).slice(0, 3)
+        : [],
+      habitTags: Array.isArray(rep.habitTags)
+        ? rep.habitTags.filter((h) => VALID_HABIT_TAGS.has(h)).slice(0, 6)
+        : [],
+    };
+    const detSub = sanitizeReportPlainText(rep.detectedSubject || "", 64);
+    if (detSub) {
+      out.detectedSubject = detSub;
+      const conf = Number(rep.subjectConfidence);
+      if (Number.isFinite(conf)) out.subjectConfidence = Math.round(Math.max(0, Math.min(1, conf)) * 100) / 100;
+    }
+    const splitNote = sanitizeReportPlainText(rep.splitNote || "", 32);
+    if (splitNote) out.splitNote = splitNote;
+    return out;
+  }
+
+  function sanitizeSessionReport(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    if (hasForbiddenKeyDeep(raw)) return undefined;
+
+    const source = VALID_REPORT_SOURCES.has(raw.source) ? raw.source : "rules";
+    const isCompact = Boolean(raw.compact);
+    const rawTotals = raw.phaseTotalsSec && typeof raw.phaseTotalsSec === "object" && !Array.isArray(raw.phaseTotalsSec)
+      ? raw.phaseTotalsSec
+      : {};
+    const phaseTotalsSec = {};
+    let sumTotals = 0;
+    for (const p of VALID_STUDY_PHASES) {
+      const v = clampPhaseSec(rawTotals[p]);
+      phaseTotalsSec[p] = v;
+      sumTotals += v;
+    }
+    const report = {
+      v: 1,
+      source,
+      activeSec: raw.activeSec !== undefined ? clampPhaseSec(raw.activeSec) : clampPhaseSec(sumTotals),
+      pausedSec: clampPhaseSec(raw.pausedSec),
+      phaseTotalsSec,
+      topics: [],
+      habitTags: [],
+    };
+    if (isCompact) report.compact = true;
+
+    if (!isCompact && Array.isArray(raw.timeline)) {
+      const tl = [];
+      for (const blk of raw.timeline.slice(0, 12)) {
+        if (!blk || typeof blk !== "object" || Array.isArray(blk) || hasForbiddenKeyDeep(blk)) continue;
+        const p = VALID_STUDY_PHASE_SET.has(blk.p) ? blk.p : "other";
+        const s = clampPhaseSec(blk.s);
+        if (s <= 0) continue;
+        const item = { p, s };
+        const t = sanitizeReportPlainText(blk.t, 40);
+        if (t) item.t = t;
+        tl.push(item);
+      }
+      if (tl.length > 0) report.timeline = tl;
+    }
+
+    const topicCap = isCompact ? 3 : 8;
+    const seenTopics = new Set();
+    if (Array.isArray(raw.topics)) {
+      for (const t of raw.topics) {
+        const clean = sanitizeReportPlainText(t, 48);
+        if (!clean || seenTopics.has(clean.toLowerCase())) continue;
+        seenTopics.add(clean.toLowerCase());
+        report.topics.push(clean);
+        if (report.topics.length >= topicCap) break;
+      }
+    }
+
+    if (!isCompact) {
+      const concepts = [];
+      const seenC = new Set();
+      if (Array.isArray(raw.concepts)) {
+        for (const c of raw.concepts) {
+          const slug = normalizeConceptSlug(c);
+          if (!slug || seenC.has(slug)) continue;
+          seenC.add(slug);
+          concepts.push(slug);
+          if (concepts.length >= 10) break;
+        }
+      }
+      report.concepts = concepts;
+    }
+
+    const seenH = new Set();
+    if (Array.isArray(raw.habitTags)) {
+      for (const h of raw.habitTags) {
+        if (typeof h === "string" && VALID_HABIT_TAGS.has(h) && !seenH.has(h)) {
+          seenH.add(h);
+          report.habitTags.push(h);
+          if (report.habitTags.length >= 6) break;
+        }
+      }
+    }
+
+    const detSub = sanitizeReportPlainText(raw.detectedSubject || "", 64);
+    if (detSub) {
+      report.detectedSubject = detSub;
+      const conf = Number(raw.subjectConfidence);
+      if (Number.isFinite(conf)) report.subjectConfidence = Math.round(Math.max(0, Math.min(1, conf)) * 100) / 100;
+    }
+
+    if (!isCompact) {
+      const summary = sanitizeReportPlainText(raw.summary || "", 240);
+      if (summary) report.summary = summary;
+    }
+
+    const splitNote = sanitizeReportPlainText(raw.splitNote || "", 32);
+    if (splitNote) report.splitNote = splitNote;
+
+    const encodedLen = JSON.stringify(report).length;
+    if (encodedLen > MAX_REPORT_BYTES) {
+      const comp = compactSessionReport(report);
+      return JSON.stringify(comp).length <= MAX_REPORT_BYTES ? comp : undefined;
+    }
+    return report;
+  }
+
+  function compactOldSessionReports(targetState) {
+    if (!targetState || !targetState.logs || typeof targetState.logs !== "object") return false;
+    const refs = [];
+    for (const key of Object.keys(targetState.logs)) {
+      if (!hasSafeKey(key) || !SAFE_DATE_RE.test(key)) continue;
+      const entry = targetState.logs[key];
+      if (!entry || !Array.isArray(entry.sessions)) continue;
+      for (const s of entry.sessions) {
+        if (s && s.report && typeof s.report === "object" && !s.report.compact) {
+          refs.push({ key, ts: Number(s.ts) || 0, session: s });
+        }
+      }
+    }
+    if (refs.length === 0) return false;
+    refs.sort((a, b) => (b.ts - a.ts) || b.key.localeCompare(a.key));
+    let changed = false;
+    if (refs.length > MAX_FULL_REPORTS) {
+      for (let i = MAX_FULL_REPORTS; i < refs.length; i++) {
+        refs[i].session.report = compactSessionReport(refs[i].session.report);
+        changed = true;
+      }
+    }
+    // Secondary byte guard: stay comfortably below Render/Neon 256 KB limit
+    let idx = Math.min(refs.length, MAX_FULL_REPORTS) - 1;
+    let totalLen = JSON.stringify(targetState).length;
+    while (totalLen > COMPACT_TRACKER_BYTES && idx >= 0) {
+      if (!refs[idx].session.report.compact) {
+        refs[idx].session.report = compactSessionReport(refs[idx].session.report);
+        changed = true;
+        totalLen = JSON.stringify(targetState).length;
+      }
+      idx--;
+    }
+    return changed;
+  }
+
+  function fmtReportDur(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    if (s < 60) return `${s}s`;
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    if (h > 0 && m > 0) return `${h}h ${m}m`;
+    if (h > 0) return `${h}h`;
+    return `${m}m`;
+  }
+
   function sanitizeTimerSegments(raw) {
     if (!Array.isArray(raw)) return [];
     const out = [];
@@ -210,7 +496,7 @@
         .map((s) => {
           const hrs = Number(s.hours);
           const dist = Number(s.distractions);
-          return {
+          const clean = {
             id: typeof s.id === "string" ? s.id.slice(0, 64) : `s-${Date.now()}`,
             hours: Number.isFinite(hrs) ? Math.max(0, Math.min(24, hrs)) : 0,
             subject: typeof s.subject === "string" ? s.subject.slice(0, 64) : "General / Revision",
@@ -224,6 +510,9 @@
             source: s.source === "timer" ? "timer" : "manual",
             ts: Number.isFinite(Number(s.ts)) ? Number(s.ts) : 0,
           };
+          const rep = sanitizeSessionReport(s.report);
+          if (rep) clean.report = rep;
+          return clean;
         });
       cleanLogs[key] = {
         manualHours: Number.isFinite(mh) ? Math.max(0, Math.min(24, mh)) : 0,
@@ -249,7 +538,7 @@
 
     const rawAmnesty = Number(parsed.settings?.amnestyHours);
     const rawDist = Number(parsed.timer?.distractions);
-    return {
+    const sanitized = {
       settings: {
         weekdayGoal: Number.isFinite(wg) && wg > 0 ? Math.max(0.5, Math.min(16, wg)) : 3.0,
         weekendGoal: Number.isFinite(weg) && weg > 0 ? Math.max(0.5, Math.min(16, weg)) : 4.5,
@@ -287,6 +576,8 @@
         longRunSnoozeUntilMs: Number.isFinite(Number(parsed.timer?.longRunSnoozeUntilMs)) && Number(parsed.timer.longRunSnoozeUntilMs) > 0 ? Number(parsed.timer.longRunSnoozeUntilMs) : null,
       },
     };
+    compactOldSessionReports(sanitized);
+    return sanitized;
   }
 
   function loadState() {
@@ -333,11 +624,18 @@
   let proctorLnaHint = "";
   let proctorSeq = 0;
   let proctorPollTimer = null;
+  let proctorLogSeq = 0;
+  let proctorLogTimer = null;
+  let proctorLogEntries = [];
   let proctorPausedForAbsence = false;
   let proctorLastAllowHint = "";
   let proctorModelLabel = "";
   let proctorStrikes = 0;
   let proctorMaxStrikes = 3;
+  let proctorDetectedSubject = null;
+  let proctorDismissedSubjects = new Set();
+  let lastTimelineSummary = null;
+  const pendingReportIds = new Set();
   try {
     proctorEnabled = localStorage.getItem(PROCTOR_ENABLED_KEY) === "1";
     proctorNotebookMode = localStorage.getItem(PROCTOR_NOTEBOOK_KEY) === "1";
@@ -373,11 +671,19 @@
     btnProctorAllow: document.getElementById("btn-proctor-allow"),
     btnProctorPause: document.getElementById("btn-proctor-pause"),
     btnProctorDismiss: document.getElementById("btn-proctor-dismiss"),
+    proctorSubjectChip: document.getElementById("proctor-subject-chip"),
+    proctorSubjectChipText: document.getElementById("proctor-subject-chip-text"),
+    btnProctorSubjectApply: document.getElementById("btn-proctor-subject-apply"),
+    btnProctorSubjectDismiss: document.getElementById("btn-proctor-subject-dismiss"),
     btnProctorToggle: document.getElementById("btn-proctor-toggle"),
     proctorStatusDot: document.getElementById("proctor-status-dot"),
     proctorStatusLabel: document.getElementById("proctor-status-label"),
     btnProctorNotebook: document.getElementById("btn-proctor-notebook"),
     proctorMeta: document.getElementById("proctor-meta"),
+    proctorLogDrawer: document.getElementById("proctor-log-drawer"),
+    proctorLogCount: document.getElementById("proctor-log-count"),
+    proctorLogBody: document.getElementById("proctor-log-body"),
+    btnProctorLogClear: document.getElementById("btn-proctor-log-clear"),
     timerRingWrap: document.getElementById("timer-ring-wrap"),
     timerRingProgress: document.getElementById("timer-ring-progress"),
     timerDisplay: document.getElementById("timer-display"),
@@ -504,6 +810,7 @@
 
   function saveState(skipCloud = false) {
     try {
+      compactOldSessionReports(state);
       const serialized = JSON.stringify(state);
       localStorage.setItem(STORAGE_KEY, serialized);
       localStorage.setItem(BACKUP_KEY, serialized);
@@ -1157,7 +1464,35 @@
       } else {
         undoMgr.showUndoToast(`Saved ${fmtHrs(lastPart.session.hours)} to today!`);
       }
-      if (!opts.fromProctor) {
+      // Capture & clear subject chip state after save
+      const savedTimelineSnap = lastTimelineSummary ? { ...lastTimelineSummary } : null;
+      const shouldFinalize = proctorEnabled && proctorOnline;
+      proctorDetectedSubject = null;
+      proctorDismissedSubjects = new Set();
+      lastTimelineSummary = null;
+      renderProctorSubjectChip();
+
+      if (shouldFinalize) {
+        proctorFinalizeAndStop(
+          {
+            key: lastPart.key,
+            id: lastPart.session.id,
+            parts: parts.map((p) => ({ key: p.key, id: p.session.id })),
+            timelineSummary: savedTimelineSnap,
+          },
+          {
+            sessionId: lastPart.session.id,
+            loggedSubject: baseSession.subject,
+            chapter: baseSession.chapter,
+            chapterId: baseSession.chapterId,
+            elapsedSec: Math.round(rawMs / 1000),
+            subtractSec: Math.round(subtractMs / 1000),
+            distractions: baseSession.distractions || 0,
+            stopEngine: true,
+            unloadModel: true,
+          }
+        );
+      } else if (!opts.fromProctor) {
         proctorPausedForAbsence = false;
         proctorSyncStop();
       }
@@ -2333,6 +2668,220 @@
     }
   }
 
+  function buildSessionReportCard(sess, isPending) {
+    if (isPending && !sess.report) {
+      const wrap = document.createElement("div");
+      wrap.className = "session-report-card";
+      const note = document.createElement("div");
+      note.className = "report-pending";
+      note.textContent = "Analyzing session...";
+      wrap.appendChild(note);
+      return wrap;
+    }
+    const rep = sess.report;
+    if (!rep || typeof rep !== "object") return null;
+
+    const card = document.createElement("div");
+    card.className = "session-report-card";
+
+    // Header badges row (strictly createElement + textContent)
+    const badges = document.createElement("div");
+    badges.className = "report-badges";
+
+    const habits = Array.isArray(rep.habitTags) ? rep.habitTags : [];
+    for (const tag of habits) {
+      if (!VALID_HABIT_TAGS.has(tag)) continue;
+      const pill = document.createElement("span");
+      pill.className = "report-badge";
+      if (tag === "revision_first" || tag === "zero_distraction" || tag === "deep_block") {
+        pill.classList.add("is-habit-good");
+      } else if (tag === "pyq_applied" || tag === "active_recall") {
+        pill.classList.add("is-habit-pyq");
+      } else if (tag === "subject_drift" || tag === "lecture_heavy") {
+        pill.classList.add("is-habit-warn");
+      }
+      pill.textContent = HABIT_LABELS[tag] || tag;
+      badges.appendChild(pill);
+    }
+
+    if (rep.detectedSubject) {
+      const det = document.createElement("span");
+      det.className = "report-badge is-habit-warn";
+      det.textContent = `Looks like ${sanitizeReportPlainText(rep.detectedSubject, 36)}`;
+      badges.appendChild(det);
+    }
+
+    if (rep.splitNote) {
+      const sn = document.createElement("span");
+      sn.className = "report-badge";
+      sn.textContent = sanitizeReportPlainText(rep.splitNote, 32);
+      badges.appendChild(sn);
+    }
+
+    const srcPill = document.createElement("span");
+    srcPill.className = "report-badge is-source";
+    srcPill.textContent = rep.source === "ollama"
+      ? "AI Summary"
+      : rep.source === "local_fallback"
+        ? "Quick Summary"
+        : "Rule Summary";
+    badges.appendChild(srcPill);
+    card.appendChild(badges);
+
+    // Stacked phase bar + legend
+    const totals = rep.phaseTotalsSec && typeof rep.phaseTotalsSec === "object" ? rep.phaseTotalsSec : {};
+    const phaseSum = VALID_STUDY_PHASES.reduce((acc, p) => acc + Math.max(0, Number(totals[p]) || 0), 0);
+    if (phaseSum > 0) {
+      const bar = document.createElement("div");
+      bar.className = "report-bar";
+      bar.setAttribute("role", "img");
+      const legendParts = [];
+      const legend = document.createElement("div");
+      legend.className = "report-legend";
+
+      for (const p of VALID_STUDY_PHASES) {
+        const sec = Math.max(0, Number(totals[p]) || 0);
+        if (sec <= 0) continue;
+        const pct = Math.max(1, Math.round((sec / phaseSum) * 100));
+        const label = PHASE_SHORT_LABELS[p] || p;
+        legendParts.push(`${label} ${fmtReportDur(sec)} (${pct}%)`);
+
+        const seg = document.createElement("div");
+        seg.className = `report-bar-seg is-${p}`;
+        seg.style.flexGrow = String(sec);
+        seg.title = `${label}: ${fmtReportDur(sec)} (${pct}%)`;
+        bar.appendChild(seg);
+
+        const item = document.createElement("span");
+        item.className = "report-legend-item";
+        const dot = document.createElement("span");
+        dot.className = `report-legend-dot is-${p}`;
+        const txt = document.createElement("span");
+        txt.textContent = `${label} ${fmtReportDur(sec)} (${pct}%)`;
+        item.append(dot, txt);
+        legend.appendChild(item);
+      }
+      bar.setAttribute("aria-label", legendParts.join(", "));
+      card.append(bar, legend);
+    }
+
+    // Cleaned topics chips
+    if (Array.isArray(rep.topics) && rep.topics.length > 0) {
+      const topicsRow = document.createElement("div");
+      topicsRow.className = "report-topics";
+      for (const t of rep.topics.slice(0, 8)) {
+        const clean = sanitizeReportPlainText(t, 48);
+        if (!clean) continue;
+        const chip = document.createElement("span");
+        chip.className = "report-topic-chip";
+        chip.textContent = clean;
+        topicsRow.appendChild(chip);
+      }
+      if (topicsRow.childNodes.length > 0) card.appendChild(topicsRow);
+    }
+
+    // 2-line factual summary (omitted when compacted)
+    if (rep.summary && !rep.compact) {
+      const sum = document.createElement("p");
+      sum.className = "report-summary";
+      sum.textContent = sanitizeReportPlainText(rep.summary, 240);
+      card.appendChild(sum);
+    }
+
+    // Partial-coverage hint if Proctor started mid-session
+    const sessSec = Math.round((Number(sess.hours) || 0) * 3600);
+    const activeSec = Math.max(0, Number(rep.activeSec) || 0);
+    const pausedSec = Math.max(0, Number(rep.pausedSec) || 0);
+    const metaNotes = [];
+    if (sessSec >= 300 && activeSec > 0 && activeSec < sessSec * 0.85) {
+      metaNotes.push(`Analyzed ${fmtReportDur(activeSec)} of ${fmtReportDur(sessSec)}`);
+    }
+    if (pausedSec >= 60) {
+      metaNotes.push(`${fmtReportDur(pausedSec)} paused excluded`);
+    }
+    if (metaNotes.length > 0) {
+      const meta = document.createElement("span");
+      meta.className = "report-meta-note";
+      meta.textContent = metaNotes.join(" · ");
+      card.appendChild(meta);
+    }
+
+    return card;
+  }
+
+  function renderDayModalSessions(key) {
+    const entry = state.logs[key] || { sessions: [] };
+    const sessions = entry.sessions || [];
+    els.daySessionsWrap.hidden = sessions.length === 0;
+    els.daySessionsList.textContent = "";
+    sessions.forEach((sess, idx) => {
+      const div = document.createElement("div");
+      div.className = "session-item";
+
+      const top = document.createElement("div");
+      top.className = "session-item-top";
+
+      const main = document.createElement("div");
+      main.className = "session-item-main";
+
+      const head = document.createElement("span");
+      const subStrong = document.createElement("strong");
+      subStrong.textContent = String(sess.subject || "General");
+      head.appendChild(subStrong);
+
+      const extras = [
+        sess.chapter ? String(sess.chapter) : "",
+        sess.note ? String(sess.note) : "",
+        sess.distractions ? `${sess.distractions} dist` : "",
+      ].filter(Boolean).join(" · ");
+      head.appendChild(document.createTextNode(` — ${fmtHrs(sess.hours)}${extras ? ` · ${extras}` : ""}`));
+      main.appendChild(head);
+
+      if (sess.brainDump) {
+        const dump = document.createElement("div");
+        dump.className = "session-item-dump";
+        dump.textContent = `Recall: ${String(sess.brainDump)}`;
+        main.appendChild(dump);
+      }
+
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "icon-btn";
+      rmBtn.setAttribute("aria-label", "Remove session");
+      const NS = "http://www.w3.org/2000/svg";
+      const svg = document.createElementNS(NS, "svg");
+      svg.setAttribute("width", "14");
+      svg.setAttribute("height", "14");
+      svg.setAttribute("viewBox", "0 0 24 24");
+      svg.setAttribute("fill", "none");
+      svg.setAttribute("stroke", "currentColor");
+      svg.setAttribute("stroke-width", "2");
+      svg.setAttribute("stroke-linecap", "round");
+      const l1 = document.createElementNS(NS, "line");
+      l1.setAttribute("x1", "18"); l1.setAttribute("y1", "6"); l1.setAttribute("x2", "6"); l1.setAttribute("y2", "18");
+      const l2 = document.createElementNS(NS, "line");
+      l2.setAttribute("x1", "6"); l2.setAttribute("y1", "6"); l2.setAttribute("x2", "18"); l2.setAttribute("y2", "18");
+      svg.append(l1, l2);
+      rmBtn.appendChild(svg);
+      rmBtn.addEventListener("click", () => {
+        pushUndo("Delete session");
+        ensureDay(key).sessions.splice(idx, 1);
+        saveState();
+        openDayModal(key);
+        render();
+        undoMgr.showUndoToast("Session removed.");
+      });
+
+      top.append(main, rmBtn);
+      div.appendChild(top);
+
+      const reportCard = buildSessionReportCard(sess, pendingReportIds.has(sess.id));
+      if (reportCard) div.appendChild(reportCard);
+
+      els.daySessionsList.appendChild(div);
+    });
+  }
+
   function openDayModal(key) {
     const entry = state.logs[key] || { manualHours: 0, sessions: [], exempt: false, exemptReason: "Tour / Travel", note: "" };
     els.dayEditDate.value = key;
@@ -2344,39 +2893,7 @@
     els.dayManualHours.value = String(Number(entry.manualHours) || 0);
     els.dayNote.value = entry.note || "";
 
-    const sessions = entry.sessions || [];
-    els.daySessionsWrap.hidden = sessions.length === 0;
-    els.daySessionsList.innerHTML = "";
-    sessions.forEach((sess, idx) => {
-      const div = document.createElement("div");
-      div.className = "session-item";
-      const extras = [
-        sess.chapter ? escapeHtml(sess.chapter) : "",
-        sess.note ? escapeHtml(sess.note) : "",
-        sess.distractions ? `${sess.distractions} dist` : "",
-      ].filter(Boolean).join(" · ");
-      const dumpHtml = sess.brainDump
-        ? `<div style="font-size:0.74rem;color:var(--ink-secondary);margin-top:3px;">Recall: ${escapeHtml(sess.brainDump)}</div>`
-        : "";
-      div.innerHTML = `
-        <div style="min-width:0;flex:1;">
-          <span><strong>${escapeHtml(sess.subject || "General")}</strong> — ${fmtHrs(sess.hours)}${extras ? ` · ${extras}` : ""}</span>
-          ${dumpHtml}
-        </div>
-        <button type="button" class="icon-btn" aria-label="Remove session">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
-        </button>
-      `;
-      div.querySelector("button").addEventListener("click", () => {
-        pushUndo("Delete session");
-        ensureDay(key).sessions.splice(idx, 1);
-        saveState();
-        openDayModal(key);
-        render();
-        undoMgr.showUndoToast("Session removed.");
-      });
-      els.daySessionsList.appendChild(div);
-    });
+    renderDayModalSessions(key);
 
     els.modalDay.showModal();
   }
@@ -2649,6 +3166,10 @@
     breakDoneBannerVisible = false;
     releaseWakeLock();
     proctorPausedForAbsence = false;
+    proctorDetectedSubject = null;
+    proctorDismissedSubjects = new Set();
+    lastTimelineSummary = null;
+    renderProctorSubjectChip();
     proctorSyncStop();
     saveState();
     renderTimerUI();
@@ -3208,9 +3729,332 @@
     els.proctorAlertBanner.hidden = false;
   }
 
+  const VALID_LOG_LEVELS = new Set(["info", "warn", "ok", "ai", "cam"]);
+  const VALID_LOG_TAGS = new Set(["SYS", "WIN", "SHOT", "LLM", "CAM", "STRIKE", "ALLOW", "PHASE", "REPORT", "VRAM"]);
+
+  function renderProctorLog() {
+    if (!els.proctorLogBody) return;
+    if (els.proctorLogCount) {
+      els.proctorLogCount.textContent = String(proctorLogEntries.length);
+    }
+    const wasNearBottom = (els.proctorLogBody.scrollHeight - els.proctorLogBody.scrollTop - els.proctorLogBody.clientHeight) < 36;
+    els.proctorLogBody.textContent = "";
+    if (proctorLogEntries.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "proctor-log-empty";
+      empty.textContent = "Waiting for proctor events...";
+      els.proctorLogBody.appendChild(empty);
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const entry of proctorLogEntries) {
+      const row = document.createElement("div");
+      const safeLevel = VALID_LOG_LEVELS.has(entry.level) ? entry.level : "info";
+      const safeTag = VALID_LOG_TAGS.has(entry.tag) ? entry.tag : "SYS";
+      row.className = `proctor-log-line is-${safeLevel}`;
+
+      const tsSpan = document.createElement("span");
+      tsSpan.className = "proctor-log-ts";
+      tsSpan.textContent = `[${String(entry.ts || "").slice(0, 12)}]`;
+
+      const tagSpan = document.createElement("span");
+      tagSpan.className = `proctor-log-tag is-tag-${safeTag}`;
+      tagSpan.textContent = `[${safeTag}]`;
+
+      const msgSpan = document.createElement("span");
+      msgSpan.className = "proctor-log-msg";
+      msgSpan.textContent = String(entry.message || "").slice(0, 260);
+
+      row.appendChild(tsSpan);
+      row.appendChild(tagSpan);
+      row.appendChild(msgSpan);
+      frag.appendChild(row);
+    }
+    els.proctorLogBody.appendChild(frag);
+    if (wasNearBottom) {
+      els.proctorLogBody.scrollTop = els.proctorLogBody.scrollHeight;
+    }
+  }
+
+  function stopProctorLogPolling() {
+    if (proctorLogTimer) {
+      clearTimeout(proctorLogTimer);
+      proctorLogTimer = null;
+    }
+  }
+
+  function scheduleProctorLogPoll(delayMs = PROCTOR_LOG_POLL_MS) {
+    stopProctorLogPolling();
+    if (!proctorEnabled || !proctorOnline || !els.proctorLogDrawer || !els.proctorLogDrawer.open) return;
+    proctorLogTimer = setTimeout(pollProctorLogsOnce, delayMs);
+  }
+
+  async function pollProctorLogsOnce() {
+    if (!proctorEnabled || !proctorOnline || !els.proctorLogDrawer || !els.proctorLogDrawer.open) {
+      stopProctorLogPolling();
+      return;
+    }
+    const data = await proctorFetchJson(`/api/proctor/logs?since=${encodeURIComponent(String(proctorLogSeq))}`, "GET", null, 2000);
+    if (!proctorEnabled || !els.proctorLogDrawer || !els.proctorLogDrawer.open) {
+      stopProctorLogPolling();
+      return;
+    }
+    if (data && data.ok && Array.isArray(data.entries)) {
+      const serverSeq = Number(data.seq);
+      if (Number.isFinite(serverSeq) && serverSeq < proctorLogSeq) {
+        // Daemon restarted -> seq reset cleanly
+        proctorLogSeq = 0;
+        scheduleProctorLogPoll(150);
+        return;
+      }
+      let appended = false;
+      for (const raw of data.entries) {
+        if (!raw || typeof raw !== "object") continue;
+        const seqNum = Number(raw.seq);
+        if (Number.isFinite(seqNum) && seqNum <= proctorLogSeq) continue;
+        if (Number.isFinite(seqNum) && seqNum > proctorLogSeq) proctorLogSeq = seqNum;
+        proctorLogEntries.push({
+          seq: Number.isFinite(seqNum) ? seqNum : 0,
+          ts: String(raw.ts || "").slice(0, 12),
+          level: VALID_LOG_LEVELS.has(raw.level) ? raw.level : "info",
+          tag: VALID_LOG_TAGS.has(raw.tag) ? raw.tag : "SYS",
+          message: String(raw.message || "").slice(0, 260),
+        });
+        appended = true;
+      }
+      if (Number.isFinite(Number(data.seq)) && Number(data.seq) > proctorLogSeq) {
+        proctorLogSeq = Number(data.seq);
+      }
+      if (proctorLogEntries.length > PROCTOR_LOG_MAX_ENTRIES) {
+        proctorLogEntries = proctorLogEntries.slice(-PROCTOR_LOG_MAX_ENTRIES);
+      }
+      if (appended) {
+        renderProctorLog();
+      }
+    }
+    scheduleProctorLogPoll(PROCTOR_LOG_POLL_MS);
+  }
+
+  function syncProctorLogPolling() {
+    if (proctorEnabled && proctorOnline && els.proctorLogDrawer && els.proctorLogDrawer.open) {
+      if (!proctorLogTimer) {
+        pollProctorLogsOnce();
+      }
+    } else {
+      stopProctorLogPolling();
+    }
+  }
+
   function hideProctorBanner() {
     if (els.proctorAlertBanner) els.proctorAlertBanner.hidden = true;
     proctorLastAllowHint = "";
+  }
+
+  function renderProctorSubjectChip() {
+    if (!els.proctorSubjectChip || !els.proctorSubjectChipText) return;
+    const det = proctorDetectedSubject;
+    const currentSub = String(state.timer.subject || els.timerSubject?.value || "").trim().toLowerCase();
+    const shouldShow = Boolean(
+      proctorEnabled
+      && proctorOnline
+      && state.timer.running
+      && !isBreakActive()
+      && det
+      && det.switched
+      && Number(det.confidence) >= 0.72
+      && det.subject
+      && det.subject.trim().toLowerCase() !== currentSub
+      && !proctorDismissedSubjects.has(det.subject.trim().toLowerCase())
+    );
+    els.proctorSubjectChip.hidden = !shouldShow;
+    if (shouldShow) {
+      const safeSub = sanitizeReportPlainText(det.subject, 48);
+      const safeReason = sanitizeReportPlainText(det.reason || "", 60);
+      els.proctorSubjectChipText.textContent = safeReason
+        ? `Detected: ${safeSub} (${safeReason}) — switch session subject?`
+        : `Detected: ${safeSub} — switch session subject?`;
+    }
+  }
+
+  function buildProctorRecentTopics() {
+    const out = [];
+    const seen = new Set();
+    const pushItem = (subject, topic, chapterId, daysAgo) => {
+      const cleanTopic = sanitizeReportPlainText(topic, 80);
+      if (!cleanTopic || cleanTopic.length < 2) return;
+      const norm = cleanTopic.toLowerCase();
+      if (seen.has(norm)) return;
+      seen.add(norm);
+      const item = {
+        subject: sanitizeReportPlainText(subject || "", 64),
+        topic: cleanTopic,
+        daysAgo: Math.max(0, Math.min(365, Math.round(Number(daysAgo) || 0))),
+      };
+      if (chapterId && SAFE_ID_RE.test(chapterId) && !FORBIDDEN_KEYS.has(chapterId)) {
+        item.chapterId = chapterId;
+      }
+      out.push(item);
+    };
+
+    // 1. Last 3 distinct sessions across latest 7 days
+    const today = parseDateKey(getTodayKey());
+    const recentSessions = [];
+    for (let i = 0; i < 7; i++) {
+      const k = toDateKey(addDays(today, -i));
+      const e = state.logs[k];
+      if (!e || !Array.isArray(e.sessions)) continue;
+      for (const s of e.sessions) {
+        if (!s || (!s.chapter && !(s.report && Array.isArray(s.report.topics) && s.report.topics.length))) continue;
+        recentSessions.push({ daysAgo: i, ts: Number(s.ts) || 0, s });
+      }
+    }
+    recentSessions.sort((a, b) => b.ts - a.ts);
+    let sessUsed = 0;
+    for (const r of recentSessions) {
+      if (sessUsed >= 3 || out.length >= 25) break;
+      if (r.s.chapter) pushItem(r.s.subject, r.s.chapter, r.s.chapterId, r.daysAgo);
+      if (r.s.report && Array.isArray(r.s.report.topics)) {
+        for (const t of r.s.report.topics.slice(0, 4)) {
+          if (out.length >= 25) break;
+          pushItem(r.s.subject, t, "", r.daysAgo);
+        }
+      }
+      sessUsed++;
+    }
+
+    // 2. Syllabus chapters with srs.lastReviewed <= 14d (up to 15, newest first)
+    const syl = readSyllabusSafe();
+    if (syl && Array.isArray(syl.subjects)) {
+      const srsCandidates = [];
+      for (const sub of syl.subjects) {
+        if (!sub || !Array.isArray(sub.chapters)) continue;
+        for (const ch of sub.chapters) {
+          const lr = ch && ch.srs && typeof ch.srs.lastReviewed === "string" ? ch.srs.lastReviewed : "";
+          if (!SAFE_DATE_RE.test(lr)) continue;
+          const diffDays = Math.round((today.getTime() - parseDateKey(lr).getTime()) / 86400000);
+          if (diffDays >= 0 && diffDays <= 14) {
+            srsCandidates.push({ daysAgo: diffDays, subject: sub.name || "", topic: ch.title || "", chapterId: ch.id || "" });
+          }
+        }
+      }
+      srsCandidates.sort((a, b) => a.daysAgo - b.daysAgo);
+      for (const c of srsCandidates.slice(0, 15)) {
+        if (out.length >= 25) break;
+        pushItem(c.subject, c.topic, c.chapterId, c.daysAgo);
+      }
+    }
+    return out.slice(0, 25);
+  }
+
+  function buildProctorSubjectCatalog() {
+    const subjects = getSubjectsList();
+    const out = [];
+    const seen = new Set();
+    for (const rawName of subjects) {
+      const name = sanitizeReportPlainText(rawName, 64);
+      if (!name || seen.has(name.toLowerCase())) continue;
+      const kws = SUBJECT_KEYWORDS[name];
+      if (!Array.isArray(kws) || kws.length === 0) continue;
+      seen.add(name.toLowerCase());
+      out.push({ name, keywords: kws.slice(0, 24) });
+      if (out.length >= 20) break;
+    }
+    // Include any known default catalog entries not yet added
+    for (const [name, kws] of Object.entries(SUBJECT_KEYWORDS)) {
+      if (out.length >= 20) break;
+      if (seen.has(name.toLowerCase())) continue;
+      seen.add(name.toLowerCase());
+      out.push({ name, keywords: kws.slice(0, 24) });
+    }
+    return out;
+  }
+
+  async function proctorFinalizeAndStop(savedRef, payload) {
+    const allIds = Array.isArray(savedRef.parts) && savedRef.parts.length > 0
+      ? savedRef.parts.map((p) => p.id)
+      : [savedRef.id];
+    allIds.forEach((id) => pendingReportIds.add(id));
+    if (els.modalDay && els.modalDay.open && els.dayEditDate && els.dayEditDate.value) {
+      renderDayModalSessions(els.dayEditDate.value);
+    }
+
+    let cleanReport;
+    try {
+      const res = await proctorFetchJson("/api/proctor/finalize-report", "POST", payload, PROCTOR_FINALIZE_TIMEOUT_MS);
+      if (res && res.ok) {
+        proctorOnline = true;
+        proctorStrikes = 0;
+        cleanReport = sanitizeSessionReport(res.report);
+      }
+    } catch {
+      cleanReport = undefined;
+    }
+
+    // Minimal local fallback ONLY if daemon failed AND we captured earlier live timeline totals
+    if (!cleanReport && savedRef.timelineSummary && Number(savedRef.timelineSummary.activeSec) > 0) {
+      const ts = savedRef.timelineSummary;
+      const totals = ts.phaseTotalsSec || {};
+      const activeSec = clampPhaseSec(ts.activeSec);
+      const parts = [];
+      for (const p of VALID_STUDY_PHASES) {
+        const s = clampPhaseSec(totals[p]);
+        if (s > 0) parts.push(`${PHASE_SHORT_LABELS[p]} ${fmtReportDur(s)}`);
+      }
+      cleanReport = sanitizeSessionReport({
+        v: 1,
+        source: "local_fallback",
+        activeSec,
+        pausedSec: clampPhaseSec(ts.pausedSec),
+        phaseTotalsSec: totals,
+        topics: payload.chapter ? [payload.chapter] : [],
+        concepts: [],
+        habitTags: ts.revisionFirst ? ["revision_first"] : [],
+        summary: parts.length > 0 ? `Tracked ${fmtReportDur(activeSec)}: ${parts.join(", ")}.` : `Tracked ${fmtReportDur(activeSec)} study session.`,
+      });
+    }
+
+    allIds.forEach((id) => pendingReportIds.delete(id));
+
+    // Undo-safety: check that each exact session ID STILL exists before patching!
+    let patched = false;
+    const refParts = Array.isArray(savedRef.parts) && savedRef.parts.length > 0
+      ? savedRef.parts
+      : [{ key: savedRef.key, id: savedRef.id }];
+
+    if (cleanReport) {
+      const multi = refParts.length > 1;
+      for (let i = 0; i < refParts.length; i++) {
+        const p = refParts[i];
+        const dayEntry = state.logs[p.key];
+        const sess = dayEntry && Array.isArray(dayEntry.sessions)
+          ? dayEntry.sessions.find((s) => s && s.id === p.id)
+          : null;
+        if (!sess) continue; // Deleted or Undone — silently drop!
+        if (!multi) {
+          sess.report = cleanReport;
+        } else if (i === refParts.length - 1) {
+          sess.report = sanitizeSessionReport({
+            ...cleanReport,
+            splitNote: `part ${i + 1}/${refParts.length} (full)`,
+          }) || cleanReport;
+        } else {
+          sess.report = compactSessionReport({
+            ...cleanReport,
+            splitNote: `part ${i + 1}/${refParts.length}`,
+          });
+        }
+        patched = true;
+      }
+      if (patched) {
+        saveState();
+        renderProctorUI();
+      }
+    }
+
+    if (els.modalDay && els.modalDay.open && els.dayEditDate && refParts.some((p) => p.key === els.dayEditDate.value)) {
+      renderDayModalSessions(els.dayEditDate.value);
+    }
+    if (proctorEnabled) renderProctorUI();
   }
 
   async function proctorFetchJson(path, method = "GET", body = null, timeoutMs = 2500) {
@@ -3361,10 +4205,16 @@
 
   async function proctorSyncStart(allowAutoLaunch = false) {
     if (!proctorEnabled || !state.timer.running || isBreakActive()) return;
+    proctorDetectedSubject = null;
+    proctorDismissedSubjects = new Set();
+    lastTimelineSummary = null;
+    renderProctorSubjectChip();
     const data = await proctorFetchJson("/api/proctor/start", "POST", {
       subject: String(state.timer.subject || els.timerSubject?.value || "").slice(0, 80),
       chapter: String(state.timer.chapter || els.timerChapter?.value || "").slice(0, 120),
       notebookMode: Boolean(proctorNotebookMode),
+      recentTopics: buildProctorRecentTopics(),
+      subjectCatalog: buildProctorSubjectCatalog(),
     });
     // Re-check after await: if user toggled OFF or paused mid-launch, cancel immediately!
     if (!proctorEnabled || !state.timer.running || isBreakActive()) {
@@ -3531,6 +4381,7 @@
     if (!proctorEnabled) return;
     if (!status || !status.ok) {
       proctorOnline = false;
+      stopProctorLogPolling();
       renderProctorUI();
       scheduleProctorPoll(PROCTOR_OFFLINE_BACKOFF_MS);
       return;
@@ -3539,6 +4390,20 @@
     proctorOnline = true;
     proctorStrikes = Number(status.strikes) || 0;
     proctorMaxStrikes = Number(status.maxStrikes) || 3;
+    if (status.timelineSummary && typeof status.timelineSummary === "object") {
+      lastTimelineSummary = status.timelineSummary;
+    }
+    if (status.detectedSubject && typeof status.detectedSubject === "object" && status.detectedSubject.subject) {
+      proctorDetectedSubject = {
+        subject: sanitizeReportPlainText(status.detectedSubject.subject, 64),
+        confidence: Number(status.detectedSubject.confidence) || 0,
+        switched: Boolean(status.detectedSubject.switched),
+        reason: sanitizeReportPlainText(status.detectedSubject.reason || "", 120),
+      };
+    } else {
+      proctorDetectedSubject = null;
+    }
+    renderProctorSubjectChip();
     if (typeof status.notebookMode === "boolean" && status.notebookMode !== proctorNotebookMode) {
       proctorNotebookMode = status.notebookMode;
     }
@@ -3553,6 +4418,7 @@
       proctorSeq = status.seq;
     }
     renderProctorUI();
+    syncProctorLogPolling();
     scheduleProctorPoll(PROCTOR_POLL_MS);
   }
 
@@ -3577,13 +4443,18 @@
       } else {
         clearTimeout(proctorPollTimer);
         proctorPollTimer = null;
+        stopProctorLogPolling();
         proctorLaunching = false;
         proctorLnaHint = "";
         if (proctorOnline) proctorFetchJson("/api/proctor/stop", "POST", {});
         proctorOnline = false;
         proctorStrikes = 0;
         proctorPausedForAbsence = false;
+        proctorDetectedSubject = null;
+        proctorDismissedSubjects = new Set();
+        lastTimelineSummary = null;
         hideProctorBanner();
+        renderProctorSubjectChip();
         renderProctorUI();
       }
     });
@@ -3628,6 +4499,58 @@
 
   if (els.btnProctorDismiss) {
     els.btnProctorDismiss.addEventListener("click", () => hideProctorBanner());
+  }
+
+  if (els.proctorLogDrawer) {
+    els.proctorLogDrawer.addEventListener("toggle", () => {
+      if (els.proctorLogDrawer.open) {
+        renderProctorLog();
+        syncProctorLogPolling();
+      } else {
+        stopProctorLogPolling();
+      }
+    });
+  }
+
+  if (els.btnProctorLogClear) {
+    els.btnProctorLogClear.addEventListener("click", () => {
+      proctorLogEntries = [];
+      renderProctorLog();
+    });
+  }
+
+  if (els.btnProctorSubjectApply) {
+    els.btnProctorSubjectApply.addEventListener("click", () => {
+      const det = proctorDetectedSubject;
+      if (!det || !det.subject) return;
+      const nextSub = sanitizeReportPlainText(det.subject, 64);
+      if (!nextSub) return;
+      if (![...els.timerSubject.options].some((o) => o.value === nextSub)) {
+        const opt = document.createElement("option");
+        opt.value = nextSub;
+        opt.textContent = nextSub;
+        els.timerSubject.appendChild(opt);
+      }
+      els.timerSubject.value = nextSub;
+      state.timer.subject = nextSub;
+      populateChapterDatalist();
+      const matched = resolveMatchedChapter(state.timer.subject, state.timer.chapter);
+      state.timer.chapterId = matched ? matched.chapterId : "";
+      proctorDetectedSubject = null;
+      renderProctorSubjectChip();
+      saveState();
+      renderTimerUI();
+      showToast(`Switched session subject to ${nextSub}.`);
+    });
+  }
+
+  if (els.btnProctorSubjectDismiss) {
+    els.btnProctorSubjectDismiss.addEventListener("click", () => {
+      if (proctorDetectedSubject && proctorDetectedSubject.subject) {
+        proctorDismissedSubjects.add(proctorDetectedSubject.subject.trim().toLowerCase());
+      }
+      renderProctorSubjectChip();
+    });
   }
 
   // Init
