@@ -11,6 +11,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from typing import Any
 
 MAX_LOG_ENTRIES = 250
@@ -30,17 +31,21 @@ VALID_TAGS = frozenset({
     "VRAM",
 })
 
-_ANSI_ESC_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_ESC_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+_BIDI_RTL_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _WS_RE = re.compile(r"\s+")
-_DATA_URI_RE = re.compile(r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=_-]+", re.IGNORECASE)
+_DATA_URI_RE = re.compile(r"data:image/[^;\s]+;base64,\S+", re.IGNORECASE)
+_AUTH_HEADER_RE = re.compile(r"(?i)\b(authorization)(\s*[:=]\s*)(bearer|basic|digest)\s+[^\r\n]+")
+_COOKIE_HEADER_RE = re.compile(r"(?i)\b((?:set-)?cookie)(\s*[:=]\s*)[^\r\n;]+")
 _SECRET_KV_RE = re.compile(
-    r"(?i)\b(authorization|bearer|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|token)\b"
+    r"(?i)\b(authorization|bearer|x-sync-key|x-api-key|x-auth-token|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|token)\b"
     r"(\s*[:=]\s*|\s+)([^\s,;\"']{6,})"
 )
-_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
-_API_PREFIX_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{16,})")
-_BASE64_BLOB_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9+/=]{64,}(?![A-Za-z0-9_-])")
+_BEARER_RE = re.compile(r"(?i)\b(Bearer|Basic|Digest)\s+[A-Za-z0-9._~+/=-]{8,}")
+_API_PREFIX_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{10,}|ya29\.[A-Za-z0-9._-]+|gh[po]_[A-Za-z0-9]{16,})")
+_BASE64_BLOB_RE = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{40,}={0,2}(?![A-Za-z0-9+/_-])")
 
 _ANSI_RESET = "\x1b[0m"
 _ANSI_DIM = "\x1b[90m"
@@ -120,10 +125,14 @@ def sanitize_log_message(raw: Any, max_len: int = MAX_MESSAGE_LEN) -> str:
     if raw is None:
         return ""
     s = str(raw)
+    s = _ANSI_OSC_RE.sub("", s)
     s = _ANSI_ESC_RE.sub("", s)
+    s = _BIDI_RTL_RE.sub("", s)
     s = _DATA_URI_RE.sub("[image redacted]", s)
     s = _CTRL_RE.sub(" ", s)
-    s = _BEARER_RE.sub("Bearer [redacted]", s)
+    s = _COOKIE_HEADER_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", s)
+    s = _AUTH_HEADER_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)} [redacted]", s)
+    s = _BEARER_RE.sub(lambda m: f"{m.group(1)} [redacted]", s)
     s = _SECRET_KV_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", s)
     s = _API_PREFIX_RE.sub("[redacted]", s)
     s = _BASE64_BLOB_RE.sub("[redacted]", s)
@@ -170,6 +179,7 @@ class ActivityLog:
         self._max_entries = max(1, int(max_entries))
         self._emit_stdout = bool(emit_stdout)
         self._lock = threading.Lock()
+        self.boot_id = uuid.uuid4().hex[:12]
         self._seq = 0
         self._entries: collections.deque[dict[str, Any]] = collections.deque(maxlen=self._max_entries)
 

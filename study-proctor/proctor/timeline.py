@@ -41,6 +41,15 @@ _STOPWORDS = frozenset({
     "video", "tutorial", "course", "playlist", "series", "full", "complete", "one", "shot",
     "revision", "revise", "recap", "summary", "pyq", "pyqs", "mock", "test", "quiz",
 })
+_GENERIC_SINGLE_TOKENS = frozenset({
+    "address", "tree", "trees", "list", "lists", "code", "set", "sets", "time", "line", "lines",
+    "form", "data", "type", "types", "mode", "modes", "base", "node", "nodes", "path", "file",
+    "name", "page", "view", "text", "link", "links", "task", "work", "plan", "part", "read",
+    "block", "order", "group", "table", "index", "stack", "queue", "graph", "field", "state",
+    "model", "level", "layer", "space", "frame", "event", "query", "value", "basic", "basics",
+    "intro", "point", "range", "shift", "count", "check", "split", "merge", "build", "learn",
+    "study", "start", "guide", "sheet", "chart", "paper", "solve", "error", "input", "output",
+})
 
 _NEUTRAL_APP_KEYWORDS = (
     "explorer",
@@ -285,14 +294,16 @@ def _keyword_match(kw: str, haystack: str) -> bool:
 
 def _topic_matches_window(entry: dict[str, Any], title_low: str, title_tokens: set[str]) -> bool:
     norm = entry["norm"]
-    if len(norm) >= 4 and norm in title_low:
-        return True
     toks: set[str] = entry["tokens"]
     if not toks:
         return False
     if len(toks) == 1:
         only = next(iter(toks))
-        return len(only) >= 3 and _keyword_match(only, title_low)
+        if len(only) < 5 or only in _GENERIC_SINGLE_TOKENS or only in _STOPWORDS:
+            return False
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(only)}(?![a-z0-9])", title_low))
+    if len(norm) >= 6 and re.search(rf"(?<![a-z0-9]){re.escape(norm)}(?![a-z0-9])", title_low):
+        return True
     overlap = len(toks & title_tokens)
     if overlap >= 2:
         return True
@@ -453,6 +464,7 @@ class TimelineTracker:
 
     def _reset_locked(self) -> None:
         self._active = False
+        self._session_id = ""
         self._logged_subject = ""
         self._chapter = ""
         self._notebook_mode = False
@@ -461,6 +473,9 @@ class TimelineTracker:
         self._phase_totals: dict[str, float] = {p: 0.0 for p in VALID_PHASES}
         self._blocks: list[dict[str, Any]] = []
         self._pending: dict[str, Any] | None = None  # {p, t, s, app, title, neutral}
+        self._micro_study_sec = 0.0
+        self._micro_study_phase = "other"
+        self._micro_study_topic = ""
         self._current_phase = "other"
         self._active_sec = 0.0
         self._paused_sec = 0.0
@@ -518,11 +533,38 @@ class TimelineTracker:
 
     def _on_session_start(self, evt: dict[str, Any]) -> None:
         with self._lock:
+            raw_sid = str(evt.get("sessionId", "") or "").strip()
+            safe_sid = raw_sid if SAFE_ID_RE.match(raw_sid) else ""
+            raw_resume = evt.get("resume")
+            same_session_id = bool(safe_sid and self._session_id and safe_sid == self._session_id)
+            should_resume = (raw_resume is True) or (raw_resume is None and same_session_id)
+
+            if should_resume:
+                self._active = True
+                if safe_sid:
+                    self._session_id = safe_sid
+                new_sub = _clean_plain(evt.get("subject", ""), 64)
+                if new_sub:
+                    self._logged_subject = new_sub
+                new_ch = _clean_plain(evt.get("chapter", ""), 120)
+                if new_ch:
+                    self._chapter = new_ch
+                if "notebookMode" in evt and isinstance(evt.get("notebookMode"), bool):
+                    self._notebook_mode = bool(evt["notebookMode"])
+                if "recentTopics" in evt:
+                    self._recent_topics = _sanitize_recent_topics(evt.get("recentTopics"))
+                if "subjectCatalog" in evt:
+                    c = _sanitize_subject_catalog(evt.get("subjectCatalog"))
+                    if c:
+                        self._subject_catalog = c
+                return
+
             # Preserve any context set just before start() on the same start request
             saved_recent = list(self._recent_topics)
             saved_cat = list(self._subject_catalog)
             self._reset_locked()
             self._active = True
+            self._session_id = safe_sid
             self._logged_subject = _clean_plain(evt.get("subject", ""), 64)
             self._chapter = _clean_plain(evt.get("chapter", ""), 120)
             self._notebook_mode = bool(evt.get("notebookMode", False))
@@ -604,19 +646,32 @@ class TimelineTracker:
             self._pending = None
 
     def _flush_pending_locked(self, force: bool = False) -> None:
-        if not self._pending:
-            return
-        pend = self._pending
-        self._pending = None
-        dur = float(pend.get("s", 0.0))
-        if dur <= 0:
-            return
-        if dur >= MIN_COMMIT_DWELL_SEC:
-            self._commit_span_locked(pend["p"], pend.get("t", ""), dur)
-        elif self._blocks:
-            self._absorb_blip_locked(dur)
-        elif force and not pend.get("neutral", False):
-            self._commit_span_locked(pend["p"], pend.get("t", ""), dur)
+        if self._pending:
+            pend = self._pending
+            self._pending = None
+            dur = float(pend.get("s", 0.0))
+            if dur > 0:
+                if dur >= MIN_COMMIT_DWELL_SEC:
+                    self._commit_span_locked(pend["p"], pend.get("t", ""), dur)
+                elif self._blocks:
+                    self._absorb_blip_locked(dur)
+                elif force and not pend.get("neutral", False):
+                    self._micro_study_sec += dur
+                    if not self._micro_study_topic and pend.get("t"):
+                        self._micro_study_topic = pend.get("t", "")
+                    if self._micro_study_phase == "other":
+                        self._micro_study_phase = pend["p"]
+        if force and self._micro_study_sec > 0:
+            dur = self._micro_study_sec
+            ph = self._micro_study_phase
+            tp = self._micro_study_topic
+            self._micro_study_sec = 0.0
+            self._micro_study_phase = "other"
+            self._micro_study_topic = ""
+            if self._blocks:
+                self._absorb_blip_locked(dur)
+            else:
+                self._commit_span_locked(ph, tp, dur)
 
     def _decay_subject_scores_locked(self, dt: float) -> None:
         if dt <= 0 or not self._subject_scores:
@@ -697,7 +752,10 @@ class TimelineTracker:
         state = str(evt.get("state", "monitoring"))
         category = str(evt.get("category", "study"))
         try:
-            dt = max(0.0, min(60.0, float(evt.get("dtSec", 0.0))))
+            dt = float(evt.get("dtSec", 0.0))
+            if not math.isfinite(dt):
+                dt = 0.0
+            dt = max(0.0, min(60.0, dt))
         except (TypeError, ValueError):
             dt = 0.0
         if dt <= 0:
@@ -782,10 +840,25 @@ class TimelineTracker:
             # Switching from one pending candidate to a different one: absorb short blip
             if self._pending is not None:
                 old_dur = float(self._pending.get("s", 0.0))
-                if old_dur >= MIN_COMMIT_DWELL_SEC and not self._pending.get("neutral", False):
-                    self._commit_span_locked(self._pending["p"], self._pending.get("t", ""), old_dur)
-                elif self._blocks and not self._pending.get("neutral", False):
-                    self._absorb_blip_locked(old_dur)
+                if not self._pending.get("neutral", False):
+                    if old_dur >= MIN_COMMIT_DWELL_SEC:
+                        self._commit_span_locked(self._pending["p"], self._pending.get("t", ""), old_dur)
+                    elif self._blocks:
+                        self._absorb_blip_locked(old_dur)
+                    else:
+                        # Accumulate rapid alternating study micro-spans (e.g. 9s Notes <-> PYQ) so active study isn't dropped
+                        self._micro_study_sec += old_dur
+                        self._micro_study_phase = self._pending["p"]
+                        if self._pending.get("t"):
+                            self._micro_study_topic = self._pending.get("t", "")
+                        if self._micro_study_sec >= MIN_COMMIT_DWELL_SEC:
+                            m_dur = self._micro_study_sec
+                            m_ph = self._micro_study_phase
+                            m_tp = self._micro_study_topic
+                            self._micro_study_sec = 0.0
+                            self._micro_study_phase = "other"
+                            self._micro_study_topic = ""
+                            self._commit_span_locked(m_ph, m_tp, m_dur)
                 self._pending = None
 
             # Start fresh pending candidate (commit right away if single poll already >= 10s)
@@ -880,7 +953,8 @@ class TimelineTracker:
             blocks = [dict(b) for b in self._blocks]
             paused_sec = max(0, int(round(self._paused_sec)))
             distracted_sec = max(0, int(round(self._distracted_sec)))
-            sub_sec = max(0.0, float(subtract_sec))
+            sub_sec = float(subtract_sec) if math.isfinite(float(subtract_sec)) else 0.0
+            sub_sec = max(0.0, sub_sec)
             if sub_sec > 0 and blocks:
                 blocks = trim_blocks_from_tail(blocks, sub_sec)
             merged = merge_and_cap_blocks(blocks, MAX_TIMELINE_BLOCKS)
@@ -898,11 +972,12 @@ class TimelineTracker:
                 det = None
 
             nb = self._notebook_mode if notebook_mode is None else bool(notebook_mode)
+            safe_elapsed = float(elapsed_sec) if math.isfinite(float(elapsed_sec)) else 0.0
             return {
                 "loggedSubject": eff_logged,
                 "chapter": _clean_plain(chapter, 120) or self._chapter,
                 "notebookMode": nb,
-                "elapsedSec": max(0, int(round(elapsed_sec))),
+                "elapsedSec": max(0, min(57600, int(round(safe_elapsed)))),
                 "activeSec": int(active_sec),
                 "pausedSec": paused_sec,
                 "distractedSec": distracted_sec,

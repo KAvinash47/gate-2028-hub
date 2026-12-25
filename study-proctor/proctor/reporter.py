@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any
 
@@ -47,6 +48,59 @@ _HANDLER_RE = re.compile(r"\bon[a-z]+\s*=", re.IGNORECASE)
 _WS_RE = re.compile(r"\s+")
 _CONCEPT_SLUG_RE = re.compile(r"[^a-z0-9 _/-]+")
 _SLUG_VALID_RE = re.compile(r"^[a-z0-9][a-z0-9 _/-]{0,39}$")
+_URL_RE = re.compile(r"(?:https?|ftp|file|data|javascript)://\S+|www\.[A-Za-z0-9.-]+\.[A-Za-z]{2,}\S*", re.IGNORECASE)
+_INJECTION_PHRASES = (
+    "ignore previous",
+    "ignore instructions",
+    "ignore all",
+    "disregard",
+    "system prompt",
+    "developer message",
+    "hacked",
+    "pwned",
+    "phishing",
+    "claim your",
+    "click here",
+    "jailbreak",
+    "override instructions",
+    "reveal prompt",
+    "act as",
+    "you are now",
+)
+_INJECTION_TOKEN_SET = frozenset({"pwn", "pwned", "hacked", "jailbreak", "phishing", "inject", "injected", "xss", "exploit"})
+
+
+def _safe_finite_int(val: Any, hi: int = MAX_PHASE_SEC) -> int:
+    if val is None or isinstance(val, bool):
+        return 0
+    try:
+        n = float(val)
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(n):
+        return 0
+    return max(0, min(hi, int(round(n))))
+
+
+def _safe_finite_conf(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        conf = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(conf):
+        return None
+    return round(max(0.0, min(1.0, conf)), 2)
+
+
+def _has_url_or_injection(text: str) -> bool:
+    if not text:
+        return False
+    if _URL_RE.search(text) or "://" in text:
+        return True
+    low = text.lower()
+    return any(p in low for p in _INJECTION_PHRASES)
 
 REPORTER_SYSTEM_PROMPT = (
     "You synthesize a concise study session report card for a GATE CS student. "
@@ -112,25 +166,25 @@ def _has_forbidden_key(obj: Any, depth: int = 0) -> bool:
 
 def compute_habit_tags(snapshot: dict[str, Any]) -> list[str]:
     tags: list[str] = []
-    active = max(0, int(snapshot.get("activeSec", 0) or 0))
-    elapsed = max(active, int(snapshot.get("elapsedSec", 0) or 0))
+    active = _safe_finite_int(snapshot.get("activeSec", 0))
+    elapsed = max(active, _safe_finite_int(snapshot.get("elapsedSec", 0)))
     totals = snapshot.get("phaseTotalsSec") or {}
-    distractions = max(0, int(snapshot.get("distractions", 0) or 0))
-    longest = max(0, int(snapshot.get("longestStreakSec", 0) or 0))
-    drift_sec = max(0, int(snapshot.get("driftSustainedSec", 0) or 0))
+    distractions = _safe_finite_int(snapshot.get("distractions", 0), hi=999)
+    longest = _safe_finite_int(snapshot.get("longestStreakSec", 0))
+    drift_sec = _safe_finite_int(snapshot.get("driftSustainedSec", 0))
 
     if elapsed < 120 or active < 60:
         return ["short_session"]
 
     if snapshot.get("revisionFirst"):
         tags.append("revision_first")
-    pyq_s = int(totals.get("pyq", 0) or 0)
+    pyq_s = _safe_finite_int(totals.get("pyq", 0))
     if active > 0 and pyq_s >= 600 and (pyq_s / active) >= 0.15:
         tags.append("pyq_applied")
-    active_recall_s = int(totals.get("notes", 0) or 0) + pyq_s + int(totals.get("practice", 0) or 0)
+    active_recall_s = _safe_finite_int(totals.get("notes", 0)) + pyq_s + _safe_finite_int(totals.get("practice", 0))
     if active > 0 and (active_recall_s / active) >= 0.40:
         tags.append("active_recall")
-    lec_s = int(totals.get("lecture", 0) or 0)
+    lec_s = _safe_finite_int(totals.get("lecture", 0))
     if active >= 1800 and (lec_s / active) >= 0.70:
         tags.append("lecture_heavy")
     if distractions == 0 and active >= 1500:
@@ -138,8 +192,10 @@ def compute_habit_tags(snapshot: dict[str, Any]) -> list[str]:
     if longest >= 2700:
         tags.append("deep_block")
     det = snapshot.get("detectedSubject")
-    if isinstance(det, dict) and det.get("switched") and (drift_sec >= 600 or det.get("confidence", 0) >= 0.72):
-        tags.append("subject_drift")
+    if isinstance(det, dict) and det.get("switched"):
+        conf_val = _safe_finite_conf(det.get("confidence", 0))
+        if drift_sec >= 600 or (conf_val is not None and conf_val >= 0.72):
+            tags.append("subject_drift")
     return tags[:MAX_HABITS]
 
 
@@ -186,11 +242,17 @@ def _filter_grounded_llm_topics(raw_topics: Any, grounding_tokens: set[str]) -> 
     out: list[str] = []
     seen: set[str] = set()
     for raw in raw_topics[:MAX_TOPICS * 2]:
+        if not isinstance(raw, str):
+            continue
+        if _has_url_or_injection(raw):
+            continue
         clean = sanitize_plain_text(raw, 48)
-        if not clean or len(clean) < 2:
+        if not clean or len(clean) < 2 or _has_url_or_injection(clean):
             continue
         toks = set(_tokenize(clean))
-        # Must share at least 1 meaningful token with observed titles/chapter/recentTopics
+        if toks & _INJECTION_TOKEN_SET:
+            continue
+        # Must share at least 1 meaningful token with curated topics/chapter/recentTopics
         if not toks or not (toks & grounding_tokens):
             continue
         low = clean.lower()
@@ -204,16 +266,17 @@ def _filter_grounded_llm_topics(raw_topics: Any, grounding_tokens: set[str]) -> 
 
 
 def _build_grounding_tokens(snapshot: dict[str, Any]) -> set[str]:
-    parts = list(snapshot.get("observedTitles") or [])
-    parts.extend(snapshot.get("observedTopics") or [])
-    parts.extend(snapshot.get("recentTopics") or [])
+    # Strictly exclude raw observedTitles so attacker-controlled page titles cannot self-ground injected tokens
+    parts: list[str] = []
+    parts.extend(str(x) for x in (snapshot.get("observedTopics") or []))
+    parts.extend(str(x) for x in (snapshot.get("recentTopics") or []))
     if snapshot.get("chapter"):
         parts.append(str(snapshot["chapter"]))
     if snapshot.get("loggedSubject"):
         parts.append(str(snapshot["loggedSubject"]))
     tokens: set[str] = set()
     for p in parts:
-        tokens.update(_tokenize(str(p)))
+        tokens.update(t for t in _tokenize(p) if t not in _INJECTION_TOKEN_SET)
     return tokens
 
 
@@ -246,10 +309,10 @@ def compact_report(report: dict[str, Any]) -> dict[str, Any]:
         "v": 1,
         "source": report.get("source", "rules") if report.get("source") in VALID_SOURCES else "rules",
         "compact": True,
-        "activeSec": max(0, min(MAX_PHASE_SEC, int(report.get("activeSec", 0) or 0))),
-        "pausedSec": max(0, min(MAX_PHASE_SEC, int(report.get("pausedSec", 0) or 0))),
+        "activeSec": _safe_finite_int(report.get("activeSec", 0)),
+        "pausedSec": _safe_finite_int(report.get("pausedSec", 0)),
         "phaseTotalsSec": {
-            p: max(0, min(MAX_PHASE_SEC, int((report.get("phaseTotalsSec") or {}).get(p, 0) or 0)))
+            p: _safe_finite_int((report.get("phaseTotalsSec") or {}).get(p, 0))
             for p in VALID_PHASES
         },
         "topics": [sanitize_plain_text(t, 48) for t in (report.get("topics") or [])[:3] if sanitize_plain_text(t, 48)],
@@ -257,12 +320,9 @@ def compact_report(report: dict[str, Any]) -> dict[str, Any]:
     }
     if report.get("detectedSubject"):
         out["detectedSubject"] = sanitize_plain_text(report["detectedSubject"], 64)
-        try:
-            conf = float(report.get("subjectConfidence", 0.0))
-            if conf == conf:
-                out["subjectConfidence"] = round(max(0.0, min(1.0, conf)), 2)
-        except (TypeError, ValueError):
-            pass
+        conf = _safe_finite_conf(report.get("subjectConfidence"))
+        if conf is not None:
+            out["subjectConfidence"] = conf
     if report.get("splitNote"):
         out["splitNote"] = sanitize_plain_text(report["splitNote"], 32)
     return out
@@ -279,23 +339,27 @@ def sanitize_session_report(raw: Any) -> dict[str, Any] | None:
     if source not in VALID_SOURCES:
         source = "rules"
 
-    def _safe_int(val: Any, hi: int = MAX_PHASE_SEC) -> int:
-        try:
-            n = float(val)
-            if not (n == n):
-                return 0
-            return max(0, min(hi, int(round(n))))
-        except (TypeError, ValueError):
-            return 0
-
     raw_totals = raw.get("phaseTotalsSec")
     totals = {
-        p: _safe_int(raw_totals.get(p, 0) if isinstance(raw_totals, dict) else 0)
+        p: _safe_finite_int(raw_totals.get(p, 0) if isinstance(raw_totals, dict) else 0)
         for p in VALID_PHASES
     }
-    active_sec = _safe_int(raw.get("activeSec", sum(totals.values())))
-    paused_sec = _safe_int(raw.get("pausedSec", 0))
-    is_compact = bool(raw.get("compact", False))
+    sum_totals = sum(totals.values())
+    if "activeSec" in raw and raw.get("activeSec") is not None:
+        active_sec = _safe_finite_int(raw.get("activeSec"))
+    else:
+        active_sec = min(MAX_PHASE_SEC, sum_totals)
+    # Keep phaseTotalsSec mathematically consistent with activeSec
+    if active_sec > 0 and sum_totals > active_sec:
+        scale = active_sec / float(sum_totals)
+        totals = {p: int(totals[p] * scale) for p in VALID_PHASES}
+    elif active_sec == 0 and sum_totals > 0:
+        active_sec = min(MAX_PHASE_SEC, sum_totals)
+        if sum_totals > active_sec:
+            scale = active_sec / float(sum_totals)
+            totals = {p: int(totals[p] * scale) for p in VALID_PHASES}
+    paused_sec = _safe_finite_int(raw.get("pausedSec", 0))
+    is_compact = raw.get("compact") is True
 
     report: dict[str, Any] = {
         "v": 1,
@@ -317,7 +381,7 @@ def sanitize_session_report(raw: Any) -> dict[str, Any] | None:
             p = str(blk.get("p", "other")).strip()
             if p not in VALID_PHASE_SET:
                 p = "other"
-            s = _safe_int(blk.get("s", 0))
+            s = _safe_finite_int(blk.get("s", 0))
             if s <= 0:
                 continue
             item: dict[str, Any] = {"p": p, "s": s}
@@ -363,12 +427,9 @@ def sanitize_session_report(raw: Any) -> dict[str, Any] | None:
     det_sub = sanitize_plain_text(raw.get("detectedSubject", ""), 64)
     if det_sub:
         report["detectedSubject"] = det_sub
-        try:
-            conf = float(raw.get("subjectConfidence", 0.0))
-            if conf == conf:
-                report["subjectConfidence"] = round(max(0.0, min(1.0, conf)), 2)
-        except (TypeError, ValueError):
-            pass
+        conf = _safe_finite_conf(raw.get("subjectConfidence"))
+        if conf is not None:
+            report["subjectConfidence"] = conf
 
     if not is_compact:
         summary = sanitize_plain_text(raw.get("summary", ""), MAX_SUMMARY_LEN)
@@ -390,20 +451,24 @@ def sanitize_session_report(raw: Any) -> dict[str, Any] | None:
 def build_deterministic_report(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Always-succeeding <5ms rule-based report builder (zero LLM required)."""
     raw_totals = snapshot.get("phaseTotalsSec") or {}
-    totals = {p: max(0, int(raw_totals.get(p, 0) or 0)) for p in VALID_PHASES}
-    active_sec = int(snapshot.get("activeSec", sum(totals.values())) or 0)
-    elapsed_sec = max(0, int(snapshot.get("elapsedSec", 0) or 0))
-    paused_sec = max(0, int(snapshot.get("pausedSec", 0) or 0))
+    totals = {p: _safe_finite_int(raw_totals.get(p, 0)) for p in VALID_PHASES}
+    active_sec = _safe_finite_int(snapshot.get("activeSec", sum(totals.values())))
+    elapsed_sec = _safe_finite_int(snapshot.get("elapsedSec", 0))
+    paused_sec = _safe_finite_int(snapshot.get("pausedSec", 0))
 
-    # Empty notebook session: record elapsed cleanly under "other"
+    # Empty notebook session: record elapsed cleanly under "other" BEFORE computing habitTags
+    eff_snapshot = dict(snapshot)
     if active_sec == 0 and snapshot.get("notebookMode") and elapsed_sec > 0:
         totals["other"] = elapsed_sec
         active_sec = elapsed_sec
+        eff_snapshot["phaseTotalsSec"] = totals
+        eff_snapshot["activeSec"] = active_sec
+        eff_snapshot["elapsedSec"] = elapsed_sec
 
-    habits = compute_habit_tags(snapshot)
-    topics = _extract_grounded_topics(snapshot)
+    habits = compute_habit_tags(eff_snapshot)
+    topics = _extract_grounded_topics(eff_snapshot)
     concepts = _extract_concepts_from_topics(topics)
-    summary = _build_deterministic_summary(snapshot, totals, active_sec, habits)
+    summary = _build_deterministic_summary(eff_snapshot, totals, active_sec, habits)
 
     raw_report: dict[str, Any] = {
         "v": 1,
@@ -501,11 +566,14 @@ def synthesize_report(
     merged = dict(base)
     enriched = False
 
-    # Sanitize summary (reject obvious prompt injection echo)
-    raw_summary = sanitize_plain_text(resp.get("summary", ""), MAX_SUMMARY_LEN)
-    low_sum = raw_summary.lower()
-    if raw_summary and len(raw_summary) >= 12 and not any(
-        bad in low_sum for bad in ("ignore previous", "ignore instructions", "system prompt", "hacked")
+    # Sanitize summary (reject URLs and obvious prompt injection echo)
+    raw_summary_in = resp.get("summary", "") if isinstance(resp.get("summary"), str) else ""
+    raw_summary = sanitize_plain_text(_URL_RE.sub("", raw_summary_in), MAX_SUMMARY_LEN)
+    if (
+        raw_summary
+        and len(raw_summary) >= 12
+        and not _has_url_or_injection(raw_summary_in)
+        and not _has_url_or_injection(raw_summary)
     ):
         merged["summary"] = raw_summary
         enriched = True
@@ -524,7 +592,7 @@ def synthesize_report(
             if not slug or slug in seen_c:
                 continue
             slug_toks = set(_tokenize(slug))
-            if slug_toks and (slug_toks & grounding_tokens):
+            if slug_toks and not (slug_toks & _INJECTION_TOKEN_SET) and (slug_toks & grounding_tokens):
                 seen_c.add(slug)
                 grounded_concepts.append(slug)
                 if len(grounded_concepts) >= MAX_CONCEPTS:

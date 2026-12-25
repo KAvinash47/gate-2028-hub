@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import re
 import threading
 import time
@@ -118,6 +119,10 @@ def capture_screen_jpeg_ram(max_width: int = 768, jpeg_quality: int = 65) -> byt
         raw_bytes = None
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant rejected: {token}")
+
+
 def parse_classification_details(raw_text: str) -> tuple[str, float, str, str]:
     """Parse strict JSON classification from model output safely, returning (category, confidence, reason, seen)."""
     text = (raw_text or "").strip()
@@ -132,7 +137,7 @@ def parse_classification_details(raw_text: str) -> tuple[str, float, str, str]:
         candidate = match.group(0)
 
     try:
-        obj = json.loads(candidate)
+        obj = json.loads(candidate, parse_constant=_reject_non_finite)
     except (json.JSONDecodeError, ValueError):
         return ("uncertain", 0.0, "invalid_json", "")
 
@@ -145,7 +150,7 @@ def parse_classification_details(raw_text: str) -> tuple[str, float, str, str]:
 
     try:
         conf = float(obj.get("confidence", 0.5))
-        if not (conf == conf):
+        if not math.isfinite(conf):
             conf = 0.0
         conf = max(0.0, min(1.0, conf))
     except (TypeError, ValueError):
@@ -186,6 +191,7 @@ class OllamaClassifier:
         self._last_call_ts = 0.0
         self._model_loaded = False
         self._loaded_model_name = ""
+        self._unload_epoch = 0
         # Bounded background worker (max_workers=1) so Ollama cold loads never block engine.tick()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="proctor-ollama")
         self._inflight_future: Future[AIDecision] | None = None
@@ -287,14 +293,9 @@ class OllamaClassifier:
             model=self._selected_model,
         )
 
-    def unload_model(self) -> bool:
-        """Best-effort non-blocking VRAM release (keep_alive: 0) when a study session stops."""
-        with self._lock:
-            if not self._model_loaded or not self._loaded_model_name:
-                return False
-            model_name = self._loaded_model_name
-            self._model_loaded = False
-            self._loaded_model_name = ""
+    def _schedule_unload_model(self, model_name: str) -> None:
+        if not model_name:
+            return
 
         def _do_unload() -> None:
             try:
@@ -309,6 +310,17 @@ class OllamaClassifier:
         t = threading.Thread(target=_do_unload, name="proctor-ollama-unload", daemon=True)
         t.start()
         self._log.emit("VRAM", f"Unloaded {model_name} (keep_alive: 0)", level="ok")
+
+    def unload_model(self) -> bool:
+        """Best-effort non-blocking VRAM release (keep_alive: 0) when a study session stops."""
+        with self._lock:
+            self._unload_epoch += 1
+            if not self._model_loaded or not self._loaded_model_name:
+                return False
+            model_name = self._loaded_model_name
+            self._model_loaded = False
+            self._loaded_model_name = ""
+        self._schedule_unload_model(model_name)
         return True
 
     def shutdown(self) -> None:
@@ -542,6 +554,7 @@ class OllamaClassifier:
 
             with self._lock:
                 self._last_call_ts = time.monotonic()
+                unload_epoch_before = self._unload_epoch
 
             t_call = time.monotonic()
             resp = self._http_json("/api/generate", payload, timeout=self._config.ollama_timeout_sec)
@@ -565,9 +578,17 @@ class OllamaClassifier:
                     model=model,
                 )
 
+            need_delayed_unload = False
             with self._lock:
-                self._model_loaded = True
-                self._loaded_model_name = model
+                if self._unload_epoch == unload_epoch_before:
+                    self._model_loaded = True
+                    self._loaded_model_name = model
+                else:
+                    self._model_loaded = False
+                    self._loaded_model_name = ""
+                    need_delayed_unload = True
+            if need_delayed_unload:
+                self._schedule_unload_model(model)
 
             raw_response = str(resp.get("response", ""))
             cat, conf, reason, seen = parse_classification_details(raw_response)
@@ -652,6 +673,9 @@ class OllamaClassifier:
                 resp = self._http_json("/api/generate", payload, timeout=bounded_timeout)
             return resp
 
+        with self._lock:
+            unload_epoch_before = self._unload_epoch
+
         try:
             fut = self._executor.submit(_do_call)
             resp = fut.result(timeout=bounded_timeout + 1.0)
@@ -661,9 +685,17 @@ class OllamaClassifier:
         if not isinstance(resp, dict):
             return None
 
+        need_delayed_unload = False
         with self._lock:
-            self._model_loaded = True
-            self._loaded_model_name = model
+            if self._unload_epoch == unload_epoch_before:
+                self._model_loaded = True
+                self._loaded_model_name = model
+            else:
+                self._model_loaded = False
+                self._loaded_model_name = ""
+                need_delayed_unload = True
+        if need_delayed_unload:
+            self._schedule_unload_model(model)
 
         raw_text = str(resp.get("response", "") or "").strip()
         if not raw_text:
@@ -677,7 +709,7 @@ class OllamaClassifier:
                 return None
             candidate = candidate[first:last + 1]
         try:
-            parsed = json.loads(candidate)
+            parsed = json.loads(candidate, parse_constant=_reject_non_finite)
             return parsed if isinstance(parsed, dict) else None
         except Exception:
             return None

@@ -1143,12 +1143,18 @@
       const url = isPausing
         ? "http://127.0.0.1:8789/api/proctor/stop"
         : "http://127.0.0.1:8789/api/proctor/start";
+      const isResume = !isPausing && Number(timerObj && timerObj.accumulatedMs) >= 1000;
+      const sessionId = !isPausing && timerObj && Number.isFinite(Number(timerObj.runStartedAt)) && Number(timerObj.runStartedAt) > 0
+        ? `run-${Math.floor(Number(timerObj.runStartedAt))}`
+        : "";
       const body = isPausing
         ? {}
         : {
             subject: String((timerObj && timerObj.subject) || "").slice(0, 80),
             chapter: String((timerObj && timerObj.chapter) || "").slice(0, 120),
             notebookMode,
+            resume: isResume,
+            sessionId,
           };
       try {
         fetch(url, {

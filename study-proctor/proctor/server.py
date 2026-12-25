@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -23,7 +24,23 @@ ALLOWED_ORIGINS = frozenset({
     "http://localhost:8088",
 })
 SAFE_HOST_RE = re.compile(r"^(127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$", re.IGNORECASE)
-MAX_BODY_BYTES = 16 * 1024  # 16 KB
+MAX_BODY_BYTES = 32 * 1024  # 32 KB (fits schema-max /api/proctor/start payload cleanly)
+
+
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant rejected: {token}")
+
+
+def _safe_clamped_float(val: Any, fallback: float = 0.0, hi: float = 57600.0) -> float:
+    if val is None or isinstance(val, bool):
+        return fallback
+    try:
+        n = float(val)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(n):
+        return fallback
+    return max(0.0, min(hi, n))
 
 
 def get_memory_mb() -> float:
@@ -149,7 +166,7 @@ def make_handler(engine: ProctorEngine, timeline: Any = None, activity_log: Acti
             if not raw:
                 return {}, ""
             try:
-                parsed = json.loads(raw.decode("utf-8"))
+                parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite)
             except Exception:
                 return None, "Malformed JSON"
             if not isinstance(parsed, dict):
@@ -219,6 +236,7 @@ def make_handler(engine: ProctorEngine, timeline: Any = None, activity_log: Acti
                 seq, entries = log_buf.get_since(since_seq)
                 self._send_json(HTTPStatus.OK, {
                     "ok": True,
+                    "bootId": log_buf.boot_id,
                     "seq": seq,
                     "entries": entries,
                 }, origin)
@@ -245,6 +263,9 @@ def make_handler(engine: ProctorEngine, timeline: Any = None, activity_log: Acti
                 chapter = str(body.get("chapter", ""))[:120]
                 nb = body.get("notebookMode")
                 nb_val = bool(nb) if isinstance(nb, bool) else None
+                raw_resume = body.get("resume")
+                resume_val: bool | None = raw_resume if isinstance(raw_resume, bool) else None
+                session_id = str(body.get("sessionId", "") or "").strip()[:64]
                 if timeline is not None and hasattr(timeline, "set_session_context"):
                     try:
                         timeline.set_session_context(
@@ -253,7 +274,13 @@ def make_handler(engine: ProctorEngine, timeline: Any = None, activity_log: Acti
                         )
                     except Exception:
                         pass
-                status = engine.start(subject=subject, chapter=chapter, notebook_mode=nb_val)
+                status = engine.start(
+                    subject=subject,
+                    chapter=chapter,
+                    notebook_mode=nb_val,
+                    resume=resume_val,
+                    session_id=session_id,
+                )
                 status["memoryMb"] = get_memory_mb()
                 self._send_json(HTTPStatus.OK, status, origin)
                 return
@@ -262,26 +289,21 @@ def make_handler(engine: ProctorEngine, timeline: Any = None, activity_log: Acti
                 t0 = time.monotonic()
                 logged_subject = str(body.get("loggedSubject", ""))[:64]
                 chapter = str(body.get("chapter", ""))[:120]
-                try:
-                    elapsed_sec = max(0.0, min(57600.0, float(body.get("elapsedSec", 0) or 0)))
-                except (TypeError, ValueError):
-                    elapsed_sec = 0.0
-                try:
-                    subtract_sec = max(0.0, min(57600.0, float(body.get("subtractSec", 0) or 0)))
-                except (TypeError, ValueError):
-                    subtract_sec = 0.0
-                try:
-                    distractions = max(0, min(999, int(body.get("distractions", 0) or 0)))
-                except (TypeError, ValueError):
-                    distractions = 0
+                elapsed_sec = _safe_clamped_float(body.get("elapsedSec", 0), fallback=0.0, hi=57600.0)
+                subtract_sec = _safe_clamped_float(body.get("subtractSec", 0), fallback=0.0, hi=57600.0)
+                distractions_raw = _safe_clamped_float(body.get("distractions", 0), fallback=0.0, hi=999.0)
+                distractions = int(round(distractions_raw))
                 stop_engine = body.get("stopEngine", True) is not False
                 unload_after = body.get("unloadModel", True) is not False
 
                 engine.begin_report()
+                snapshot_gen = engine.session_generation()
+                timeline_reset_done = False
                 try:
                     # 1. Freeze engine state WITHOUT unloading VRAM yet!
                     if stop_engine:
                         engine.stop(unload_model=False, reason="finalize_report")
+                    snapshot_gen = engine.session_generation()
                     # 2. Snapshot frozen timeline & trim Strike-3 subtractSec from tail
                     if timeline is not None and hasattr(timeline, "snapshot_for_report"):
                         snapshot = timeline.snapshot_for_report(
@@ -292,6 +314,18 @@ def make_handler(engine: ProctorEngine, timeline: Any = None, activity_log: Acti
                             notebook_mode=engine.get_status(0).get("notebookMode"),
                             distractions=distractions,
                         )
+                        # Reset timeline immediately BEFORE slow LLM call if no new session started
+                        if (
+                            stop_engine
+                            and engine.session_generation() == snapshot_gen
+                            and engine.get_status(0).get("state") != "monitoring"
+                            and hasattr(timeline, "reset")
+                        ):
+                            try:
+                                timeline.reset()
+                                timeline_reset_done = True
+                            except Exception:
+                                pass
                     else:
                         snapshot = {
                             "loggedSubject": logged_subject,
@@ -312,25 +346,30 @@ def make_handler(engine: ProctorEngine, timeline: Any = None, activity_log: Acti
                         report = build_deterministic_report(snapshot)
                         used_fallback = True
                 finally:
-                    # 4. Strictly AFTER synthesis finishes -> unload VRAM, release webcam, reset timeline, release idle-exit guard!
-                    if unload_after:
-                        clf = getattr(engine, "_classifier", None)
-                        if clf is not None and hasattr(clf, "unload_model"):
+                    # 4. ONLY unload VRAM, release webcam, or reset timeline if NO new session started!
+                    still_same_idle = (
+                        engine.session_generation() == snapshot_gen
+                        and engine.get_status(0).get("state") != "monitoring"
+                    )
+                    if still_same_idle:
+                        if unload_after:
+                            clf = getattr(engine, "_classifier", None)
+                            if clf is not None and hasattr(clf, "unload_model"):
+                                try:
+                                    clf.unload_model()
+                                except Exception:
+                                    pass
+                        pres = getattr(engine, "_presence", None)
+                        if stop_engine and pres is not None and hasattr(pres, "release"):
                             try:
-                                clf.unload_model()
+                                pres.release()
                             except Exception:
                                 pass
-                    pres = getattr(engine, "_presence", None)
-                    if stop_engine and pres is not None and hasattr(pres, "release"):
-                        try:
-                            pres.release()
-                        except Exception:
-                            pass
-                    if stop_engine and timeline is not None and hasattr(timeline, "reset"):
-                        try:
-                            timeline.reset()
-                        except Exception:
-                            pass
+                        if stop_engine and not timeline_reset_done and timeline is not None and hasattr(timeline, "reset"):
+                            try:
+                                timeline.reset()
+                            except Exception:
+                                pass
                     engine.end_report()
 
                 elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))

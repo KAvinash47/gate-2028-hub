@@ -47,7 +47,8 @@ def parse_protocol_options(raw_url: str) -> tuple[str | None, bool]:
     silent = False
     if "?" in candidate:
         qs = urllib.parse.parse_qs(candidate.split("?", 1)[1])
-        val = (qs.get("silent") or [""])[0].strip().lower()
+        qs_low = {k.lower(): v for k, v in qs.items()}
+        val = (qs_low.get("silent") or [""])[0].strip().lower()
         silent = val in ("1", "true", "yes")
     return (action, silent)
 

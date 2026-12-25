@@ -210,9 +210,31 @@
   const MAX_FULL_REPORTS = 60;
   const MAX_REPORT_BYTES = 4096;
   const COMPACT_TRACKER_BYTES = 170000;
+  const HARD_TRACKER_BYTES = 195000;
   const MAX_PHASE_SEC = 57600;
   const PROCTOR_FINALIZE_TIMEOUT_MS = 15000;
   const CONCEPT_VALID_RE = /^[a-z0-9][a-z0-9 _/-]{0,39}$/;
+
+  function utf8ByteLength(str) {
+    let bytes = 0;
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i);
+      if (code < 0x80) bytes += 1;
+      else if (code < 0x800) bytes += 2;
+      else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i += 1;
+        } else {
+          bytes += 3;
+        }
+      } else {
+        bytes += 3;
+      }
+    }
+    return bytes;
+  }
 
   const SUBJECT_KEYWORDS = {
     "Computer Networks": ["subnet", "cidr", "ipv4", "ipv6", "tcp", "udp", "osi", "arp", "bgp", "ospf", "routing", "ethernet", "csma", "vlan", "nat", "dhcp", "dns", "http", "sliding window", "stop and wait", "go back n", "selective repeat", "crc", "hamming", "network"],
@@ -315,7 +337,7 @@
     if (hasForbiddenKeyDeep(raw)) return undefined;
 
     const source = VALID_REPORT_SOURCES.has(raw.source) ? raw.source : "rules";
-    const isCompact = Boolean(raw.compact);
+    const isCompact = raw.compact === true;
     const rawTotals = raw.phaseTotalsSec && typeof raw.phaseTotalsSec === "object" && !Array.isArray(raw.phaseTotalsSec)
       ? raw.phaseTotalsSec
       : {};
@@ -326,10 +348,27 @@
       phaseTotalsSec[p] = v;
       sumTotals += v;
     }
+    let activeSec = (raw.activeSec !== undefined && raw.activeSec !== null)
+      ? clampPhaseSec(raw.activeSec)
+      : clampPhaseSec(sumTotals);
+    if (activeSec > 0 && sumTotals > activeSec) {
+      const scale = activeSec / sumTotals;
+      for (const p of VALID_STUDY_PHASES) {
+        phaseTotalsSec[p] = Math.floor(phaseTotalsSec[p] * scale);
+      }
+    } else if (activeSec === 0 && sumTotals > 0) {
+      activeSec = clampPhaseSec(sumTotals);
+      if (sumTotals > activeSec) {
+        const scale = activeSec / sumTotals;
+        for (const p of VALID_STUDY_PHASES) {
+          phaseTotalsSec[p] = Math.floor(phaseTotalsSec[p] * scale);
+        }
+      }
+    }
     const report = {
       v: 1,
       source,
-      activeSec: raw.activeSec !== undefined ? clampPhaseSec(raw.activeSec) : clampPhaseSec(sumTotals),
+      activeSec,
       pausedSec: clampPhaseSec(raw.pausedSec),
       phaseTotalsSec,
       topics: [],
@@ -405,10 +444,10 @@
     const splitNote = sanitizeReportPlainText(raw.splitNote || "", 32);
     if (splitNote) report.splitNote = splitNote;
 
-    const encodedLen = JSON.stringify(report).length;
+    const encodedLen = utf8ByteLength(JSON.stringify(report));
     if (encodedLen > MAX_REPORT_BYTES) {
       const comp = compactSessionReport(report);
-      return JSON.stringify(comp).length <= MAX_REPORT_BYTES ? comp : undefined;
+      return utf8ByteLength(JSON.stringify(comp)) <= MAX_REPORT_BYTES ? comp : undefined;
     }
     return report;
   }
@@ -416,36 +455,85 @@
   function compactOldSessionReports(targetState) {
     if (!targetState || !targetState.logs || typeof targetState.logs !== "object") return false;
     const refs = [];
+    let fullCount = 0;
     for (const key of Object.keys(targetState.logs)) {
       if (!hasSafeKey(key) || !SAFE_DATE_RE.test(key)) continue;
       const entry = targetState.logs[key];
       if (!entry || !Array.isArray(entry.sessions)) continue;
       for (const s of entry.sessions) {
-        if (s && s.report && typeof s.report === "object" && !s.report.compact) {
+        if (s && s.report && typeof s.report === "object") {
+          if (!s.report.compact) fullCount += 1;
           refs.push({ key, ts: Number(s.ts) || 0, session: s });
         }
       }
     }
     if (refs.length === 0) return false;
+    let estBytes = utf8ByteLength(JSON.stringify(targetState));
+    if (fullCount <= MAX_FULL_REPORTS && estBytes <= COMPACT_TRACKER_BYTES) return false;
+
     refs.sort((a, b) => (b.ts - a.ts) || b.key.localeCompare(a.key));
     let changed = false;
-    if (refs.length > MAX_FULL_REPORTS) {
-      for (let i = MAX_FULL_REPORTS; i < refs.length; i++) {
-        refs[i].session.report = compactSessionReport(refs[i].session.report);
+    const sizes = new Float64Array(refs.length);
+    const sizeOf = (i, rep) => {
+      let sz = sizes[i];
+      if (sz === 0) {
+        sz = utf8ByteLength(JSON.stringify(rep));
+        sizes[i] = sz;
+      }
+      return sz;
+    };
+
+    // Tier 1: Oldest -> newest down to MAX_FULL_REPORTS (prune directly if far above HARD_TRACKER_BYTES)
+    for (let i = refs.length - 1; i >= MAX_FULL_REPORTS; i--) {
+      const rep = refs[i].session.report;
+      if (rep && !rep.compact) {
+        const oldBytes = sizeOf(i, rep);
+        if (estBytes > HARD_TRACKER_BYTES + 16384) {
+          delete refs[i].session.report;
+          estBytes -= (oldBytes + 10);
+          sizes[i] = -1;
+          changed = true;
+          continue;
+        }
+        const comp = compactSessionReport(rep);
+        const newBytes = utf8ByteLength(JSON.stringify(comp));
+        refs[i].session.report = comp;
+        estBytes -= (oldBytes - newBytes);
+        sizes[i] = newBytes;
         changed = true;
       }
     }
-    // Secondary byte guard: stay comfortably below Render/Neon 256 KB limit
+
+    // Tier 2: Compact remaining full reports from oldest -> newest while > COMPACT_TRACKER_BYTES
     let idx = Math.min(refs.length, MAX_FULL_REPORTS) - 1;
-    let totalLen = JSON.stringify(targetState).length;
-    while (totalLen > COMPACT_TRACKER_BYTES && idx >= 0) {
-      if (!refs[idx].session.report.compact) {
-        refs[idx].session.report = compactSessionReport(refs[idx].session.report);
+    while (estBytes > COMPACT_TRACKER_BYTES && idx >= 0) {
+      const rep = refs[idx].session.report;
+      if (rep && !rep.compact) {
+        const oldBytes = sizeOf(idx, rep);
+        const comp = compactSessionReport(rep);
+        const newBytes = utf8ByteLength(JSON.stringify(comp));
+        refs[idx].session.report = comp;
+        estBytes -= (oldBytes - newBytes);
+        sizes[idx] = newBytes;
         changed = true;
-        totalLen = JSON.stringify(targetState).length;
       }
-      idx--;
+      idx -= 1;
     }
+
+    // Tier 3: Prune oldest report blobs (keeping raw hours/subject/chapter intact) when > HARD_TRACKER_BYTES
+    let pruneIdx = refs.length - 1;
+    while (estBytes > HARD_TRACKER_BYTES && pruneIdx >= 0) {
+      const rep = refs[pruneIdx].session.report;
+      if (rep) {
+        const repBytes = sizeOf(pruneIdx, rep);
+        delete refs[pruneIdx].session.report;
+        estBytes -= (repBytes + 10); // ,"report":
+        sizes[pruneIdx] = -1;
+        changed = true;
+      }
+      pruneIdx -= 1;
+    }
+
     return changed;
   }
 
@@ -625,6 +713,7 @@
   let proctorSeq = 0;
   let proctorPollTimer = null;
   let proctorLogSeq = 0;
+  let proctorLogBootId = "";
   let proctorLogTimer = null;
   let proctorLogEntries = [];
   let proctorPausedForAbsence = false;
@@ -3800,9 +3889,29 @@
       return;
     }
     if (data && data.ok && Array.isArray(data.entries)) {
+      const serverBootId = typeof data.bootId === "string" ? data.bootId.slice(0, 32) : "";
+      if (serverBootId && proctorLogBootId && serverBootId !== proctorLogBootId) {
+        // Daemon restarted with a fresh bootId -> reset seq & insert clear separator
+        proctorLogBootId = serverBootId;
+        proctorLogSeq = 0;
+        const nowStr = new Date().toTimeString().slice(0, 8);
+        proctorLogEntries.push({
+          seq: 0,
+          ts: nowStr,
+          level: "warn",
+          tag: "SYS",
+          message: "── Proctor restarted ──",
+        });
+        renderProctorLog();
+        scheduleProctorLogPoll(150);
+        return;
+      }
+      if (serverBootId && !proctorLogBootId) {
+        proctorLogBootId = serverBootId;
+      }
       const serverSeq = Number(data.seq);
       if (Number.isFinite(serverSeq) && serverSeq < proctorLogSeq) {
-        // Daemon restarted -> seq reset cleanly
+        // Fallback daemon restart detection when bootId is unavailable
         proctorLogSeq = 0;
         scheduleProctorLogPoll(150);
         return;
@@ -4205,14 +4314,22 @@
 
   async function proctorSyncStart(allowAutoLaunch = false) {
     if (!proctorEnabled || !state.timer.running || isBreakActive()) return;
-    proctorDetectedSubject = null;
-    proctorDismissedSubjects = new Set();
-    lastTimelineSummary = null;
-    renderProctorSubjectChip();
+    const isResume = Number(state.timer.accumulatedMs) >= 1000;
+    const sessionId = Number.isFinite(Number(state.timer.runStartedAt)) && Number(state.timer.runStartedAt) > 0
+      ? `run-${Math.floor(Number(state.timer.runStartedAt))}`
+      : "";
+    if (!isResume) {
+      proctorDetectedSubject = null;
+      proctorDismissedSubjects = new Set();
+      lastTimelineSummary = null;
+      renderProctorSubjectChip();
+    }
     const data = await proctorFetchJson("/api/proctor/start", "POST", {
       subject: String(state.timer.subject || els.timerSubject?.value || "").slice(0, 80),
       chapter: String(state.timer.chapter || els.timerChapter?.value || "").slice(0, 120),
       notebookMode: Boolean(proctorNotebookMode),
+      resume: isResume,
+      sessionId,
       recentTopics: buildProctorRecentTopics(),
       subjectCatalog: buildProctorSubjectCatalog(),
     });
@@ -4430,6 +4547,8 @@
       } catch { /* ignore */ }
       if (proctorEnabled) {
         proctorSeq = 0;
+        proctorLogSeq = 0;
+        proctorLogBootId = "";
         proctorOnline = false;
         proctorLaunching = false;
         proctorLnaHint = "";

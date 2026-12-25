@@ -125,6 +125,7 @@ class ProctorEngine:
         self._hooks: dict[str, list[EventHook]] = {}
         self._status_extenders: list[Callable[[dict[str, Any]], None]] = []
         self._report_inflight = 0
+        self._session_gen = 0
 
     # ---- Plugin hook registry (extensible for posture, analytics, OCR, MCP export) ----
 
@@ -149,6 +150,10 @@ class ProctorEngine:
         with self._lock:
             self._report_inflight = max(0, self._report_inflight - 1)
             self._last_activity_ts = self._now()
+
+    def session_generation(self) -> int:
+        with self._lock:
+            return self._session_gen
 
     def _emit_event_locked(self, event_type: str, payload: dict[str, Any]) -> list[tuple[EventHook, dict[str, Any]]]:
         self._seq += 1
@@ -209,11 +214,19 @@ class ProctorEngine:
 
     # ---- Control API ----
 
-    def start(self, subject: str = "", chapter: str = "", notebook_mode: bool | None = None) -> dict[str, Any]:
+    def start(
+        self,
+        subject: str = "",
+        chapter: str = "",
+        notebook_mode: bool | None = None,
+        resume: bool | None = None,
+        session_id: str = "",
+    ) -> dict[str, Any]:
         now = self._now()
         hooks_to_run: list[tuple[EventHook, dict[str, Any]]] = []
         with self._lock:
             prev_state = self._state
+            self._session_gen += 1
             self._state = "monitoring"
             self._ever_started = True
             self._idle_since_ts = None
@@ -249,6 +262,8 @@ class ProctorEngine:
                 "subject": self._subject,
                 "chapter": self._chapter,
                 "notebookMode": nb,
+                "resume": resume,
+                "sessionId": str(session_id or "").strip()[:64],
             }))
             if prev_state != "monitoring":
                 hooks_to_run.extend(self._emit_internal_hook_locked("state_change", {
