@@ -1,6 +1,7 @@
-"""Thread-safe RAM-only ring-buffer activity logger with ANSI console output.
+"""Thread-safe ring-buffer activity logger with ANSI console output.
 
-Strictly zero disk writes and zero image/base64/token leakage.
+Strictly zero image/base64/token leakage. Optional text-only snapshots are
+persisted exclusively via DraftStore inside gitignored study-proctor/runtime/.
 """
 
 from __future__ import annotations
@@ -181,7 +182,17 @@ class ActivityLog:
         self._lock = threading.Lock()
         self.boot_id = uuid.uuid4().hex[:12]
         self._seq = 0
+        self._session_id = ""
         self._entries: collections.deque[dict[str, Any]] = collections.deque(maxlen=self._max_entries)
+
+    def set_session_id(self, session_id: str) -> None:
+        clean = str(session_id or "").strip()[:64]
+        with self._lock:
+            self._session_id = clean
+
+    def get_session_id(self) -> str:
+        with self._lock:
+            return self._session_id
 
     def emit(self, tag: str, message: str, level: str = "info") -> dict[str, Any]:
         norm_tag = str(tag or "SYS").strip().upper()
@@ -242,6 +253,95 @@ class ActivityLog:
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+
+    def clear_all(self) -> int:
+        """Clear all buffered entries while preserving monotonic seq IDs."""
+        with self._lock:
+            self._entries.clear()
+            return self._seq
+
+    def snapshot_entries(
+        self,
+        max_entries: int = MAX_LOG_ENTRIES,
+        session_id: str | None = None,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        cap = max(1, min(MAX_LOG_ENTRIES, int(max_entries)))
+        with self._lock:
+            items = [dict(e) for e in list(self._entries)[-cap:]]
+            sid = self._session_id if session_id is None else str(session_id or "").strip()[:64]
+            max_seq = self._seq
+            boot_id = self.boot_id
+        return {
+            "v": 1,
+            "sessionId": sid,
+            "bootId": boot_id,
+            "savedAtMs": int(now_ms if now_ms is not None else time.time() * 1000),
+            "maxSeq": max_seq,
+            "entries": items,
+        }
+
+    def rehydrate_from_snapshot(
+        self,
+        snap: dict[str, Any] | None,
+        session_id: str = "",
+    ) -> bool:
+        """Restore matching session's prior log entries into the fresh ring buffer."""
+        if not isinstance(snap, dict):
+            return False
+        raw_entries = snap.get("entries")
+        if not isinstance(raw_entries, list) or not raw_entries:
+            return False
+        target_sid = str(session_id or "").strip()[:64]
+        snap_sid = str(snap.get("sessionId", "") or "").strip()[:64]
+        if target_sid and snap_sid != target_sid:
+            return False
+
+        restored: list[dict[str, Any]] = []
+        for raw in raw_entries[-self._max_entries:]:
+            if not isinstance(raw, dict):
+                continue
+            tag = str(raw.get("tag", "SYS") or "SYS").strip().upper()
+            if tag not in VALID_TAGS:
+                tag = "SYS"
+            level = str(raw.get("level", "info") or "info").strip().lower()
+            if level not in VALID_LEVELS:
+                level = "info"
+            ts_str = str(raw.get("ts", "") or "").strip()[:12] or time.strftime("%H:%M:%S")
+            msg = sanitize_log_message(raw.get("message", ""), MAX_MESSAGE_LEN)
+            restored.append({"ts": ts_str, "level": level, "tag": tag, "message": msg})
+
+        if not restored:
+            return False
+
+        with self._lock:
+            self._entries.clear()
+            for r in restored:
+                self._seq += 1
+                self._entries.append({
+                    "seq": self._seq,
+                    "ts": r["ts"],
+                    "level": r["level"],
+                    "tag": r["tag"],
+                    "message": r["message"],
+                })
+            if target_sid:
+                self._session_id = target_sid
+            elif snap_sid:
+                self._session_id = snap_sid
+            self._seq += 1
+            resume_entry = {
+                "seq": self._seq,
+                "ts": time.strftime("%H:%M:%S"),
+                "level": "ok",
+                "tag": "SYS",
+                "message": "── Resumed session (daemon relaunched) ──",
+            }
+            self._entries.append(resume_entry)
+
+        if self._emit_stdout:
+            self._write_stdout(resume_entry)
+        return True
 
 
 ACTIVITY_LOG = ActivityLog()

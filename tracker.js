@@ -8,6 +8,13 @@
   const SYLLABUS_BACKUP_KEY = "gate_2028_syllabus_v1_bak";
   const PROCTOR_ENABLED_KEY = "gate_2028_proctor_enabled_v1";
   const PROCTOR_NOTEBOOK_KEY = "gate_2028_proctor_notebook_v1";
+  const PROCTOR_DRAFT_KEY = "gate_2028_proctor_draft_v1";
+  const PROCTOR_LAST_LOG_KEY = "gate_2028_proctor_last_log_v1";
+  const PROCTOR_LOG_TOMBSTONE_KEY = "gate_2028_proctor_log_tombstone_v1";
+  const PROCTOR_DRAFT_TTL_MS = 86400000;
+  const PROCTOR_MAX_DRAFT_BYTES = 8192;
+  const PROCTOR_MAX_FALLBACK_BYTES = 6144;
+  const PROCTOR_MAX_LAST_LOG_BYTES = 65536;
   const PROCTOR_BASE_URL = "http://127.0.0.1:8789";
   const PROCTOR_PROTOCOL_URL = "gateproctor://start";
   const PROCTOR_LAUNCH_COOLDOWN_MS = 20000;
@@ -150,6 +157,7 @@
         running: false,
         startedAt: null,
         runStartedAt: null,
+        proctorSessionId: "",
         accumulatedMs: 0,
         segments: [],
         subject: DEFAULT_SUBJECTS[0],
@@ -651,6 +659,7 @@
         running: Boolean(parsed.timer?.running),
         startedAt: Number.isFinite(Number(parsed.timer?.startedAt)) && Number(parsed.timer.startedAt) > 0 ? Number(parsed.timer.startedAt) : null,
         runStartedAt: Number.isFinite(Number(parsed.timer?.runStartedAt)) && Number(parsed.timer.runStartedAt) > 0 ? Number(parsed.timer.runStartedAt) : null,
+        proctorSessionId: typeof parsed.timer?.proctorSessionId === "string" && !FORBIDDEN_KEYS.has(parsed.timer.proctorSessionId) && SAFE_ID_RE.test(parsed.timer.proctorSessionId) ? parsed.timer.proctorSessionId : "",
         accumulatedMs: Number.isFinite(Number(parsed.timer?.accumulatedMs)) ? Math.max(0, Number(parsed.timer.accumulatedMs)) : 0,
         segments: sanitizeTimerSegments(parsed.timer?.segments),
         subject: typeof parsed.timer?.subject === "string" ? parsed.timer.subject.slice(0, 64) : DEFAULT_SUBJECTS[0],
@@ -716,6 +725,9 @@
   let proctorLogBootId = "";
   let proctorLogTimer = null;
   let proctorLogEntries = [];
+  let proctorLogSavedAtMs = 0;
+  let proctorLastDraftSyncActiveSec = -1;
+  let proctorLastDraftSyncState = "";
   let proctorPausedForAbsence = false;
   let proctorLastAllowHint = "";
   let proctorModelLabel = "";
@@ -771,6 +783,7 @@
     proctorMeta: document.getElementById("proctor-meta"),
     proctorLogDrawer: document.getElementById("proctor-log-drawer"),
     proctorLogCount: document.getElementById("proctor-log-count"),
+    proctorLogHint: document.getElementById("proctor-log-hint"),
     proctorLogBody: document.getElementById("proctor-log-body"),
     btnProctorLogClear: document.getElementById("btn-proctor-log-clear"),
     timerRingWrap: document.getElementById("timer-ring-wrap"),
@@ -1354,7 +1367,7 @@
     state.timer.breakUntilMs = Date.now() + cleanMins * 60 * 1000;
     saveState();
     renderTimerUI();
-    proctorSyncStop();
+    proctorSyncStop("pause");
     showToast(`Break started (${cleanMins}m) — your study time is safely paused.`);
   }
 
@@ -1366,8 +1379,9 @@
       state.timer.running = true;
       state.timer.startedAt = Date.now();
       if (!state.timer.runStartedAt) state.timer.runStartedAt = Date.now();
+      ensureProctorSessionId(false);
       acquireWakeLock();
-      proctorSyncStart();
+      proctorSyncStart(true);
     }
     saveState();
     renderTimerUI();
@@ -1388,14 +1402,16 @@
       releaseWakeLock();
       if (!fromProctor) {
         proctorPausedForAbsence = false;
-        proctorSyncStop();
+        proctorSyncStop("pause");
       }
     } else {
+      const isFreshRun = Number(state.timer.accumulatedMs) < 1000;
       state.timer.running = true;
       state.timer.startedAt = Date.now();
-      if (!state.timer.runStartedAt || state.timer.accumulatedMs < 1000) {
+      if (!state.timer.runStartedAt || isFreshRun) {
         state.timer.runStartedAt = state.timer.startedAt;
       }
+      ensureProctorSessionId(isFreshRun);
       state.timer.subject = els.timerSubject.value;
       acquireWakeLock();
       if (!fromProctor) {
@@ -1421,12 +1437,14 @@
           state.timer.running = false;
           state.timer.startedAt = null;
           state.timer.runStartedAt = null;
+          state.timer.proctorSessionId = "";
           state.timer.accumulatedMs = 0;
           state.timer.segments = [];
           state.timer.distractions = 0;
           state.timer.breakUntilMs = null;
           state.timer.breakDurationMs = 0;
           state.timer.longRunSnoozeUntilMs = null;
+          clearProctorDraft();
           pomoCompletedForRun = false;
           breakDoneBannerVisible = false;
           releaseWakeLock();
@@ -1510,9 +1528,11 @@
         chapterTitle: matchedCh ? matchedCh.title : "",
       };
 
+      const capturedProctorSessionId = getCurrentProctorSessionId();
       state.timer.running = false;
       state.timer.startedAt = null;
       state.timer.runStartedAt = null;
+      state.timer.proctorSessionId = "";
       state.timer.accumulatedMs = 0;
       state.timer.segments = [];
       state.timer.distractions = 0;
@@ -1555,35 +1575,49 @@
       }
       // Capture & clear subject chip state after save
       const savedTimelineSnap = lastTimelineSummary ? { ...lastTimelineSummary } : null;
+      const offlineDraftSnap = loadProctorDraft(capturedProctorSessionId);
       const shouldFinalize = proctorEnabled && proctorOnline;
       proctorDetectedSubject = null;
       proctorDismissedSubjects = new Set();
       lastTimelineSummary = null;
+      proctorLastDraftSyncActiveSec = -1;
+      proctorLastDraftSyncState = "";
       renderProctorSubjectChip();
 
+      const savedRefObj = {
+        key: lastPart.key,
+        id: lastPart.session.id,
+        parts: parts.map((p) => ({ key: p.key, id: p.session.id })),
+        timelineSummary: savedTimelineSnap,
+        offlineDraft: offlineDraftSnap,
+      };
+      const reportPayload = {
+        sessionId: lastPart.session.id,
+        proctorSessionId: capturedProctorSessionId,
+        loggedSubject: baseSession.subject,
+        chapter: baseSession.chapter,
+        chapterId: baseSession.chapterId,
+        elapsedSec: Math.round(rawMs / 1000),
+        subtractSec: Math.round(subtractMs / 1000),
+        distractions: baseSession.distractions || 0,
+        stopEngine: true,
+        unloadModel: true,
+      };
+
       if (shouldFinalize) {
-        proctorFinalizeAndStop(
-          {
-            key: lastPart.key,
-            id: lastPart.session.id,
-            parts: parts.map((p) => ({ key: p.key, id: p.session.id })),
-            timelineSummary: savedTimelineSnap,
-          },
-          {
-            sessionId: lastPart.session.id,
-            loggedSubject: baseSession.subject,
-            chapter: baseSession.chapter,
-            chapterId: baseSession.chapterId,
-            elapsedSec: Math.round(rawMs / 1000),
-            subtractSec: Math.round(subtractMs / 1000),
-            distractions: baseSession.distractions || 0,
-            stopEngine: true,
-            unloadModel: true,
-          }
-        );
-      } else if (!opts.fromProctor) {
-        proctorPausedForAbsence = false;
-        proctorSyncStop();
+        proctorFinalizeAndStop(savedRefObj, reportPayload);
+      } else {
+        // 0ms deterministic offline Report Card when daemon exited during pause (keeps last_log!)
+        const offlineReport = buildReportFromDraft(offlineDraftSnap, reportPayload, savedTimelineSnap);
+        if (offlineReport) {
+          patchReportOntoSavedParts(savedRefObj, offlineReport);
+        }
+        clearProctorDraft();
+        if (!opts.fromProctor) {
+          proctorPausedForAbsence = false;
+          if (proctorOnline) proctorSyncStop("final");
+        }
+        updateProctorLogHint();
       }
       return true;
     } finally {
@@ -2111,6 +2145,7 @@
       state.timer.running = true;
       state.timer.startedAt = Date.now();
       state.timer.runStartedAt = state.timer.startedAt;
+      ensureProctorSessionId(Number(state.timer.accumulatedMs) < 1000);
       acquireWakeLock();
       els.timerSubject.scrollIntoView({ behavior: "smooth", block: "center" });
     }
@@ -3245,6 +3280,7 @@
     state.timer.running = false;
     state.timer.startedAt = null;
     state.timer.runStartedAt = null;
+    state.timer.proctorSessionId = "";
     state.timer.accumulatedMs = 0;
     state.timer.segments = [];
     state.timer.distractions = 0;
@@ -3258,8 +3294,11 @@
     proctorDetectedSubject = null;
     proctorDismissedSubjects = new Set();
     lastTimelineSummary = null;
+    proctorLastDraftSyncActiveSec = -1;
+    proctorLastDraftSyncState = "";
+    clearProctorDraft();
     renderProctorSubjectChip();
-    proctorSyncStop();
+    proctorSyncStop("discard");
     saveState();
     renderTimerUI();
     showToast("Timer reset.");
@@ -3820,12 +3859,595 @@
 
   const VALID_LOG_LEVELS = new Set(["info", "warn", "ok", "ai", "cam"]);
   const VALID_LOG_TAGS = new Set(["SYS", "WIN", "SHOT", "LLM", "CAM", "STRIKE", "ALLOW", "PHASE", "REPORT", "VRAM"]);
+  const PROCTOR_DATA_URI_RE = /data:image\//i;
+  const PROCTOR_DRAFT_STATES = new Set(["idle", "monitoring", "paused", "paused_absent", "paused_strikes"]);
+
+  function getCurrentProctorSessionId() {
+    const existing = state.timer && typeof state.timer.proctorSessionId === "string"
+      ? state.timer.proctorSessionId.trim()
+      : "";
+    if (existing && SAFE_ID_RE.test(existing) && !FORBIDDEN_KEYS.has(existing)) {
+      return existing;
+    }
+    const rs = Number(state.timer && state.timer.runStartedAt);
+    if (Number.isFinite(rs) && rs > 0) {
+      return `run-${Math.floor(rs)}`;
+    }
+    return "";
+  }
+
+  function ensureProctorSessionId(forceNew = false) {
+    if (!state.timer) return "";
+    if (!forceNew) {
+      const existing = state.timer.proctorSessionId;
+      if (typeof existing === "string" && SAFE_ID_RE.test(existing) && !FORBIDDEN_KEYS.has(existing)) {
+        return existing;
+      }
+    }
+    const anchor = Number.isFinite(Number(state.timer.runStartedAt)) && Number(state.timer.runStartedAt) > 0
+      ? Math.floor(Number(state.timer.runStartedAt))
+      : Date.now();
+    const sid = `run-${anchor}`;
+    state.timer.proctorSessionId = sid;
+    return sid;
+  }
+
+  function hasDataUriDeep(obj, depth = 0) {
+    if (depth > 10 || obj === null || obj === undefined) return false;
+    if (typeof obj === "string") return PROCTOR_DATA_URI_RE.test(obj);
+    if (typeof obj !== "object") return false;
+    if (Array.isArray(obj)) {
+      for (const item of obj) {
+        if (hasDataUriDeep(item, depth + 1)) return true;
+      }
+      return false;
+    }
+    for (const v of Object.values(obj)) {
+      if (hasDataUriDeep(v, depth + 1)) return true;
+    }
+    return false;
+  }
+
+  function utf8ByteLength(str) {
+    try {
+      return new TextEncoder().encode(str).length;
+    } catch {
+      return str.length;
+    }
+  }
+
+  function scrubProctorText(raw, maxLen) {
+    if (typeof raw !== "string") return "";
+    if (PROCTOR_DATA_URI_RE.test(raw)) return "";
+    return sanitizeReportPlainText(raw, maxLen);
+  }
+
+  function sanitizeProctorDraft(raw, expectedSessionId = "") {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    if (hasForbiddenKeyDeep(raw) || hasDataUriDeep(raw)) return null;
+    const sid = typeof raw.sessionId === "string" ? raw.sessionId.trim() : "";
+    if (!sid || !SAFE_ID_RE.test(sid) || FORBIDDEN_KEYS.has(sid)) return null;
+    if (expectedSessionId && sid !== expectedSessionId) return null;
+    const savedAtMs = Number(raw.savedAtMs);
+    if (!Number.isFinite(savedAtMs) || savedAtMs <= 0 || (Date.now() - savedAtMs) > PROCTOR_DRAFT_TTL_MS) {
+      return null;
+    }
+    const phaseTotalsSec = {};
+    const rawTotals = raw.phaseTotalsSec && typeof raw.phaseTotalsSec === "object" && !Array.isArray(raw.phaseTotalsSec)
+      ? raw.phaseTotalsSec
+      : {};
+    for (const p of VALID_STUDY_PHASES) {
+      phaseTotalsSec[p] = clampPhaseSec(rawTotals[p]);
+    }
+    const timeline = [];
+    if (Array.isArray(raw.timeline)) {
+      for (const blk of raw.timeline.slice(0, 12)) {
+        if (!blk || typeof blk !== "object" || Array.isArray(blk)) continue;
+        const p = VALID_STUDY_PHASE_SET.has(blk.p) ? blk.p : "other";
+        const s = clampPhaseSec(blk.s);
+        if (s <= 0) continue;
+        const item = { p, s };
+        const t = scrubProctorText(blk.t, 40);
+        if (t) item.t = t;
+        timeline.push(item);
+      }
+    }
+    const observedTopics = [];
+    const seenTopics = new Set();
+    if (Array.isArray(raw.observedTopics)) {
+      for (const t of raw.observedTopics.slice(0, 32)) {
+        const ct = scrubProctorText(t, 40);
+        if (ct && !seenTopics.has(ct.toLowerCase())) {
+          seenTopics.add(ct.toLowerCase());
+          observedTopics.push(ct);
+          if (observedTopics.length >= 16) break;
+        }
+      }
+    }
+    const observedTitles = [];
+    if (Array.isArray(raw.observedTitles)) {
+      for (const t of raw.observedTitles.slice(0, 14)) {
+        const ct = scrubProctorText(t, 100);
+        if (ct) observedTitles.push(ct);
+      }
+    }
+    const sanitizeNumMap = (src, maxVal) => {
+      const out = {};
+      if (!src || typeof src !== "object" || Array.isArray(src)) return out;
+      for (const [k, v] of Object.entries(src).slice(0, 20)) {
+        const ck = scrubProctorText(k, 64);
+        const n = Number(v);
+        if (ck && Number.isFinite(n) && n > 0 && n <= maxVal) out[ck] = Math.round(n * 100) / 100;
+      }
+      return out;
+    };
+    const subjectLastReason = {};
+    if (raw.subjectLastReason && typeof raw.subjectLastReason === "object" && !Array.isArray(raw.subjectLastReason)) {
+      for (const [k, v] of Object.entries(raw.subjectLastReason).slice(0, 20)) {
+        const ck = scrubProctorText(k, 64);
+        const cv = scrubProctorText(v, 80);
+        if (ck && cv) subjectLastReason[ck] = cv;
+      }
+    }
+    let detectedSubject = null;
+    if (raw.detectedSubject && typeof raw.detectedSubject === "object" && !Array.isArray(raw.detectedSubject)) {
+      const dsName = scrubProctorText(raw.detectedSubject.subject, 64);
+      const conf = Number(raw.detectedSubject.confidence);
+      if (dsName) {
+        detectedSubject = {
+          subject: dsName,
+          confidence: Number.isFinite(conf) ? Math.max(0, Math.min(1, Math.round(conf * 100) / 100)) : 0,
+          switched: Boolean(raw.detectedSubject.switched),
+          reason: scrubProctorText(raw.detectedSubject.reason || "", 120),
+        };
+      }
+    }
+    const rawState = typeof raw.state === "string" ? raw.state.trim().toLowerCase() : "paused";
+    const draft = {
+      v: 1,
+      sessionId: sid,
+      savedAtMs: Math.round(savedAtMs),
+      state: PROCTOR_DRAFT_STATES.has(rawState) ? rawState : "paused",
+      loggedSubject: scrubProctorText(raw.loggedSubject || "", 64),
+      chapter: scrubProctorText(raw.chapter || "", 120),
+      notebookMode: Boolean(raw.notebookMode),
+      activeSec: clampPhaseSec(raw.activeSec),
+      pausedSec: clampPhaseSec(raw.pausedSec),
+      distractedSec: clampPhaseSec(raw.distractedSec),
+      longestStreakSec: clampPhaseSec(raw.longestStreakSec),
+      driftSustainedSec: clampPhaseSec(raw.driftSustainedSec),
+      revisionFirst: Boolean(raw.revisionFirst),
+      currentPhase: VALID_STUDY_PHASE_SET.has(raw.currentPhase) ? raw.currentPhase : "other",
+      phaseTotalsSec,
+      timeline,
+      observedTopics,
+      observedTitles,
+      subjectScores: sanitizeNumMap(raw.subjectScores, 1000000),
+      subjectRawSec: sanitizeNumMap(raw.subjectRawSec, 57600),
+      subjectLastReason,
+      detectedSubject,
+    };
+    return fitProctorDraftBytes(draft, PROCTOR_MAX_DRAFT_BYTES);
+  }
+
+  function fitProctorDraftBytes(draft, maxBytes) {
+    if (!draft) return null;
+    if (utf8ByteLength(JSON.stringify(draft)) <= maxBytes) return draft;
+    const copy = { ...draft, observedTitles: [] };
+    if (utf8ByteLength(JSON.stringify(copy)) <= maxBytes) return copy;
+    copy.subjectLastReason = {};
+    if (utf8ByteLength(JSON.stringify(copy)) <= maxBytes) return copy;
+    copy.observedTopics = (copy.observedTopics || []).slice(0, 8);
+    if (utf8ByteLength(JSON.stringify(copy)) <= maxBytes) return copy;
+    copy.timeline = (copy.timeline || []).slice(0, 8);
+    if (utf8ByteLength(JSON.stringify(copy)) <= maxBytes) return copy;
+    return null;
+  }
+
+  function saveProctorDraft(rawDraft) {
+    const clean = sanitizeProctorDraft(rawDraft);
+    if (!clean) return false;
+    try {
+      localStorage.setItem(PROCTOR_DRAFT_KEY, JSON.stringify(clean));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function loadProctorDraft(expectedSessionId = "") {
+    try {
+      const raw = localStorage.getItem(PROCTOR_DRAFT_KEY);
+      if (!raw) return null;
+      if (utf8ByteLength(raw) > PROCTOR_MAX_DRAFT_BYTES + 2048) {
+        localStorage.removeItem(PROCTOR_DRAFT_KEY);
+        return null;
+      }
+      const parsed = JSON.parse(raw);
+      const clean = sanitizeProctorDraft(parsed, "");
+      if (!clean) {
+        localStorage.removeItem(PROCTOR_DRAFT_KEY);
+        return null;
+      }
+      if (expectedSessionId && clean.sessionId !== expectedSessionId) return null;
+      return clean;
+    } catch {
+      try { localStorage.removeItem(PROCTOR_DRAFT_KEY); } catch {}
+      return null;
+    }
+  }
+
+  function clearProctorDraft() {
+    try { localStorage.removeItem(PROCTOR_DRAFT_KEY); } catch {}
+  }
+
+  function buildCompactDraftFallback(draft) {
+    if (!draft) return null;
+    return fitProctorDraftBytes({ ...draft, observedTitles: [] }, PROCTOR_MAX_FALLBACK_BYTES);
+  }
+
+  function trimTimelineBlocksFromTail(blocks, subtractSec) {
+    let rem = Math.max(0, Number(subtractSec) || 0);
+    const out = blocks.map((b) => ({ ...b }));
+    while (rem > 0 && out.length > 0) {
+      const last = out[out.length - 1];
+      const s = Number(last.s) || 0;
+      if (s <= rem) {
+        rem -= s;
+        out.pop();
+      } else {
+        last.s = Math.round(s - rem);
+        rem = 0;
+      }
+    }
+    return out.filter((b) => Number(b.s) > 0);
+  }
+
+  function buildReportFromDraft(draft, payload = {}, fallbackSummary = null) {
+    const src = draft || (fallbackSummary && Number(fallbackSummary.activeSec) > 0 ? {
+      activeSec: fallbackSummary.activeSec,
+      pausedSec: fallbackSummary.pausedSec || 0,
+      phaseTotalsSec: fallbackSummary.phaseTotalsSec || {},
+      timeline: [],
+      observedTopics: [],
+      revisionFirst: Boolean(fallbackSummary.revisionFirst),
+      longestStreakSec: 0,
+      driftSustainedSec: 0,
+      detectedSubject: null,
+    } : null);
+    if (!src) return undefined;
+
+    const subtractSec = Math.max(0, Number(payload.subtractSec) || 0);
+    let timeline = Array.isArray(src.timeline) ? src.timeline.map((b) => ({ ...b })) : [];
+    const phaseTotalsSec = {};
+    for (const p of VALID_STUDY_PHASES) {
+      phaseTotalsSec[p] = clampPhaseSec((src.phaseTotalsSec || {})[p]);
+    }
+    let activeSec = 0;
+    if (timeline.length > 0) {
+      if (subtractSec > 0) timeline = trimTimelineBlocksFromTail(timeline, subtractSec);
+      for (const p of VALID_STUDY_PHASES) phaseTotalsSec[p] = 0;
+      for (const b of timeline) {
+        const p = VALID_STUDY_PHASE_SET.has(b.p) ? b.p : "other";
+        phaseTotalsSec[p] += clampPhaseSec(b.s);
+      }
+      activeSec = VALID_STUDY_PHASES.reduce((acc, p) => acc + phaseTotalsSec[p], 0);
+    } else {
+      activeSec = Math.max(0, clampPhaseSec(src.activeSec) - Math.round(subtractSec));
+    }
+    if (activeSec <= 0) return undefined;
+
+    const pausedSec = clampPhaseSec(src.pausedSec);
+    const distractions = Math.max(0, Number(payload.distractions) || 0);
+    const habitTags = [];
+    if (src.revisionFirst) habitTags.push("revision_first");
+    if ((phaseTotalsSec.pyq || 0) >= 300 || (activeSec >= 300 && (phaseTotalsSec.pyq || 0) / activeSec >= 0.25)) {
+      habitTags.push("pyq_applied");
+    }
+    if (((phaseTotalsSec.pyq || 0) + (phaseTotalsSec.practice || 0) + (phaseTotalsSec.revision || 0)) / Math.max(1, activeSec) >= 0.5) {
+      habitTags.push("active_recall");
+    }
+    if (activeSec >= 600 && (phaseTotalsSec.lecture || 0) / activeSec >= 0.65 && (phaseTotalsSec.pyq || 0) < 120) {
+      habitTags.push("lecture_heavy");
+    }
+    if (distractions === 0 && activeSec >= 900) habitTags.push("zero_distraction");
+    if ((Number(src.longestStreakSec) || 0) >= 1800) habitTags.push("deep_block");
+    if ((Number(src.driftSustainedSec) || 0) >= 600) habitTags.push("subject_drift");
+    if (activeSec < 600) habitTags.push("short_session");
+
+    const topics = [];
+    const seenTopics = new Set();
+    const addTopic = (t) => {
+      const ct = scrubProctorText(t, 40);
+      if (ct && !seenTopics.has(ct.toLowerCase()) && topics.length < 8) {
+        seenTopics.add(ct.toLowerCase());
+        topics.push(ct);
+      }
+    };
+    if (payload.chapter) addTopic(payload.chapter);
+    if (Array.isArray(src.observedTopics)) src.observedTopics.forEach(addTopic);
+    timeline.forEach((b) => { if (b && b.t) addTopic(b.t); });
+
+    const parts = [];
+    for (const p of VALID_STUDY_PHASES) {
+      const s = phaseTotalsSec[p];
+      if (s > 0) parts.push(`${PHASE_SHORT_LABELS[p]} ${fmtReportDur(s)}`);
+    }
+    const summary = parts.length > 0
+      ? `Tracked ${fmtReportDur(activeSec)} (saved offline): ${parts.join(", ")}.`
+      : `Tracked ${fmtReportDur(activeSec)} study session (saved offline).`;
+
+    const repObj = {
+      v: 1,
+      source: "local_fallback",
+      activeSec,
+      pausedSec,
+      phaseTotalsSec,
+      timeline: timeline.length > 0 ? timeline.slice(0, 12) : undefined,
+      topics,
+      concepts: [],
+      habitTags: habitTags.slice(0, 6),
+      summary: summary.slice(0, 240),
+    };
+    const loggedLow = String(payload.loggedSubject || "").trim().toLowerCase();
+    if (src.detectedSubject && src.detectedSubject.switched && src.detectedSubject.subject
+      && src.detectedSubject.subject.trim().toLowerCase() !== loggedLow) {
+      repObj.detectedSubject = src.detectedSubject;
+    }
+    return sanitizeSessionReport(repObj);
+  }
+
+  function patchReportOntoSavedParts(savedRef, cleanReport) {
+    if (!cleanReport || !savedRef) return false;
+    const refParts = Array.isArray(savedRef.parts) && savedRef.parts.length > 0
+      ? savedRef.parts
+      : [{ key: savedRef.key, id: savedRef.id }];
+    const multi = refParts.length > 1;
+    let patched = false;
+    for (let i = 0; i < refParts.length; i++) {
+      const p = refParts[i];
+      const dayEntry = state.logs[p.key];
+      const sess = dayEntry && Array.isArray(dayEntry.sessions)
+        ? dayEntry.sessions.find((s) => s && s.id === p.id)
+        : null;
+      if (!sess) continue;
+      if (!multi) {
+        sess.report = cleanReport;
+      } else if (i === refParts.length - 1) {
+        sess.report = sanitizeSessionReport({
+          ...cleanReport,
+          splitNote: `part ${i + 1}/${refParts.length} (full)`,
+        }) || cleanReport;
+      } else {
+        sess.report = compactSessionReport({
+          ...cleanReport,
+          splitNote: `part ${i + 1}/${refParts.length}`,
+        });
+      }
+      patched = true;
+    }
+    if (patched) saveState();
+    if (els.modalDay && els.modalDay.open && els.dayEditDate && refParts.some((p) => p.key === els.dayEditDate.value)) {
+      renderDayModalSessions(els.dayEditDate.value);
+    }
+    return patched;
+  }
+
+  function sanitizeLogSnapshot(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    if (hasForbiddenKeyDeep(raw) || hasDataUriDeep(raw)) return null;
+    const savedAtMs = Number(raw.savedAtMs);
+    if (!Number.isFinite(savedAtMs) || savedAtMs <= 0 || (Date.now() - savedAtMs) > PROCTOR_DRAFT_TTL_MS) {
+      return null;
+    }
+    if (!Array.isArray(raw.entries)) return null;
+    const entries = [];
+    let maxSeq = Number.isFinite(Number(raw.maxSeq)) ? Math.max(0, Math.floor(Number(raw.maxSeq))) : 0;
+    for (const e of raw.entries.slice(-PROCTOR_LOG_MAX_ENTRIES)) {
+      if (!e || typeof e !== "object" || Array.isArray(e)) continue;
+      const seqNum = Number.isFinite(Number(e.seq)) ? Math.max(0, Math.floor(Number(e.seq))) : 0;
+      const msg = String(e.message || "").replace(/data:image\/\S+/gi, "[image redacted]").slice(0, 240);
+      entries.push({
+        seq: seqNum,
+        ts: String(e.ts || "").replace(/[^0-9:]/g, "").slice(0, 12),
+        level: VALID_LOG_LEVELS.has(e.level) ? e.level : "info",
+        tag: VALID_LOG_TAGS.has(e.tag) ? e.tag : "SYS",
+        message: msg,
+      });
+      if (seqNum > maxSeq) maxSeq = seqNum;
+    }
+    const sid = typeof raw.sessionId === "string" && SAFE_ID_RE.test(raw.sessionId) && !FORBIDDEN_KEYS.has(raw.sessionId)
+      ? raw.sessionId
+      : "";
+    const bootId = typeof raw.bootId === "string" ? raw.bootId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) : "";
+    const snap = {
+      v: 1,
+      sessionId: sid,
+      bootId,
+      savedAtMs: Math.round(savedAtMs),
+      maxSeq,
+      entries,
+    };
+    while (snap.entries.length > 0 && utf8ByteLength(JSON.stringify(snap)) > PROCTOR_MAX_LAST_LOG_BYTES) {
+      const drop = Math.max(1, Math.floor(snap.entries.length / 8));
+      snap.entries = snap.entries.slice(drop);
+    }
+    return utf8ByteLength(JSON.stringify(snap)) <= PROCTOR_MAX_LAST_LOG_BYTES ? snap : null;
+  }
+
+  function readProctorLogTombstone() {
+    try {
+      const raw = localStorage.getItem(PROCTOR_LOG_TOMBSTONE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || hasForbiddenKeyDeep(parsed)) return null;
+      return {
+        clearedAtMs: Number(parsed.clearedAtMs) || 0,
+        bootId: typeof parsed.bootId === "string" ? parsed.bootId.slice(0, 32) : "",
+        maxSeq: Number(parsed.maxSeq) || 0,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function isBlockedByLogTombstone(snap) {
+    const tomb = readProctorLogTombstone();
+    if (!tomb || !snap) return false;
+    if (tomb.bootId && snap.bootId && tomb.bootId === snap.bootId) {
+      return (Number(snap.maxSeq) || 0) <= tomb.maxSeq;
+    }
+    return (Number(snap.savedAtMs) || 0) <= tomb.clearedAtMs;
+  }
+
+  function saveProctorLastLog(rawSnap) {
+    const clean = sanitizeLogSnapshot(rawSnap);
+    if (!clean) return null;
+    if (clean.entries.length === 0) return null;
+    // Clear obsolete tombstone when a genuinely newer boot/seq writes logs
+    if (!isBlockedByLogTombstone(clean)) {
+      try { localStorage.removeItem(PROCTOR_LOG_TOMBSTONE_KEY); } catch {}
+    } else {
+      return null;
+    }
+    try {
+      localStorage.setItem(PROCTOR_LAST_LOG_KEY, JSON.stringify(clean));
+      proctorLogSavedAtMs = clean.savedAtMs;
+      return clean;
+    } catch {
+      return null;
+    }
+  }
+
+  function loadProctorLastLog() {
+    try {
+      const raw = localStorage.getItem(PROCTOR_LAST_LOG_KEY);
+      if (!raw) return null;
+      if (utf8ByteLength(raw) > PROCTOR_MAX_LAST_LOG_BYTES + 4096) {
+        localStorage.removeItem(PROCTOR_LAST_LOG_KEY);
+        return null;
+      }
+      const parsed = JSON.parse(raw);
+      const clean = sanitizeLogSnapshot(parsed);
+      if (!clean) {
+        localStorage.removeItem(PROCTOR_LAST_LOG_KEY);
+        return null;
+      }
+      if (isBlockedByLogTombstone(clean)) {
+        return null;
+      }
+      return clean;
+    } catch {
+      try { localStorage.removeItem(PROCTOR_LAST_LOG_KEY); } catch {}
+      return null;
+    }
+  }
+
+  function clearProctorLastLogStorage(writeTombstone = false) {
+    try {
+      localStorage.removeItem(PROCTOR_LAST_LOG_KEY);
+      if (writeTombstone) {
+        localStorage.setItem(PROCTOR_LOG_TOMBSTONE_KEY, JSON.stringify({
+          clearedAtMs: Date.now(),
+          bootId: proctorLogBootId || "",
+          maxSeq: proctorLogSeq || 0,
+        }));
+      } else {
+        localStorage.removeItem(PROCTOR_LOG_TOMBSTONE_KEY);
+      }
+    } catch {}
+    proctorLogSavedAtMs = 0;
+  }
+
+  function updateProctorLogHint() {
+    if (!els.proctorLogHint) return;
+    if (proctorEnabled && proctorOnline) {
+      if (state.timer.running && !isBreakActive()) {
+        els.proctorLogHint.textContent = "Live · 127.0.0.1:8789";
+      } else {
+        els.proctorLogHint.textContent = "Paused · text-only backup · 127.0.0.1:8789";
+      }
+      return;
+    }
+    if (proctorLogEntries.length > 0 && proctorLogSavedAtMs > 0) {
+      const hhmm = new Date(proctorLogSavedAtMs).toTimeString().slice(0, 5);
+      els.proctorLogHint.textContent = `Last session · saved ${hhmm} · offline`;
+      return;
+    }
+    els.proctorLogHint.textContent = "Text-only · 127.0.0.1:8789";
+  }
+
+  function applyLogSnapshotFromResponse(rawSnap, forceReplace = false) {
+    const clean = saveProctorLastLog(rawSnap);
+    if (!clean) return false;
+    if (forceReplace || proctorLogEntries.length === 0 || clean.bootId !== proctorLogBootId || clean.maxSeq > proctorLogSeq) {
+      proctorLogEntries = clean.entries.slice(-PROCTOR_LOG_MAX_ENTRIES);
+      proctorLogBootId = clean.bootId || proctorLogBootId;
+      proctorLogSeq = Math.max(proctorLogSeq, clean.maxSeq || 0);
+      proctorLogSavedAtMs = clean.savedAtMs;
+    }
+    if (els.proctorLogCount) {
+      els.proctorLogCount.textContent = String(proctorLogEntries.length);
+    }
+    updateProctorLogHint();
+    if (els.proctorLogDrawer && els.proctorLogDrawer.open) {
+      renderProctorLog();
+    }
+    return true;
+  }
+
+  function hydrateProctorLogOnInit() {
+    const snap = loadProctorLastLog();
+    if (!snap || !snap.entries.length) {
+      updateProctorLogHint();
+      return;
+    }
+    proctorLogEntries = snap.entries.slice(-PROCTOR_LOG_MAX_ENTRIES);
+    proctorLogBootId = snap.bootId || "";
+    proctorLogSeq = snap.maxSeq || 0;
+    proctorLogSavedAtMs = snap.savedAtMs || 0;
+    renderProctorLog();
+    updateProctorLogHint();
+  }
+
+  function persistLiveDraftSnapshot() {
+    if (!lastTimelineSummary || Number(lastTimelineSummary.activeSec) <= 0) return;
+    const sid = getCurrentProctorSessionId();
+    if (!sid) return;
+    const existing = loadProctorDraft(sid);
+    // Keep richer server draft fields (timeline[], observedTopics[], scores[]) and refresh live counters
+    const merged = {
+      ...(existing || {
+        v: 1,
+        sessionId: sid,
+        loggedSubject: String(state.timer.subject || els.timerSubject?.value || "").slice(0, 64),
+        chapter: String(state.timer.chapter || els.timerChapter?.value || "").slice(0, 120),
+        notebookMode: Boolean(proctorNotebookMode),
+        timeline: [],
+        observedTopics: [],
+        observedTitles: [],
+        subjectScores: {},
+        subjectRawSec: {},
+        subjectLastReason: {},
+      }),
+      sessionId: sid,
+      savedAtMs: Date.now(),
+      state: state.timer.running && !isBreakActive() ? "monitoring" : "paused",
+      activeSec: Math.max(clampPhaseSec(existing?.activeSec), clampPhaseSec(lastTimelineSummary.activeSec)),
+      pausedSec: Math.max(clampPhaseSec(existing?.pausedSec), clampPhaseSec(lastTimelineSummary.pausedSec)),
+      revisionFirst: Boolean(lastTimelineSummary.revisionFirst || existing?.revisionFirst),
+      phaseTotalsSec: lastTimelineSummary.phaseTotalsSec || existing?.phaseTotalsSec || {},
+      detectedSubject: proctorDetectedSubject || existing?.detectedSubject || null,
+    };
+    saveProctorDraft(merged);
+  }
 
   function renderProctorLog() {
     if (!els.proctorLogBody) return;
     if (els.proctorLogCount) {
       els.proctorLogCount.textContent = String(proctorLogEntries.length);
     }
+    updateProctorLogHint();
     const wasNearBottom = (els.proctorLogBody.scrollHeight - els.proctorLogBody.scrollTop - els.proctorLogBody.clientHeight) < 36;
     els.proctorLogBody.textContent = "";
     if (proctorLogEntries.length === 0) {
@@ -3889,7 +4511,13 @@
       return;
     }
     if (data && data.ok && Array.isArray(data.entries)) {
+      const tomb = readProctorLogTombstone();
       const serverBootId = typeof data.bootId === "string" ? data.bootId.slice(0, 32) : "";
+      if (tomb && tomb.bootId && serverBootId === tomb.bootId && (Number(data.seq) || 0) <= tomb.maxSeq && data.entries.length > 0 && proctorLogSeq === 0) {
+        proctorLogSeq = tomb.maxSeq;
+        scheduleProctorLogPoll(PROCTOR_LOG_POLL_MS);
+        return;
+      }
       if (serverBootId && proctorLogBootId && serverBootId !== proctorLogBootId) {
         // Daemon restarted with a fresh bootId -> reset seq & insert clear separator
         proctorLogBootId = serverBootId;
@@ -3938,6 +4566,14 @@
         proctorLogEntries = proctorLogEntries.slice(-PROCTOR_LOG_MAX_ENTRIES);
       }
       if (appended) {
+        saveProctorLastLog({
+          v: 1,
+          sessionId: getCurrentProctorSessionId(),
+          bootId: proctorLogBootId,
+          savedAtMs: Date.now(),
+          maxSeq: proctorLogSeq,
+          entries: proctorLogEntries,
+        });
         renderProctorLog();
       }
     }
@@ -4094,75 +4730,36 @@
         proctorOnline = true;
         proctorStrikes = 0;
         cleanReport = sanitizeSessionReport(res.report);
+        if (res.logs) {
+          applyLogSnapshotFromResponse(res.logs, true);
+        }
+        clearProctorDraft();
       }
     } catch {
       cleanReport = undefined;
     }
 
-    // Minimal local fallback ONLY if daemon failed AND we captured earlier live timeline totals
-    if (!cleanReport && savedRef.timelineSummary && Number(savedRef.timelineSummary.activeSec) > 0) {
-      const ts = savedRef.timelineSummary;
-      const totals = ts.phaseTotalsSec || {};
-      const activeSec = clampPhaseSec(ts.activeSec);
-      const parts = [];
-      for (const p of VALID_STUDY_PHASES) {
-        const s = clampPhaseSec(totals[p]);
-        if (s > 0) parts.push(`${PHASE_SHORT_LABELS[p]} ${fmtReportDur(s)}`);
+    // Rich deterministic fallback from persisted draft (or live timelineSummary) if daemon failed
+    if (!cleanReport) {
+      const draftFallback = savedRef.offlineDraft || loadProctorDraft(payload.proctorSessionId || "");
+      cleanReport = buildReportFromDraft(draftFallback, payload, savedRef.timelineSummary);
+      if (cleanReport || !proctorOnline) {
+        clearProctorDraft();
       }
-      cleanReport = sanitizeSessionReport({
-        v: 1,
-        source: "local_fallback",
-        activeSec,
-        pausedSec: clampPhaseSec(ts.pausedSec),
-        phaseTotalsSec: totals,
-        topics: payload.chapter ? [payload.chapter] : [],
-        concepts: [],
-        habitTags: ts.revisionFirst ? ["revision_first"] : [],
-        summary: parts.length > 0 ? `Tracked ${fmtReportDur(activeSec)}: ${parts.join(", ")}.` : `Tracked ${fmtReportDur(activeSec)} study session.`,
-      });
     }
 
     allIds.forEach((id) => pendingReportIds.delete(id));
 
     // Undo-safety: check that each exact session ID STILL exists before patching!
-    let patched = false;
-    const refParts = Array.isArray(savedRef.parts) && savedRef.parts.length > 0
-      ? savedRef.parts
-      : [{ key: savedRef.key, id: savedRef.id }];
-
     if (cleanReport) {
-      const multi = refParts.length > 1;
-      for (let i = 0; i < refParts.length; i++) {
-        const p = refParts[i];
-        const dayEntry = state.logs[p.key];
-        const sess = dayEntry && Array.isArray(dayEntry.sessions)
-          ? dayEntry.sessions.find((s) => s && s.id === p.id)
-          : null;
-        if (!sess) continue; // Deleted or Undone — silently drop!
-        if (!multi) {
-          sess.report = cleanReport;
-        } else if (i === refParts.length - 1) {
-          sess.report = sanitizeSessionReport({
-            ...cleanReport,
-            splitNote: `part ${i + 1}/${refParts.length} (full)`,
-          }) || cleanReport;
-        } else {
-          sess.report = compactSessionReport({
-            ...cleanReport,
-            splitNote: `part ${i + 1}/${refParts.length}`,
-          });
-        }
-        patched = true;
-      }
-      if (patched) {
-        saveState();
-        renderProctorUI();
-      }
+      const patched = patchReportOntoSavedParts(savedRef, cleanReport);
+      if (patched) renderProctorUI();
     }
 
-    if (els.modalDay && els.modalDay.open && els.dayEditDate && refParts.some((p) => p.key === els.dayEditDate.value)) {
+    if (els.modalDay && els.modalDay.open && els.dayEditDate && savedRef.parts && savedRef.parts.some((p) => p.key === els.dayEditDate.value)) {
       renderDayModalSessions(els.dayEditDate.value);
     }
+    updateProctorLogHint();
     if (proctorEnabled) renderProctorUI();
   }
 
@@ -4315,16 +4912,25 @@
   async function proctorSyncStart(allowAutoLaunch = false) {
     if (!proctorEnabled || !state.timer.running || isBreakActive()) return;
     const isResume = Number(state.timer.accumulatedMs) >= 1000;
-    const sessionId = Number.isFinite(Number(state.timer.runStartedAt)) && Number(state.timer.runStartedAt) > 0
-      ? `run-${Math.floor(Number(state.timer.runStartedAt))}`
-      : "";
+    const sessionId = ensureProctorSessionId(!isResume);
+    let draftFallback = null;
     if (!isResume) {
       proctorDetectedSubject = null;
       proctorDismissedSubjects = new Set();
       lastTimelineSummary = null;
+      proctorLastDraftSyncActiveSec = -1;
+      proctorLastDraftSyncState = "";
+      clearProctorDraft();
+      clearProctorLastLogStorage(false);
+      proctorLogEntries = [];
+      proctorLogSeq = 0;
+      proctorLogBootId = "";
+      renderProctorLog();
       renderProctorSubjectChip();
+    } else {
+      draftFallback = buildCompactDraftFallback(loadProctorDraft(sessionId));
     }
-    const data = await proctorFetchJson("/api/proctor/start", "POST", {
+    const startBody = {
       subject: String(state.timer.subject || els.timerSubject?.value || "").slice(0, 80),
       chapter: String(state.timer.chapter || els.timerChapter?.value || "").slice(0, 120),
       notebookMode: Boolean(proctorNotebookMode),
@@ -4332,11 +4938,13 @@
       sessionId,
       recentTopics: buildProctorRecentTopics(),
       subjectCatalog: buildProctorSubjectCatalog(),
-    });
+    };
+    if (draftFallback) startBody.draftFallback = draftFallback;
+    const data = await proctorFetchJson("/api/proctor/start", "POST", startBody);
     // Re-check after await: if user toggled OFF or paused mid-launch, cancel immediately!
     if (!proctorEnabled || !state.timer.running || isBreakActive()) {
       if (data && data.ok) {
-        proctorFetchJson("/api/proctor/stop", "POST", {});
+        proctorFetchJson("/api/proctor/stop", "POST", { mode: "pause" });
       }
       proctorStrikes = 0;
       if (!proctorEnabled) {
@@ -4345,6 +4953,7 @@
         proctorPollTimer = null;
       }
       renderProctorUI();
+      updateProctorLogHint();
       return;
     }
     if (data && data.ok) {
@@ -4355,6 +4964,8 @@
       proctorMaxStrikes = Number(data.maxStrikes) || 3;
       if (typeof data.seq === "number" && data.seq > proctorSeq) proctorSeq = data.seq;
       renderProctorUI();
+      updateProctorLogHint();
+      syncProctorLogPolling();
       scheduleProctorPoll(PROCTOR_POLL_MS);
     } else if (allowAutoLaunch) {
       await launchProctorAndConnect(true);
@@ -4366,17 +4977,38 @@
         return;
       }
       renderProctorUI();
+      updateProctorLogHint();
       scheduleProctorPoll(PROCTOR_OFFLINE_BACKOFF_MS);
     }
   }
 
-  async function proctorSyncStop() {
+  async function proctorSyncStop(mode = "pause") {
+    const cleanMode = (mode === "discard" || mode === "final") ? mode : "pause";
+    if (cleanMode === "discard") clearProctorDraft();
     if (!proctorEnabled) return;
-    const data = await proctorFetchJson("/api/proctor/stop", "POST", {});
+    const data = await proctorFetchJson("/api/proctor/stop", "POST", {
+      mode: cleanMode,
+      sessionId: getCurrentProctorSessionId(),
+    });
     if (data && data.ok) {
       proctorOnline = true;
       proctorStrikes = 0;
+      if (cleanMode === "pause") {
+        if (data.draft) saveProctorDraft(data.draft);
+        if (data.logs) applyLogSnapshotFromResponse(data.logs, true);
+      }
       renderProctorUI();
+      updateProctorLogHint();
+    } else {
+      if (cleanMode === "pause") persistLiveDraftSnapshot();
+      updateProctorLogHint();
+    }
+  }
+
+  async function fetchAndPersistProctorDraft() {
+    const data = await proctorFetchJson("/api/proctor/draft", "GET", null, 2000);
+    if (data && data.ok && data.draft) {
+      saveProctorDraft(data.draft);
     }
   }
 
@@ -4432,6 +5064,7 @@
       renderProctorUI();
     } else if (type === "auto_pause_absent") {
       const absentSec = Math.max(0, Number(ev.absentSec) || 0);
+      fetchAndPersistProctorDraft();
       if (state.timer.running && !isBreakActive()) {
         proctorPausedForAbsence = true;
         toggleStudyTimer(true);
@@ -4443,6 +5076,7 @@
         { showAllow: false, showPause: false }
       );
       renderProctorUI();
+      updateProctorLogHint();
     } else if (type === "auto_resume_present") {
       if (proctorPausedForAbsence && !state.timer.running && !isBreakActive()) {
         proctorPausedForAbsence = false;
@@ -4457,6 +5091,7 @@
     } else if (type === "manual_pause") {
       proctorPausedForAbsence = false;
       proctorStrikes = 0;
+      fetchAndPersistProctorDraft();
       if (state.timer.running && !isBreakActive()) {
         toggleStudyTimer(true);
       }
@@ -4467,6 +5102,7 @@
         { showAllow: false, showPause: false }
       );
       renderProctorUI();
+      updateProctorLogHint();
     }
   }
 
@@ -4500,6 +5136,7 @@
       proctorOnline = false;
       stopProctorLogPolling();
       renderProctorUI();
+      updateProctorLogHint();
       scheduleProctorPoll(PROCTOR_OFFLINE_BACKOFF_MS);
       return;
     }
@@ -4509,6 +5146,13 @@
     proctorMaxStrikes = Number(status.maxStrikes) || 3;
     if (status.timelineSummary && typeof status.timelineSummary === "object") {
       lastTimelineSummary = status.timelineSummary;
+      const curActive = Number(status.timelineSummary.activeSec) || 0;
+      const curState = String(status.state || "");
+      if (curActive > 0 && (curActive - proctorLastDraftSyncActiveSec >= 15 || curState !== proctorLastDraftSyncState)) {
+        proctorLastDraftSyncActiveSec = curActive;
+        proctorLastDraftSyncState = curState;
+        persistLiveDraftSnapshot();
+      }
     }
     if (status.detectedSubject && typeof status.detectedSubject === "object" && status.detectedSubject.subject) {
       proctorDetectedSubject = {
@@ -4565,7 +5209,7 @@
         stopProctorLogPolling();
         proctorLaunching = false;
         proctorLnaHint = "";
-        if (proctorOnline) proctorFetchJson("/api/proctor/stop", "POST", {});
+        if (proctorOnline) proctorFetchJson("/api/proctor/stop", "POST", { mode: "pause" });
         proctorOnline = false;
         proctorStrikes = 0;
         proctorPausedForAbsence = false;
@@ -4575,6 +5219,7 @@
         hideProctorBanner();
         renderProctorSubjectChip();
         renderProctorUI();
+        updateProctorLogHint();
       }
     });
   }
@@ -4632,11 +5277,28 @@
   }
 
   if (els.btnProctorLogClear) {
-    els.btnProctorLogClear.addEventListener("click", () => {
+    els.btnProctorLogClear.addEventListener("click", async () => {
       proctorLogEntries = [];
+      clearProctorLastLogStorage(!proctorOnline);
       renderProctorLog();
+      updateProctorLogHint();
+      if (proctorOnline) {
+        const res = await proctorFetchJson("/api/proctor/logs/clear", "POST", {});
+        if (res && res.ok) {
+          if (typeof res.seq === "number") proctorLogSeq = res.seq;
+          if (typeof res.bootId === "string" && res.bootId) proctorLogBootId = res.bootId;
+          clearProctorLastLogStorage(false);
+        }
+      }
     });
   }
+
+  window.addEventListener("pagehide", () => {
+    persistLiveDraftSnapshot();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") persistLiveDraftSnapshot();
+  });
 
   if (els.btnProctorSubjectApply) {
     els.btnProctorSubjectApply.addEventListener("click", () => {
@@ -4723,6 +5385,7 @@
   }
 
   render();
+  hydrateProctorLogOnInit();
   renderProctorUI();
   if (proctorEnabled) {
     pollProctorOnce();

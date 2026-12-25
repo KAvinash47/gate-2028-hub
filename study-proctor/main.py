@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from proctor import VERSION  # noqa: E402
 from proctor.activity_log import ACTIVITY_LOG, enable_windows_vt, set_console_title  # noqa: E402
 from proctor.config import load_config  # noqa: E402
+from proctor.draft_store import DraftStore  # noqa: E402
 from proctor.engine import ProctorEngine  # noqa: E402
 from proctor.notifier import DesktopNotifier  # noqa: E402
 from proctor.presence import WebcamPresenceDetector  # noqa: E402
@@ -131,9 +132,35 @@ def main() -> int:
     notifier.attach(engine)
     timeline = TimelineTracker()
     timeline.attach(engine)
+    draft_store = DraftStore()
+    draft_store.prune_stale()
+
+    persist_state = {"draft_ver": -1, "log_seq": -1, "last_log_ts": 0.0}
+
+    def _persist_callback(reason: str, force_flush: bool) -> None:
+        import time as _t
+
+        now_mono = _t.monotonic()
+        st = str(engine.get_status(0).get("state", "idle"))
+        st_lbl = "paused" if st == "idle" else st
+        d_ver = timeline.get_dirty_version()
+        if force_flush or d_ver != persist_state["draft_ver"]:
+            draft = timeline.export_draft(state_label=st_lbl, force_flush=force_flush)
+            if draft is not None:
+                if draft_store.save_active_draft(draft) is not None:
+                    persist_state["draft_ver"] = d_ver
+        l_seq = ACTIVITY_LOG.get_latest_seq()
+        if (force_flush or (now_mono - persist_state["last_log_ts"]) >= 30.0) and l_seq != persist_state["log_seq"]:
+            sid = timeline.get_session_id() or ACTIVITY_LOG.get_session_id()
+            snap = ACTIVITY_LOG.snapshot_entries(session_id=sid)
+            if snap.get("entries") and draft_store.save_last_log(snap) is not None:
+                persist_state["log_seq"] = l_seq
+                persist_state["last_log_ts"] = now_mono
+
+    engine.set_persist_callback(_persist_callback)
 
     ollama_info = classifier.probe(force=True)
-    server = create_server(engine, host=cfg.host, port=cfg.port, timeline=timeline)
+    server = create_server(engine, host=cfg.host, port=cfg.port, timeline=timeline, draft_store=draft_store)
     server_holder.append(server)
 
     _safe_print(f"GATE 2028 Local AI Study Proctor v{VERSION}")

@@ -493,6 +493,18 @@ class TimelineTracker:
         self._observed_titles_seen: set[str] = set()
         self._observed_topics: list[str] = []
         self._observed_topics_seen: set[str] = set()
+        self._dirty_ver = 0
+
+    def _mark_dirty_locked(self) -> None:
+        self._dirty_ver += 1
+
+    def get_dirty_version(self) -> int:
+        with self._lock:
+            return self._dirty_ver
+
+    def get_session_id(self) -> str:
+        with self._lock:
+            return self._session_id
 
     @staticmethod
     def _default_catalog() -> list[dict[str, Any]]:
@@ -557,6 +569,7 @@ class TimelineTracker:
                     c = _sanitize_subject_catalog(evt.get("subjectCatalog"))
                     if c:
                         self._subject_catalog = c
+                self._mark_dirty_locked()
                 return
 
             # Preserve any context set just before start() on the same start request
@@ -577,6 +590,7 @@ class TimelineTracker:
                 c = _sanitize_subject_catalog(evt.get("subjectCatalog"))
                 if c:
                     self._subject_catalog = c
+            self._mark_dirty_locked()
 
     def _on_state_change(self, evt: dict[str, Any]) -> None:
         to_state = str(evt.get("toState", ""))
@@ -592,10 +606,12 @@ class TimelineTracker:
             if reason == "manual_pause":
                 self._flush_pending_locked(force=True)
                 self._current_streak_sec = 0.0
+                self._mark_dirty_locked()
                 return
             self._flush_pending_locked(force=True)
             self._active = False
             self._current_streak_sec = 0.0
+            self._mark_dirty_locked()
 
     def _commit_span_locked(self, phase: str, topic: str, dt: float) -> None:
         if dt <= 0:
@@ -628,6 +644,7 @@ class TimelineTracker:
                 self._log.emit("PHASE", f"Phase → {phase}{t_part}", level="info")
             if len(self._blocks) > MAX_RAW_BLOCKS:
                 self._blocks = merge_and_cap_blocks(self._blocks, MAX_TIMELINE_BLOCKS)
+        self._mark_dirty_locked()
 
     def _absorb_blip_locked(self, dt: float) -> None:
         """Fold a <10s alt-tab blip into the immediately preceding committed block."""
@@ -767,12 +784,14 @@ class TimelineTracker:
             if state == "paused_absent":
                 self._paused_sec += dt
                 self._current_streak_sec = 0.0
+                self._mark_dirty_locked()
                 return
             if state != "monitoring":
                 return
             if category == "distraction":
                 self._distracted_sec += dt
                 self._current_streak_sec = 0.0
+                self._mark_dirty_locked()
                 return
 
             app = _clean_plain(evt.get("app", ""), 80)
@@ -992,3 +1011,174 @@ class TimelineTracker:
                 "observedTopics": list(self._observed_topics),
                 "recentTopics": [t["topic"] for t in self._recent_topics[:10]],
             }
+
+    def export_draft(
+        self,
+        state_label: str = "monitoring",
+        force_flush: bool = False,
+        now_ms: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Export a compact text-only draft snapshot (zero images) for atomic persistence."""
+        with self._lock:
+            if not self._session_id:
+                return None
+            if force_flush:
+                self._flush_pending_locked(force=True)
+            blocks = [dict(b) for b in self._blocks]
+            totals = {p: float(self._phase_totals.get(p, 0.0)) for p in VALID_PHASES}
+            active_sec = float(self._active_sec)
+            if not force_flush and self._pending and not self._pending.get("neutral", False):
+                pdur = float(self._pending.get("s", 0.0))
+                if pdur > 0:
+                    pp = str(self._pending.get("p", "other"))
+                    if pp not in VALID_PHASE_SET:
+                        pp = "other"
+                    pt = _clean_plain(self._pending.get("t", ""), 40)
+                    item: dict[str, Any] = {"p": pp, "s": pdur}
+                    if pt:
+                        item["t"] = pt
+                    blocks.append(item)
+                    totals[pp] = totals.get(pp, 0.0) + pdur
+                    active_sec += pdur
+            merged = merge_and_cap_blocks(blocks, MAX_TIMELINE_BLOCKS)
+            int_totals = {p: int(round(totals.get(p, 0.0))) for p in VALID_PHASES}
+            active_int = int(round(active_sec))
+            rev_first = compute_revision_first(merged, float(active_int))
+            det = self._compute_detected_subject_locked()
+            # Keep compact capped title samples in draft (RAM keeps up to 30 for live LLM)
+            compact_titles = [t[:100] for t in self._observed_titles[-14:]]
+            return {
+                "v": 1,
+                "sessionId": self._session_id,
+                "savedAtMs": int(now_ms if now_ms is not None else time.time() * 1000),
+                "state": str(state_label or "paused")[:24],
+                "loggedSubject": self._logged_subject,
+                "chapter": self._chapter,
+                "notebookMode": bool(self._notebook_mode),
+                "activeSec": active_int,
+                "pausedSec": max(0, int(round(self._paused_sec))),
+                "distractedSec": max(0, int(round(self._distracted_sec))),
+                "longestStreakSec": max(0, int(round(self._longest_streak_sec))),
+                "driftSustainedSec": max(0, int(round(self._drift_sustained_sec))),
+                "revisionFirst": rev_first,
+                "currentPhase": self._current_phase,
+                "phaseTotalsSec": int_totals,
+                "timeline": merged,
+                "observedTopics": list(self._observed_topics[:16]),
+                "observedTitles": compact_titles,
+                "subjectScores": {k: round(float(v), 3) for k, v in list(self._subject_scores.items())[:20] if v > 0},
+                "subjectRawSec": {k: round(float(v), 2) for k, v in list(self._subject_raw_sec.items())[:20] if v > 0},
+                "subjectLastReason": {k: _clean_plain(v, 80) for k, v in list(self._subject_last_reason.items())[:20] if v},
+                "detectedSubject": det,
+            }
+
+    def rehydrate_from_draft(self, draft: dict[str, Any]) -> bool:
+        """Restore accumulated timeline state from a validated DraftStore snapshot."""
+        if not isinstance(draft, dict):
+            return False
+        sid = str(draft.get("sessionId", "") or "").strip()
+        if not sid or not SAFE_ID_RE.match(sid) or sid in FORBIDDEN_KEYS:
+            return False
+        with self._lock:
+            saved_recent = list(self._recent_topics)
+            saved_cat = list(self._subject_catalog)
+            self._reset_locked()
+            self._active = True
+            self._session_id = sid
+            self._recent_topics = saved_recent
+            if saved_cat:
+                self._subject_catalog = saved_cat
+            self._logged_subject = _clean_plain(draft.get("loggedSubject", ""), 64)
+            self._chapter = _clean_plain(draft.get("chapter", ""), 120)
+            self._notebook_mode = bool(draft.get("notebookMode", False))
+            raw_totals = draft.get("phaseTotalsSec")
+            if isinstance(raw_totals, dict):
+                for p in VALID_PHASES:
+                    val = raw_totals.get(p, 0)
+                    try:
+                        fv = float(val)
+                        self._phase_totals[p] = max(0.0, fv) if math.isfinite(fv) else 0.0
+                    except (TypeError, ValueError):
+                        self._phase_totals[p] = 0.0
+            raw_tl = draft.get("timeline")
+            if isinstance(raw_tl, list):
+                restored_blocks: list[dict[str, Any]] = []
+                for blk in raw_tl[:MAX_TIMELINE_BLOCKS]:
+                    if not isinstance(blk, dict):
+                        continue
+                    p = str(blk.get("p", "other"))
+                    if p not in VALID_PHASE_SET:
+                        p = "other"
+                    try:
+                        s = float(blk.get("s", 0))
+                    except (TypeError, ValueError):
+                        s = 0.0
+                    if not math.isfinite(s) or s <= 0:
+                        continue
+                    item: dict[str, Any] = {"p": p, "s": s}
+                    t = _clean_plain(blk.get("t", ""), 40)
+                    if t:
+                        item["t"] = t
+                    restored_blocks.append(item)
+                self._blocks = merge_and_cap_blocks(restored_blocks, MAX_TIMELINE_BLOCKS)
+
+            def _rf(k: str) -> float:
+                try:
+                    n = float(draft.get(k, 0.0))
+                    return max(0.0, n) if math.isfinite(n) else 0.0
+                except (TypeError, ValueError):
+                    return 0.0
+
+            totals_sum = sum(self._phase_totals.values())
+            self._active_sec = max(_rf("activeSec"), totals_sum)
+            self._paused_sec = _rf("pausedSec")
+            self._distracted_sec = _rf("distractedSec")
+            self._longest_streak_sec = _rf("longestStreakSec")
+            self._drift_sustained_sec = _rf("driftSustainedSec")
+            cp = str(draft.get("currentPhase", "other"))
+            self._current_phase = cp if cp in VALID_PHASE_SET else "other"
+            self._last_logged_phase = self._current_phase if self._blocks else ""
+
+            raw_topics = draft.get("observedTopics")
+            if isinstance(raw_topics, list):
+                for t in raw_topics[:16]:
+                    ct = _clean_plain(t, 40)
+                    if ct and ct.lower() not in self._observed_topics_seen:
+                        self._observed_topics_seen.add(ct.lower())
+                        self._observed_topics.append(ct)
+            raw_titles = draft.get("observedTitles")
+            if isinstance(raw_titles, list):
+                for t in raw_titles[:MAX_TITLE_SAMPLES]:
+                    ct = _clean_plain(t, 140)
+                    if ct and ct.lower() not in self._observed_titles_seen:
+                        self._observed_titles_seen.add(ct.lower())
+                        self._observed_titles.append(ct)
+            raw_scores = draft.get("subjectScores")
+            if isinstance(raw_scores, dict):
+                for k, v in list(raw_scores.items())[:MAX_SUBJECT_CATALOG]:
+                    ck = _clean_plain(k, 64)
+                    try:
+                        fv = float(v)
+                    except (TypeError, ValueError):
+                        continue
+                    if ck and math.isfinite(fv) and fv > 0:
+                        self._subject_scores[ck] = fv
+            raw_sub_sec = draft.get("subjectRawSec")
+            if isinstance(raw_sub_sec, dict):
+                for k, v in list(raw_sub_sec.items())[:MAX_SUBJECT_CATALOG]:
+                    ck = _clean_plain(k, 64)
+                    try:
+                        fv = float(v)
+                    except (TypeError, ValueError):
+                        continue
+                    if ck and math.isfinite(fv) and fv > 0:
+                        self._subject_raw_sec[ck] = fv
+            raw_reason = draft.get("subjectLastReason")
+            if isinstance(raw_reason, dict):
+                for k, v in list(raw_reason.items())[:MAX_SUBJECT_CATALOG]:
+                    ck = _clean_plain(k, 64)
+                    cv = _clean_plain(v, 80)
+                    if ck and cv:
+                        self._subject_last_reason[ck] = cv
+            self._mark_dirty_locked()
+            return True

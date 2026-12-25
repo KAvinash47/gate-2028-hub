@@ -15,6 +15,7 @@ from typing import Any
 from . import VERSION
 from .activity_log import ACTIVITY_LOG, ActivityLog
 from .config import validate_json_safe
+from .draft_store import DraftStore, validate_draft_payload
 from .engine import ProctorEngine
 from .reporter import build_deterministic_report, synthesize_report
 
@@ -53,7 +54,12 @@ def get_memory_mb() -> float:
         return 0.0
 
 
-def make_handler(engine: ProctorEngine, timeline: Any = None, activity_log: ActivityLog | None = None):
+def make_handler(
+    engine: ProctorEngine,
+    timeline: Any = None,
+    activity_log: ActivityLog | None = None,
+    draft_store: DraftStore | None = None,
+):
     log_buf = activity_log if activity_log is not None else ACTIVITY_LOG
 
     class ProctorRequestHandler(BaseHTTPRequestHandler):
@@ -242,6 +248,18 @@ def make_handler(engine: ProctorEngine, timeline: Any = None, activity_log: Acti
                 }, origin)
                 return
 
+            if path == "/api/proctor/draft":
+                engine.note_poll_activity()
+                draft = None
+                if timeline is not None and hasattr(timeline, "export_draft"):
+                    cur_state = str(engine.get_status(0).get("state", "idle"))
+                    st_lbl = "paused" if cur_state == "idle" else cur_state
+                    draft = timeline.export_draft(state_label=st_lbl, force_flush=False)
+                if draft is None and draft_store is not None:
+                    draft = draft_store.load_active_draft()
+                self._send_json(HTTPStatus.OK, {"ok": True, "draft": draft}, origin)
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"}, origin)
 
         def do_POST(self) -> None:  # noqa: N802
@@ -266,6 +284,40 @@ def make_handler(engine: ProctorEngine, timeline: Any = None, activity_log: Acti
                 raw_resume = body.get("resume")
                 resume_val: bool | None = raw_resume if isinstance(raw_resume, bool) else None
                 session_id = str(body.get("sessionId", "") or "").strip()[:64]
+                draft_fallback = body.get("draftFallback")
+
+                rehydrated = False
+                if timeline is not None and hasattr(timeline, "get_session_id"):
+                    live_sid = timeline.get_session_id()
+                    if resume_val is True and session_id and live_sid != session_id:
+                        best_draft = None
+                        if draft_store is not None:
+                            best_draft = draft_store.resolve_best_draft(session_id, draft_fallback=draft_fallback)
+                        elif isinstance(draft_fallback, dict):
+                            cand = validate_draft_payload(draft_fallback)
+                            if cand and cand["sessionId"] == session_id:
+                                best_draft = cand
+                        if best_draft is not None and hasattr(timeline, "rehydrate_from_draft"):
+                            rehydrated = bool(timeline.rehydrate_from_draft(best_draft))
+                        if draft_store is not None and hasattr(log_buf, "rehydrate_from_snapshot"):
+                            log_snap = draft_store.load_last_log(session_id=session_id)
+                            if log_snap is not None:
+                                log_buf.rehydrate_from_snapshot(log_snap, session_id=session_id)
+                    elif resume_val is False or (session_id and live_sid and live_sid != session_id and resume_val is not True):
+                        if draft_store is not None:
+                            draft_store.clear_active_draft()
+                            prev_log = draft_store.load_last_log()
+                            if prev_log is not None and prev_log.get("sessionId") != session_id:
+                                draft_store.clear_last_log()
+                        if hasattr(log_buf, "clear_all") and (not session_id or log_buf.get_session_id() != session_id):
+                            log_buf.clear_all()
+                elif resume_val is False and draft_store is not None:
+                    draft_store.clear_active_draft()
+                    draft_store.clear_last_log()
+
+                if hasattr(log_buf, "set_session_id"):
+                    log_buf.set_session_id(session_id)
+
                 if timeline is not None and hasattr(timeline, "set_session_context"):
                     try:
                         timeline.set_session_context(
@@ -281,6 +333,7 @@ def make_handler(engine: ProctorEngine, timeline: Any = None, activity_log: Acti
                     resume=resume_val,
                     session_id=session_id,
                 )
+                status["rehydrated"] = rehydrated
                 status["memoryMb"] = get_memory_mb()
                 self._send_json(HTTPStatus.OK, status, origin)
                 return
@@ -370,6 +423,8 @@ def make_handler(engine: ProctorEngine, timeline: Any = None, activity_log: Acti
                                 timeline.reset()
                             except Exception:
                                 pass
+                        if stop_engine and draft_store is not None:
+                            draft_store.clear_active_draft()
                     engine.end_report()
 
                 elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
@@ -378,18 +433,81 @@ def make_handler(engine: ProctorEngine, timeline: Any = None, activity_log: Acti
                     f"Session summary ready (fallback={str(bool(used_fallback)).lower()}, {elapsed_ms / 1000.0:.1f}s)",
                     level="ok" if not used_fallback else "warn",
                 )
+                log_snap = None
+                if hasattr(log_buf, "snapshot_entries"):
+                    log_snap = log_buf.snapshot_entries()
+                    if draft_store is not None:
+                        saved_log = draft_store.save_last_log(log_snap)
+                        if saved_log is not None:
+                            log_snap = saved_log
                 self._send_json(HTTPStatus.OK, {
                     "ok": True,
                     "report": report,
                     "fallback": bool(used_fallback),
                     "elapsedMs": elapsed_ms,
+                    "logs": log_snap,
                 }, origin)
                 return
 
             if path == "/api/proctor/stop":
-                status = engine.stop()
+                raw_mode = str(body.get("mode", "final") or "final").strip().lower()
+                mode = raw_mode if raw_mode in ("pause", "discard", "final") else "final"
+                if mode == "pause":
+                    status = engine.stop(unload_model=False, reason="manual_pause", defer_unload_sec=60.0)
+                    draft_out = None
+                    if timeline is not None and hasattr(timeline, "export_draft"):
+                        draft_out = timeline.export_draft(state_label="paused", force_flush=True)
+                        if draft_out is not None and draft_store is not None:
+                            saved = draft_store.save_active_draft(draft_out)
+                            if saved is not None:
+                                draft_out = saved
+                    log_snap = None
+                    if hasattr(log_buf, "snapshot_entries"):
+                        sid = timeline.get_session_id() if (timeline is not None and hasattr(timeline, "get_session_id")) else None
+                        log_snap = log_buf.snapshot_entries(session_id=sid)
+                        if draft_store is not None:
+                            saved_log = draft_store.save_last_log(log_snap)
+                            if saved_log is not None:
+                                log_snap = saved_log
+                    status["draft"] = draft_out
+                    status["logs"] = log_snap
+                    status["vramGraceSec"] = 60
+                    status["memoryMb"] = get_memory_mb()
+                    self._send_json(HTTPStatus.OK, status, origin)
+                    return
+
+                if mode == "discard":
+                    status = engine.stop(unload_model=True, reason="discard")
+                    if timeline is not None and hasattr(timeline, "reset"):
+                        try:
+                            timeline.reset()
+                        except Exception:
+                            pass
+                    if draft_store is not None:
+                        draft_store.clear_active_draft()
+                    status["memoryMb"] = get_memory_mb()
+                    self._send_json(HTTPStatus.OK, status, origin)
+                    return
+
+                status = engine.stop(unload_model=True, reason="stop")
+                if hasattr(log_buf, "snapshot_entries") and draft_store is not None:
+                    draft_store.save_last_log(log_buf.snapshot_entries())
                 status["memoryMb"] = get_memory_mb()
                 self._send_json(HTTPStatus.OK, status, origin)
+                return
+
+            if path == "/api/proctor/logs/clear":
+                seq_now = log_buf.clear_all() if hasattr(log_buf, "clear_all") else 0
+                if not hasattr(log_buf, "clear_all"):
+                    log_buf.clear()
+                    seq_now = log_buf.get_latest_seq()
+                if draft_store is not None:
+                    draft_store.clear_last_log()
+                self._send_json(HTTPStatus.OK, {
+                    "ok": True,
+                    "bootId": log_buf.boot_id,
+                    "seq": seq_now,
+                }, origin)
                 return
 
             if path == "/api/proctor/notebook-mode":
@@ -431,8 +549,9 @@ def create_server(
     port: int = 8789,
     timeline: Any = None,
     activity_log: ActivityLog | None = None,
+    draft_store: DraftStore | None = None,
 ) -> ThreadingHTTPServer:
     return ThreadingHTTPServer(
         (host, int(port)),
-        make_handler(engine, timeline=timeline, activity_log=activity_log),
+        make_handler(engine, timeline=timeline, activity_log=activity_log, draft_store=draft_store),
     )

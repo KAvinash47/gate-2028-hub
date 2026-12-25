@@ -1847,5 +1847,338 @@ class ActivityLogWave59Tests(unittest.TestCase):
             httpd.server_close()
 
 
+class PausePersistenceRegressionTests(unittest.TestCase):
+    """Covers Option C hybrid DraftStore, deferred 60s VRAM unload, rehydration & security."""
+
+    def test_draft_store_atomic_scrub_ttl_corruption_and_size_caps(self) -> None:
+        from proctor.draft_store import (
+            DRAFT_TTL_MS,
+            MAX_DRAFT_BYTES,
+            MAX_LAST_LOG_BYTES,
+            DraftStore,
+            validate_draft_payload,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            now_ms = [1_766_663_589_000]
+            store = DraftStore(Path(td) / "runtime", now_ms_fn=lambda: now_ms[0])
+
+            # 1. Valid draft roundtrip + secret/base64 scrubbing + <= 8 KB cap
+            draft = {
+                "v": 1,
+                "sessionId": "run-1766662560000",
+                "savedAtMs": now_ms[0],
+                "state": "paused",
+                "loggedSubject": "Computer Networks",
+                "chapter": "Subnetting Bearer sk-1234567890abcdef123456",
+                "notebookMode": False,
+                "activeSec": 1029,
+                "pausedSec": 45,
+                "distractedSec": 12,
+                "longestStreakSec": 720,
+                "driftSustainedSec": 0,
+                "revisionFirst": True,
+                "currentPhase": "pyq",
+                "phaseTotalsSec": {"revision": 180, "lecture": 540, "notes": 0, "pyq": 309, "practice": 0, "other": 0},
+                "timeline": [{"p": "revision", "s": 180, "t": "CIDR"}, {"p": "lecture", "s": 540, "t": "Subnetting"}],
+                "observedTopics": ["CIDR", "Subnetting"],
+                "observedTitles": ["chrome: Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abcdef.ghijkl"] * 14,
+                "subjectScores": {"Computer Networks": 412.5},
+                "subjectRawSec": {"Computer Networks": 680.0},
+                "subjectLastReason": {"Computer Networks": "Subnetting CIDR"},
+                "detectedSubject": None,
+            }
+            saved = store.save_active_draft(draft)
+            self.assertIsNotNone(saved)
+            self.assertTrue(store.active_draft_path.is_file())
+            self.assertLessEqual(store.active_draft_path.stat().st_size, MAX_DRAFT_BYTES)
+            loaded = store.load_active_draft("run-1766662560000")
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded["activeSec"], 1029)
+            self.assertNotIn("sk-1234567890abcdef", json.dumps(loaded))
+            self.assertNotIn("eyJhbGciOiJIUzI1NiJ9", json.dumps(loaded))
+
+            # 2. Wrong sessionId returns None
+            self.assertIsNone(store.load_active_draft("run-999999"))
+
+            # 3. Forbidden keys (__proto__) & data:image/ URIs rejected
+            self.assertIsNone(validate_draft_payload({**draft, "__proto__": {"x": 1}}, now_ms=now_ms[0]))
+            self.assertIsNone(validate_draft_payload({**draft, "chapter": "data:image/jpeg;base64,AAAA"}, now_ms=now_ms[0]))
+
+            # 4. Corrupt JSON / NaN / Infinity recovered silently & unlinked
+            for bad in (b"{truncated", b'{"sessionId":"run-1","savedAtMs":1,"activeSec":NaN}', b'{"sessionId":"run-1","savedAtMs":1,"activeSec":Infinity}'):
+                store.active_draft_path.write_bytes(bad)
+                self.assertIsNone(store.load_active_draft())
+                self.assertFalse(store.active_draft_path.exists())
+
+            # 5. 24h TTL expiry auto-deletes stale file
+            store.save_active_draft(draft)
+            now_ms[0] += DRAFT_TTL_MS + 1000
+            self.assertIsNone(store.load_active_draft("run-1766662560000"))
+            self.assertFalse(store.active_draft_path.exists())
+
+            # 6. last_log.json enforces <= 250 entries, <= 64 KB & scrubs secrets/base64
+            big_entries = [
+                {
+                    "seq": i,
+                    "ts": "17:06:01",
+                    "level": "ai",
+                    "tag": "LLM",
+                    "message": f"Event {i} data:image/png;base64,BBBBBBBBBBBBBBBB Bearer secret_token_{i:04d} " + ("x" * 200),
+                }
+                for i in range(1, 281)
+            ]
+            lsnap = store.save_last_log({
+                "v": 1,
+                "sessionId": "run-1766662560000",
+                "bootId": "boot1234",
+                "savedAtMs": now_ms[0],
+                "maxSeq": 280,
+                "entries": big_entries,
+            })
+            self.assertIsNotNone(lsnap)
+            self.assertLessEqual(store.last_log_path.stat().st_size, MAX_LAST_LOG_BYTES)
+            self.assertLessEqual(len(lsnap["entries"]), 250)
+            raw_disk = store.last_log_path.read_text(encoding="utf-8")
+            self.assertNotIn("data:image/png;base64,", raw_disk)
+            self.assertNotIn("secret_token_", raw_disk)
+
+            # 7. resolve_best_draft picks newest valid savedAtMs across disk vs browser fallback
+            d_old = {**draft, "savedAtMs": now_ms[0] - 5000, "activeSec": 100}
+            d_new = {**draft, "savedAtMs": now_ms[0], "activeSec": 250}
+            store.save_active_draft(d_old)
+            best = store.resolve_best_draft("run-1766662560000", draft_fallback=d_new)
+            self.assertEqual(best["activeSec"], 250)
+            store.save_active_draft(d_new)
+            best2 = store.resolve_best_draft("run-1766662560000", draft_fallback=d_old)
+            self.assertEqual(best2["activeSec"], 250)
+
+            # 8. Symlink refusal (best-effort on Windows where symlink may require privilege)
+            store.clear_active_draft()
+            target_secret = Path(td) / "outside.json"
+            target_secret.write_text('{"secret":"do-not-read"}', encoding="utf-8")
+            symlink_created = False
+            try:
+                store.active_draft_path.symlink_to(target_secret)
+                symlink_created = True
+            except OSError:
+                pass
+            if symlink_created:
+                self.assertIsNone(store.load_active_draft())
+                self.assertIsNone(store.save_active_draft(d_new))
+                self.assertEqual(target_secret.read_text(encoding="utf-8"), '{"secret":"do-not-read"}')
+
+    def test_deferred_60s_vram_unload_and_cancel_on_resume(self) -> None:
+        import time
+        from proctor.activity_log import ActivityLog
+
+        class _CountingClf:
+            def __init__(self) -> None:
+                self.unloads = 0
+
+            def set_active_window_epoch(self, epoch: int) -> None:
+                pass
+
+            def unload_model(self) -> None:
+                self.unloads += 1
+
+            def probe(self, force: bool = False) -> dict:
+                return {"ollamaOk": True, "ollamaModel": "bonsai-2:9b", "visionEnabled": True, "installedModels": ["bonsai-2:9b"]}
+
+        clk = FakeClock()
+        pres = FakePresence()
+        clf = _CountingClf()
+        log = ActivityLog(emit_stdout=False)
+        persisted: list[tuple[str, bool]] = []
+        eng = ProctorEngine(
+            ProctorConfig(window_poll_sec=3.0, presence_poll_sec=10.0),
+            FakeWindowProvider(),
+            pres,
+            clf,
+            time_fn=clk,
+            activity_log=log,
+            on_persist=lambda r, f: persisted.append((r, f)),
+        )
+        try:
+            # Case A: pause with defer -> webcam released immediately at T=0, VRAM stays warm,
+            # resuming before grace cancels deferred unload completely!
+            eng.start(subject="CN", chapter="CIDR", session_id="run-101")
+            r0 = pres.release_calls
+            eng.stop(unload_model=False, reason="manual_pause", defer_unload_sec=0.25)
+            self.assertEqual(pres.release_calls, r0 + 1)
+            self.assertEqual(clf.unloads, 0)
+            self.assertIn(("pause", True), persisted)
+            time.sleep(0.08)
+            eng.start(subject="CN", chapter="CIDR", resume=True, session_id="run-101")
+            time.sleep(0.30)
+            self.assertEqual(clf.unloads, 0)
+
+            # Case B: pause with defer and DO NOT resume -> VRAM unloads after grace window
+            eng.stop(unload_model=False, reason="manual_pause", defer_unload_sec=0.12)
+            self.assertEqual(clf.unloads, 0)
+            time.sleep(0.28)
+            self.assertEqual(clf.unloads, 1)
+
+            # Case C: pause with defer while report is inflight -> timer does NOT unload prematurely
+            eng.start(subject="CN", chapter="CIDR", resume=True, session_id="run-101")
+            eng.begin_report()
+            eng.stop(unload_model=False, reason="manual_pause", defer_unload_sec=0.10)
+            time.sleep(0.22)
+            self.assertEqual(clf.unloads, 1)
+            eng.end_report()
+
+            # Case D: discard cancels deferred timer & unloads immediately
+            eng.start(subject="CN", chapter="CIDR", resume=True, session_id="run-101")
+            eng.stop(unload_model=False, reason="manual_pause", defer_unload_sec=5.0)
+            eng.stop(unload_model=True, reason="discard")
+            self.assertEqual(clf.unloads, 2)
+        finally:
+            eng.shutdown()
+
+    def test_http_pause_restart_rehydrate_finalize_discard_clear_and_race(self) -> None:
+        from proctor.activity_log import ActivityLog
+        from proctor.draft_store import DraftStore
+        from proctor.timeline import TimelineTracker
+
+        class _SlowClf:
+            def __init__(self) -> None:
+                self.unloads = 0
+                self.in_gen = threading.Event()
+                self.allow_finish = threading.Event()
+                self.allow_finish.set()
+
+            def set_active_window_epoch(self, epoch: int) -> None:
+                pass
+
+            def unload_model(self) -> None:
+                self.unloads += 1
+
+            def probe(self, force: bool = False) -> dict:
+                return {"ollamaOk": True, "ollamaModel": "bonsai-2:9b", "visionEnabled": True, "installedModels": ["bonsai-2:9b"]}
+
+            def generate_text_json(self, **kw):
+                self.in_gen.set()
+                self.allow_finish.wait(timeout=3.0)
+                return {"summary": "Focused CN session.", "topics": ["CIDR"], "concepts": ["subnetting"]}
+
+        def _spawn_daemon(runtime_dir: Path, clf_obj: _SlowClf):
+            log = ActivityLog(emit_stdout=False)
+            tl = TimelineTracker(activity_log=log)
+            pres = FakePresence()
+            store = DraftStore(runtime_dir)
+            eng = ProctorEngine(ProctorConfig(), FakeWindowProvider(), pres, clf_obj, activity_log=log)
+            tl.attach(eng)
+            httpd = create_server(eng, port=0, timeline=tl, activity_log=log, draft_store=store)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            return eng, tl, pres, log, store, httpd, port
+
+        def _req(port: int, method: str, path: str, body: dict | None = None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            headers = {"Origin": "https://gate-2028-hub.vercel.app"}
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td) / "runtime"
+            clf1 = _SlowClf()
+            eng1, tl1, pres1, log1, store1, httpd1, port1 = _spawn_daemon(rdir, clf1)
+            try:
+                # Start Session #1 and accumulate 3m of CN notes + pyq
+                _req(port1, "POST", "/api/proctor/start", {"subject": "Computer Networks", "chapter": "CIDR", "resume": False, "sessionId": "run-500"})
+                tl1._on_window_sample({"app": "onenote", "title": "CIDR notes", "category": "study", "state": "monitoring", "dtSec": 60})
+                tl1._on_window_sample({"app": "chrome", "title": "GATE Overflow Subnetting PYQs", "category": "study", "state": "monitoring", "dtSec": 60})
+                tl1._on_window_sample({"app": "chrome", "title": "GATE Overflow Subnetting PYQs", "category": "study", "state": "monitoring", "dtSec": 60})
+                log1.emit("WIN", 'chrome | "GATE Overflow Subnetting PYQs" → study', level="ok")
+
+                # Pause -> flushes draft + last_log, releases webcam, returns draft + logs + vramGraceSec=60
+                code, pdata = _req(port1, "POST", "/api/proctor/stop", {"mode": "pause", "sessionId": "run-500"})
+                self.assertEqual(code, 200)
+                self.assertEqual(pdata["vramGraceSec"], 60)
+                self.assertEqual(pdata["draft"]["sessionId"], "run-500")
+                self.assertEqual(pdata["draft"]["activeSec"], 180)
+                self.assertGreaterEqual(len(pdata["logs"]["entries"]), 2)
+                self.assertTrue(store1.active_draft_path.is_file())
+                self.assertTrue(store1.last_log_path.is_file())
+
+                # GET /api/proctor/draft returns live paused draft
+                _, gdraft = _req(port1, "GET", "/api/proctor/draft")
+                self.assertEqual(gdraft["draft"]["activeSec"], 180)
+            finally:
+                eng1.shutdown()
+                httpd1.shutdown()
+                httpd1.server_close()
+
+            # Simulate >3m daemon auto-exit & FRESH daemon relaunch via gateproctor://start!
+            clf2 = _SlowClf()
+            eng2, tl2, pres2, log2, store2, httpd2, port2 = _spawn_daemon(rdir, clf2)
+            try:
+                self.assertEqual(tl2.get_live_summary()["timelineSummary"]["activeSec"], 0)
+                code, rdata = _req(port2, "POST", "/api/proctor/start", {"subject": "Computer Networks", "chapter": "CIDR", "resume": True, "sessionId": "run-500"})
+                self.assertEqual(code, 200)
+                self.assertTrue(rdata["rehydrated"])
+                self.assertEqual(tl2.get_live_summary()["timelineSummary"]["activeSec"], 180)
+                _, logs2 = _req(port2, "GET", "/api/proctor/logs?since=0")
+                self.assertTrue(any("Resumed session (daemon relaunched)" in e["message"] for e in logs2["entries"]))
+                self.assertTrue(any("GATE Overflow Subnetting PYQs" in e["message"] for e in logs2["entries"]))
+
+                # Add 30s more & finalize-report -> wipes active_session.json, KEEPS last_log.json!
+                tl2._on_window_sample({"app": "chrome", "title": "GATE Overflow Subnetting PYQs", "category": "study", "state": "monitoring", "dtSec": 30})
+                code, fdata = _req(port2, "POST", "/api/proctor/finalize-report", {"loggedSubject": "Computer Networks", "elapsedSec": 210})
+                self.assertEqual(code, 200)
+                self.assertEqual(fdata["report"]["activeSec"], 210)
+                self.assertFalse(store2.active_draft_path.exists())
+                self.assertTrue(store2.last_log_path.is_file())
+                self.assertIsNotNone(fdata.get("logs"))
+                self.assertTrue(any(e["tag"] == "REPORT" for e in fdata["logs"]["entries"]))
+
+                # Start Session #2 -> rotates last_log.json cleanly (Session #1 lines gone!)
+                _req(port2, "POST", "/api/proctor/start", {"subject": "Operating Systems", "chapter": "Paging", "resume": False, "sessionId": "run-600"})
+                tl2._on_window_sample({"app": "onenote", "title": "Paging notes", "category": "study", "state": "monitoring", "dtSec": 45})
+                _req(port2, "POST", "/api/proctor/stop", {"mode": "pause", "sessionId": "run-600"})
+                self.assertTrue(store2.active_draft_path.is_file())
+                _, logs_s2 = _req(port2, "GET", "/api/proctor/logs?since=0")
+                self.assertFalse(any("Resumed session (daemon relaunched)" in e["message"] for e in logs_s2["entries"]))
+
+                # Discard Session #2 -> wipes active_session.json & unloads VRAM immediately
+                u_before = clf2.unloads
+                _req(port2, "POST", "/api/proctor/stop", {"mode": "discard", "sessionId": "run-600"})
+                self.assertFalse(store2.active_draft_path.exists())
+                self.assertGreater(clf2.unloads, u_before)
+
+                # Clear logs endpoint wipes last_log.json & ring buffer
+                _req(port2, "POST", "/api/proctor/logs/clear", {})
+                self.assertFalse(store2.last_log_path.exists())
+                _, logs_empty = _req(port2, "GET", "/api/proctor/logs?since=0")
+                self.assertEqual(logs_empty["entries"], [])
+
+                # Race guard: finalize-report for Session #3 must NOT wipe Session #4's active draft!
+                clf2.allow_finish.clear()
+                clf2.in_gen.clear()
+                _req(port2, "POST", "/api/proctor/start", {"subject": "OS", "chapter": "Deadlock", "resume": False, "sessionId": "run-700"})
+                tl2._on_window_sample({"app": "onenote", "title": "Deadlock notes", "category": "study", "state": "monitoring", "dtSec": 60})
+                tl2._on_window_sample({"app": "onenote", "title": "Deadlock notes", "category": "study", "state": "monitoring", "dtSec": 60})
+                ft = threading.Thread(target=lambda: _req(port2, "POST", "/api/proctor/finalize-report", {"loggedSubject": "OS", "elapsedSec": 120}))
+                ft.start()
+                self.assertTrue(clf2.in_gen.wait(timeout=2.0))
+                _req(port2, "POST", "/api/proctor/start", {"subject": "DBMS", "chapter": "BCNF", "resume": False, "sessionId": "run-800"})
+                tl2._on_window_sample({"app": "onenote", "title": "BCNF notes", "category": "study", "state": "monitoring", "dtSec": 20})
+                _req(port2, "POST", "/api/proctor/stop", {"mode": "pause", "sessionId": "run-800"})
+                clf2.allow_finish.set()
+                ft.join(timeout=3.0)
+                kept = store2.load_active_draft("run-800")
+                self.assertIsNotNone(kept)
+                self.assertEqual(kept["activeSec"], 20)
+            finally:
+                clf2.allow_finish.set()
+                eng2.shutdown()
+                httpd2.shutdown()
+                httpd2.server_close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -68,6 +68,7 @@ class ProctorEngine:
         config_path: Any = None,
         on_idle_exit: Callable[[], None] | None = None,
         activity_log: ActivityLog | None = None,
+        on_persist: Callable[[str, bool], None] | None = None,
     ) -> None:
         self.config = config
         self._window_provider = window_provider
@@ -77,6 +78,7 @@ class ProctorEngine:
         self._wall_now = wall_time_fn or time.time
         self._config_path = config_path
         self._on_idle_exit = on_idle_exit
+        self._on_persist = on_persist
         self._log = activity_log if activity_log is not None else ACTIVITY_LOG
 
         self._lock = threading.Lock()
@@ -126,6 +128,53 @@ class ProctorEngine:
         self._status_extenders: list[Callable[[dict[str, Any]], None]] = []
         self._report_inflight = 0
         self._session_gen = 0
+        self._deferred_unload_timer: threading.Timer | None = None
+        self._last_checkpoint_ts = 0.0
+
+    def set_persist_callback(self, callback: Callable[[str, bool], None] | None) -> None:
+        with self._lock:
+            self._on_persist = callback
+
+    def _cancel_deferred_unload_locked(self) -> None:
+        t = self._deferred_unload_timer
+        self._deferred_unload_timer = None
+        if t is not None:
+            try:
+                t.cancel()
+            except Exception:
+                pass
+
+    def _schedule_deferred_unload(self, stop_gen: int, delay_sec: float) -> None:
+        delay = max(0.05, float(delay_sec))
+
+        def _fire() -> None:
+            should_unload = False
+            with self._lock:
+                self._deferred_unload_timer = None
+                if self._session_gen == stop_gen and self._state == "idle" and self._report_inflight == 0:
+                    should_unload = True
+            if should_unload:
+                self._log.emit("VRAM", f"Deferred pause unload after {int(round(delay))}s grace (keep_alive: 0)", level="info")
+                self._classifier.unload_model()
+
+        timer = threading.Timer(delay, _fire)
+        timer.daemon = True
+        with self._lock:
+            self._cancel_deferred_unload_locked()
+            if self._session_gen != stop_gen or self._state != "idle":
+                return
+            self._deferred_unload_timer = timer
+        timer.start()
+
+    def _run_persist(self, reason: str, force_flush: bool) -> None:
+        with self._lock:
+            cb = self._on_persist
+        if cb is None:
+            return
+        try:
+            cb(reason, force_flush)
+        except Exception:
+            pass
 
     # ---- Plugin hook registry (extensible for posture, analytics, OCR, MCP export) ----
 
@@ -193,11 +242,15 @@ class ProctorEngine:
         self._stop_evt.set()
         t = None
         with self._lock:
+            self._cancel_deferred_unload_locked()
+            had_session = self._ever_started
             self._state = "idle"
             self._window_epoch += 1
             epoch = self._window_epoch
             t = self._thread
             self._thread = None
+        if had_session:
+            self._run_persist("shutdown", True)
         self._classifier.set_active_window_epoch(epoch)
         self._classifier.unload_model()
         self._presence.release()
@@ -226,11 +279,13 @@ class ProctorEngine:
         hooks_to_run: list[tuple[EventHook, dict[str, Any]]] = []
         with self._lock:
             prev_state = self._state
+            self._cancel_deferred_unload_locked()
             self._session_gen += 1
             self._state = "monitoring"
             self._ever_started = True
             self._idle_since_ts = None
             self._last_activity_ts = now
+            self._last_checkpoint_ts = now
             self._subject = str(subject or "").strip()[:80]
             self._chapter = str(chapter or "").strip()[:120]
             if notebook_mode is not None:
@@ -279,11 +334,18 @@ class ProctorEngine:
             self._dispatch_hooks(hooks_to_run)
         return self.get_status(since_seq=0)
 
-    def stop(self, unload_model: bool = True, reason: str = "stop") -> dict[str, Any]:
+    def stop(
+        self,
+        unload_model: bool = True,
+        reason: str = "stop",
+        defer_unload_sec: float = 0.0,
+    ) -> dict[str, Any]:
         now = self._now()
         hooks_to_run: list[tuple[EventHook, dict[str, Any]]] = []
         with self._lock:
             prev_state = self._state
+            self._cancel_deferred_unload_locked()
+            stop_gen = self._session_gen
             self._state = "idle"
             self._window_epoch += 1
             epoch = self._window_epoch
@@ -311,14 +373,20 @@ class ProctorEngine:
                     "toState": "idle",
                     "reason": str(reason or "stop")[:64],
                 }))
-        # Invalidate in-flight AI work; optionally defer unload_model() until after finalize-report
+        # Invalidate in-flight AI work; pause releases webcam immediately and defers VRAM unload
         self._classifier.set_active_window_epoch(epoch)
         if unload_model:
             self._classifier.unload_model()
             self._presence.release()
+        elif defer_unload_sec > 0.0:
+            self._presence.release()
         self._log.emit("SYS", f"Stopped monitoring (reason={reason})", level="info")
         if hooks_to_run:
             self._dispatch_hooks(hooks_to_run)
+        if reason == "manual_pause":
+            self._run_persist("pause", True)
+        if (not unload_model) and defer_unload_sec > 0.0:
+            self._schedule_deferred_unload(stop_gen, defer_unload_sec)
         return self.get_status(since_seq=0)
 
     def set_notebook_mode(self, enabled: bool) -> dict[str, Any]:
@@ -393,6 +461,7 @@ class ProctorEngine:
         now = self._now()
         hooks_to_run: list[tuple[EventHook, dict[str, Any]]] = []
         with self._lock:
+            self._cancel_deferred_unload_locked()
             self._state = "idle"
             self._window_epoch += 1
             epoch = self._window_epoch
@@ -426,6 +495,7 @@ class ProctorEngine:
         self._log.emit("SYS", f"Manual pause: {clean_reason}", level="warn")
         if hooks_to_run:
             self._dispatch_hooks(hooks_to_run)
+        self._run_persist("manual_pause", True)
         return self.get_status(since_seq=0)
 
     def reset_strikes(self, resume_if_paused: bool = False) -> dict[str, Any]:
@@ -479,6 +549,7 @@ class ProctorEngine:
                     return
         if fire_idle_exit:
             self._log.emit("SYS", "Idle timeout reached — exiting cleanly", level="info")
+            self._run_persist("idle_exit", True)
             self._presence.release()
             cb = self._on_idle_exit
             if cb is not None:
@@ -655,6 +726,23 @@ class ProctorEngine:
             self._presence.release()
         if hooks_to_run:
             self._dispatch_hooks(hooks_to_run)
+        # Immediate flush on state pauses, or dirty-gated 15s periodic checkpoint
+        persist_reason = ""
+        persist_force = False
+        for _, payload in hooks_to_run:
+            et = str(payload.get("type", ""))
+            if et in ("auto_pause_absent", "auto_pause_save"):
+                persist_reason = et
+                persist_force = True
+                break
+        if not persist_reason:
+            with self._lock:
+                if self._state in ("monitoring", "paused_absent") and (now - self._last_checkpoint_ts) >= 15.0:
+                    self._last_checkpoint_ts = now
+                    persist_reason = "checkpoint"
+                    persist_force = False
+        if persist_reason:
+            self._run_persist(persist_reason, persist_force)
 
     def _apply_presence_locked(
         self, pres: PresenceResult, now: float
