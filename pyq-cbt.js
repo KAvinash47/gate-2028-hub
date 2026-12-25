@@ -17,6 +17,7 @@
   // Active CBT Runner session state
   let session = null;
   let tickInterval = null;
+  let tickCount = 0;
   let saveDraftTimer = null;
 
   // Reusable modal/overlay refs
@@ -55,16 +56,30 @@
     setTimeout(() => { toast.hidden = true; }, 3200);
   }
 
-  function showUndoDeleteToast(sheetTitle) {
+  function isDriveAutoLive(ds) {
+    return Boolean(ds && ds.liveToken && ds.autoSync && ds.state !== "disconnected" && ds.state !== "conflict");
+  }
+
+  function showUndoDeleteToast(sheetTitle, saveRes) {
     const toast = document.getElementById("toast");
+    const ds = getDriveStatus();
+    const localSuffix = isDriveAutoLive(ds) ? "" : " (saved locally — reconnect Google Drive to auto-backup)";
     if (!toast) {
-      notify(`Deleted "${sheetTitle}".`);
+      notify(`Deleted "${sheetTitle}"${localSuffix}`);
       return;
     }
     clearTimeout(undoDeleteTimer);
     clearNode(toast);
     toast.classList.add("has-action");
-    toast.appendChild(el("span", "", `Deleted "${sheetTitle}"`));
+    toast.appendChild(el("span", "", `Deleted "${sheetTitle}"${localSuffix}`));
+    if (saveRes && saveRes.driveSyncPromise && typeof saveRes.driveSyncPromise.then === "function") {
+      saveRes.driveSyncPromise.then((upRes) => {
+        if (upRes && upRes.authExpired && toast.classList.contains("has-action") && !toast.hidden) {
+          const sp = toast.querySelector("span");
+          if (sp) sp.textContent = `Deleted "${sheetTitle}" (saved locally — reconnect Google Drive to auto-backup)`;
+        }
+      }).catch(() => {});
+    }
     const undoBtn = el("button", "toast-action-btn", "Undo");
     undoBtn.type = "button";
     undoBtn.addEventListener("click", () => {
@@ -73,9 +88,9 @@
       if (target) {
         target.deleted = false;
         target.updatedAtMs = Date.now();
-        Store.saveState(state);
+        const saveRes = persistState({ immediate: true });
         renderLibrary();
-        notify(`Restored "${target.title}".`);
+        notifyDriveBackup(`Restored "${target.title}"`, saveRes, `Backed up restored "${target.title}" to Google Drive.`);
       }
       lastDeletedSheet = null;
       toast.hidden = true;
@@ -99,9 +114,74 @@
     return `${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
   }
 
-  function persistState() {
-    const res = Store.saveState(state);
+  function getDriveStatus() {
+    if (window.GateSync && typeof window.GateSync.getDriveStatus === "function") {
+      return window.GateSync.getDriveStatus();
+    }
+    return null;
+  }
+
+  function persistState(opts) {
+    const res = Store.saveState(state, false, opts);
     if (!res.ok) notify(res.error || "Storage error.");
+    return res;
+  }
+
+  function notifyDriveBackup(label, saveRes, doneMsg) {
+    if (!saveRes || !saveRes.ok) return;
+    const ds = getDriveStatus();
+    if (isDriveAutoLive(ds)) {
+      notify(`${label} — backing up to Google Drive...`);
+      if (saveRes.driveSyncPromise && typeof saveRes.driveSyncPromise.then === "function") {
+        saveRes.driveSyncPromise.then((upRes) => {
+          if (upRes && upRes.ok) {
+            notify(doneMsg || `${label} — backed up to Google Drive.`);
+          } else if (upRes && upRes.authExpired) {
+            notify(`${label} — saved locally — reconnect Google Drive to auto-backup`);
+          } else if (upRes && upRes.error) {
+            notify(`${label} — saved locally — Drive backup failed (${upRes.error})`);
+          }
+        }).catch(() => {});
+      }
+    } else if (ds && ds.liveToken && !ds.autoSync) {
+      notify(`${label} — saved locally — turn on Drive Auto-sync to auto-backup`);
+    } else if (ds && ds.state === "conflict") {
+      notify(`${label} — saved locally — resolve Google Drive conflict to auto-backup`);
+    } else {
+      notify(`${label} — saved locally — reconnect Google Drive to auto-backup`);
+    }
+  }
+
+  function countDraftAnswered(draft) {
+    const ans = (draft && (draft.answers || draft.responses)) || {};
+    let n = 0;
+    for (const k of Object.keys(ans)) {
+      const v = ans[k];
+      if (Array.isArray(v) ? v.length > 0 : String(v || "").trim().length > 0) n++;
+    }
+    return n;
+  }
+
+  function getActiveSheetOrRedrill(sheetId) {
+    let sheet = getActiveSheets().find((s) => s.id === sheetId);
+    if (!sheet && sheetId && sheetId.startsWith("redrill-")) {
+      const built = Store.buildRedrillSheet(state, sheetId.replace("redrill-", ""));
+      if (built && built.questions.length > 0) sheet = built;
+    }
+    return sheet || null;
+  }
+
+  function resolveResumeIndex(sheet, draft) {
+    if (!sheet || !Array.isArray(sheet.questions) || sheet.questions.length === 0) return 0;
+    const rawIdx = draft.currentIndex !== undefined ? draft.currentIndex : draft.currentIdx;
+    const clamped = Math.max(0, Math.min(sheet.questions.length - 1, Number(rawIdx) || 0));
+    if (draft.currentQuestionId) {
+      const curAtClamped = sheet.questions[clamped];
+      if (curAtClamped && curAtClamped.id === draft.currentQuestionId) return clamped;
+      const byId = sheet.questions.findIndex((q) => q.id === draft.currentQuestionId);
+      if (byId !== -1) return byId;
+    }
+    return clamped;
   }
 
   function getActiveSheets() {
@@ -273,10 +353,14 @@
         }
         state.sheets.unshift(finalSheet);
       }
-      persistState();
+      const saveRes = persistState({ immediate: true });
       previewDialog.close();
       renderLibrary();
-      notify(`Saved "${finalSheet.title}" (${finalSheet.questions.length} Qs · ${finalSheet.totalMarks} marks).`);
+      notifyDriveBackup(
+        `Saved "${finalSheet.title}" (${finalSheet.questions.length} Qs)`,
+        saveRes,
+        `Backed up "${finalSheet.title}" to Google Drive.`
+      );
     });
     foot.appendChild(cancelBtn);
     foot.appendChild(saveBtn);
@@ -370,27 +454,42 @@
     if (!rootEl) return;
     clearNode(rootEl);
 
-    const draft = Store.loadActiveDraft();
+    const allDrafts = typeof Store.loadAllDrafts === "function" ? Store.loadAllDrafts() : { lastSheetId: "", draftsBySheet: {} };
+    const draftsBySheet = allDrafts.draftsBySheet || {};
+    let draft = null;
+    if (!session) {
+      const candidateOrder = [];
+      if (allDrafts.lastSheetId && draftsBySheet[allDrafts.lastSheetId]) candidateOrder.push(draftsBySheet[allDrafts.lastSheetId]);
+      Object.values(draftsBySheet)
+        .sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0))
+        .forEach((d) => {
+          if (!candidateOrder.some((x) => x.sheetId === d.sheetId)) candidateOrder.push(d);
+        });
+      draft = candidateOrder.find((d) => Boolean(getActiveSheetOrRedrill(d.sheetId))) || null;
+    }
     if (draft && !session) {
+      const draftSheet = getActiveSheetOrRedrill(draft.sheetId);
+      const qTotal = draftSheet ? draftSheet.questions.length : draft.questionIds.length;
+      const qPos = (draftSheet ? resolveResumeIndex(draftSheet, draft) : (draft.currentIndex || 0)) + 1;
       const banner = el("div", "pyq-resume-banner");
       const info = el("div", "pyq-resume-info");
       info.appendChild(el("strong", "", `Resume active session: ${draft.sheetTitle || "PYQ Session"}`));
-      const remTxt = draft.mode === "exam" && draft.endAtMs
-        ? ` · ${fmtMmSs(Math.max(0, (draft.endAtMs - Date.now()) / 1000))} left`
+      const remSec = draft.remainingSec !== null && draft.remainingSec !== undefined
+        ? Number(draft.remainingSec)
+        : (draft.mode === "exam" && draft.endAtMs ? Math.max(0, (draft.endAtMs - Date.now()) / 1000) : 0);
+      const remTxt = draft.mode === "exam" && remSec > 0
+        ? ` · ${fmtMmSs(remSec)} left`
         : "";
-      const ansCount = draft.responses ? Object.keys(draft.responses).filter((k) => {
-        const v = draft.responses[k];
-        return Array.isArray(v) ? v.length > 0 : String(v || "").trim().length > 0;
-      }).length : 0;
-      info.appendChild(el("span", "", `Q${(draft.currentIdx || 0) + 1}/${draft.questionIds.length} · ${ansCount} answered · ${draft.mode.toUpperCase()}${remTxt}`));
+      const ansCount = countDraftAnswered(draft);
+      info.appendChild(el("span", "", `Q${qPos} / ${qTotal} · ${ansCount} answered · ${draft.mode.toUpperCase()}${remTxt}`));
       const actions = el("div", "pyq-resume-actions");
-      const resumeBtn = el("button", "btn btn-primary pyq-cbt-btn-sm", "Resume");
+      const resumeBtn = el("button", "btn btn-primary pyq-cbt-btn-sm", `Resume (Q${qPos} / ${qTotal})`);
       resumeBtn.type = "button";
       resumeBtn.addEventListener("click", () => resumeFromDraft(draft));
       const discBtn = el("button", "btn btn-ghost pyq-cbt-btn-sm", "Discard");
       discBtn.type = "button";
       discBtn.addEventListener("click", () => {
-        Store.clearActiveDraft();
+        Store.clearActiveDraft(draft.sheetId);
         renderLibrary();
         notify("Discarded saved session draft.");
       });
@@ -541,6 +640,7 @@
       const card = el("article", "pyq-sheet-card");
       card.dataset.sheetId = sheet.id;
 
+      const sheetDraft = draftsBySheet[sheet.id] || null;
       const top = el("div", "pyq-sheet-top");
       const titleWrap = el("div");
       titleWrap.appendChild(el("h3", "pyq-sheet-title", sheet.title));
@@ -548,6 +648,11 @@
       badges.appendChild(el("span", "pyq-badge pyq-badge-subject", Store.SUBJECT_LABELS[sheet.subjectId] || sheet.subjectId));
       badges.appendChild(el("span", "pyq-badge", `${sheet.questions.length} Qs · ${sheet.totalMarks} marks`));
       badges.appendChild(el("span", "pyq-badge", `${sheet.targetMin} min`));
+      if (sheetDraft) {
+        const dPos = resolveResumeIndex(sheet, sheetDraft) + 1;
+        const dAns = countDraftAnswered(sheetDraft);
+        badges.appendChild(el("span", "pyq-badge pyq-badge-lucky", `Paused · Q${dPos}/${sheet.questions.length} · ${dAns} ans`));
+      }
       titleWrap.appendChild(badges);
       top.appendChild(titleWrap);
       card.appendChild(top);
@@ -584,14 +689,44 @@
       card.appendChild(metrics);
 
       const actions = el("div", "pyq-sheet-actions");
-      const pracBtn = el("button", "btn btn-primary pyq-cbt-btn-sm", doneQ > 0 ? "Resume / Practice" : "Practice Mode");
-      pracBtn.type = "button";
-      pracBtn.addEventListener("click", () => startSession(sheet, "practice"));
-      const examBtn = el("button", "btn btn-secondary pyq-cbt-btn-sm", "Exam Mode (CBT)");
-      examBtn.type = "button";
-      examBtn.addEventListener("click", () => startSession(sheet, "exam"));
-      actions.appendChild(pracBtn);
-      actions.appendChild(examBtn);
+      if (sheetDraft) {
+        const dPos = resolveResumeIndex(sheet, sheetDraft) + 1;
+        const resumeCardBtn = el("button", "btn btn-primary pyq-cbt-btn-sm", `Resume (Q${dPos} / ${sheet.questions.length})`);
+        resumeCardBtn.type = "button";
+        resumeCardBtn.dataset.action = "resume-sheet";
+        resumeCardBtn.addEventListener("click", () => resumeFromDraft(sheetDraft));
+        actions.appendChild(resumeCardBtn);
+
+        const restartBtn = el("button", "btn btn-secondary pyq-cbt-btn-sm", "Restart");
+        restartBtn.type = "button";
+        restartBtn.dataset.action = "restart-sheet";
+        restartBtn.addEventListener("click", () => {
+          Store.clearActiveDraft(sheet.id);
+          startSession(sheet, sheetDraft.mode === "exam" ? "exam" : "practice");
+        });
+        actions.appendChild(restartBtn);
+
+        if (sheetDraft.mode === "exam") {
+          const pracAltBtn = el("button", "btn btn-ghost pyq-cbt-btn-sm", "Practice Mode");
+          pracAltBtn.type = "button";
+          pracAltBtn.addEventListener("click", () => startSession(sheet, "practice"));
+          actions.appendChild(pracAltBtn);
+        } else {
+          const examAltBtn = el("button", "btn btn-ghost pyq-cbt-btn-sm", "Exam Mode (CBT)");
+          examAltBtn.type = "button";
+          examAltBtn.addEventListener("click", () => startSession(sheet, "exam"));
+          actions.appendChild(examAltBtn);
+        }
+      } else {
+        const pracBtn = el("button", "btn btn-primary pyq-cbt-btn-sm", doneQ > 0 ? "Practice Again" : "Practice Mode");
+        pracBtn.type = "button";
+        pracBtn.addEventListener("click", () => startSession(sheet, "practice"));
+        const examBtn = el("button", "btn btn-secondary pyq-cbt-btn-sm", "Exam Mode (CBT)");
+        examBtn.type = "button";
+        examBtn.addEventListener("click", () => startSession(sheet, "exam"));
+        actions.appendChild(pracBtn);
+        actions.appendChild(examBtn);
+      }
 
       if (doneQ > 0) {
         const revBtn = el("button", "btn btn-ghost pyq-cbt-btn-sm", "Review");
@@ -607,9 +742,9 @@
         sheet.deleted = true;
         sheet.updatedAtMs = Date.now();
         lastDeletedSheet = sheet;
-        persistState();
+        const delRes = persistState({ immediate: true });
         renderLibrary();
-        showUndoDeleteToast(sheet.title);
+        showUndoDeleteToast(sheet.title, delRes);
       });
       actions.appendChild(delBtn);
 
@@ -680,51 +815,119 @@
     mobilePaletteOpen = false;
     bookmarkPickerOpenFor = null;
     mountCbtOverlay();
-    scheduleDraftSave();
+    flushDraftNow();
     startTickLoop();
     renderCbt();
   }
 
   function resumeFromDraft(draft) {
-    let sheet = getActiveSheets().find((s) => s.id === draft.sheetId);
-    if (!sheet && draft.sheetId && draft.sheetId.startsWith("redrill-")) {
-      sheet = Store.buildRedrillSheet(state, draft.sheetId.replace("redrill-", ""));
-    }
+    if (!draft || !draft.sheetId) return;
+    const sheet = getActiveSheetOrRedrill(draft.sheetId);
     if (!sheet) {
-      Store.clearActiveDraft();
+      Store.clearActiveDraft(draft.sheetId);
       notify("Original sheet was deleted — draft cleared.");
       renderLibrary();
       return;
     }
     const now = Date.now();
+    const resumeIdx = resolveResumeIndex(sheet, draft);
+    const mode = draft.mode === "exam" ? "exam" : (draft.mode === "redrill" ? "redrill" : "practice");
+    const savedRemSec = draft.remainingSec !== null && draft.remainingSec !== undefined && Number.isFinite(Number(draft.remainingSec))
+      ? Math.max(0, Number(draft.remainingSec))
+      : null;
+    const endAtMs = mode === "exam"
+      ? (savedRemSec !== null ? now + savedRemSec * 1000 : (Number(draft.endAtMs) || (now + (sheet.targetMin || 40) * 60 * 1000)))
+      : 0;
+    const restoredResponses = draft.answers && typeof draft.answers === "object"
+      ? draft.answers
+      : (draft.responses && typeof draft.responses === "object" ? draft.responses : {});
+    const restoredTimers = draft.perQSec && typeof draft.perQSec === "object"
+      ? draft.perQSec
+      : (draft.qTimers && typeof draft.qTimers === "object" ? draft.qTimers : {});
+    const restoredVisited = draft.visited && typeof draft.visited === "object" ? { ...draft.visited } : {};
+    if (sheet.questions[resumeIdx]) restoredVisited[sheet.questions[resumeIdx].id] = true;
+
     session = {
       attemptId: draft.attemptId || `att-${now}`,
       sheet,
       sheetId: sheet.id,
       sheetTitle: sheet.title,
-      mode: draft.mode === "exam" ? "exam" : "practice",
+      mode,
       sectionFilter: "ALL",
-      currentIdx: Math.max(0, Math.min(sheet.questions.length - 1, Number(draft.currentIdx) || 0)),
-      startedAtMs: Number(draft.startedAtMs) || now,
-      endAtMs: Number(draft.endAtMs) || 0,
-      responses: draft.responses && typeof draft.responses === "object" ? draft.responses : {},
-      confidence: draft.confidence && typeof draft.confidence === "object" ? draft.confidence : {},
-      checked: draft.checked && typeof draft.checked === "object" ? draft.checked : {},
-      marked: draft.marked && typeof draft.marked === "object" ? draft.marked : {},
-      visited: draft.visited && typeof draft.visited === "object" ? draft.visited : {},
-      qTimers: draft.qTimers && typeof draft.qTimers === "object" ? draft.qTimers : {},
+      currentIdx: resumeIdx,
+      startedAtMs: Number(draft.sheetStartedAt || draft.startedAtMs) || now,
+      endAtMs,
+      responses: { ...restoredResponses },
+      confidence: draft.confidence && typeof draft.confidence === "object" ? { ...draft.confidence } : {},
+      checked: draft.checked && typeof draft.checked === "object" ? { ...draft.checked } : {},
+      marked: draft.marked && typeof draft.marked === "object" ? { ...draft.marked } : {},
+      visited: restoredVisited,
+      qTimers: { ...restoredTimers },
       lastTickMs: now,
-      scratchpad: typeof draft.scratchpad === "string" ? draft.scratchpad : "",
+      scratchpad: typeof (draft.roughPad !== undefined ? draft.roughPad : draft.scratchpad) === "string"
+        ? (draft.roughPad !== undefined ? draft.roughPad : draft.scratchpad)
+        : "",
       submitted: false,
-      mistakeTags: draft.mistakeTags && typeof draft.mistakeTags === "object" ? draft.mistakeTags : {},
-      trapNotes: draft.trapNotes && typeof draft.trapNotes === "object" ? draft.trapNotes : {},
-      flagged: draft.flagged && typeof draft.flagged === "object" ? draft.flagged : {},
+      mistakeTags: draft.mistakeTags && typeof draft.mistakeTags === "object" ? { ...draft.mistakeTags } : {},
+      trapNotes: draft.trapNotes && typeof draft.trapNotes === "object" ? { ...draft.trapNotes } : {},
+      flagged: draft.flagged && typeof draft.flagged === "object" ? { ...draft.flagged } : {},
     };
     mobilePaletteOpen = false;
     bookmarkPickerOpenFor = null;
     mountCbtOverlay();
+    if (padTextarea) padTextarea.value = session.scratchpad || "";
+    flushDraftNow();
     startTickLoop();
     renderCbt();
+  }
+
+  function flushElapsedIntoTimers() {
+    if (!session || session.submitted || session.mode === "review") return;
+    const now = Date.now();
+    const deltaSec = Math.min(30, Math.max(0, (now - session.lastTickMs) / 1000));
+    session.lastTickMs = now;
+    const curQ = session.sheet.questions[session.currentIdx];
+    if (curQ && deltaSec > 0) {
+      session.qTimers[curQ.id] = (Number(session.qTimers[curQ.id]) || 0) + deltaSec;
+    }
+  }
+
+  function buildDraftPayload() {
+    const now = Date.now();
+    const maxIdx = Math.max(0, session.sheet.questions.length - 1);
+    const currentIndex = Math.max(0, Math.min(maxIdx, Number(session.currentIdx) || 0));
+    const curQ = session.sheet.questions[currentIndex];
+    const remainingSec = session.mode === "exam" && session.endAtMs > 0
+      ? Math.max(0, Math.round((session.endAtMs - now) / 1000))
+      : null;
+    return {
+      attemptId: session.attemptId,
+      sheetId: session.sheetId,
+      sheetTitle: session.sheetTitle,
+      questionIds: session.sheet.questions.map((q) => q.id),
+      currentQuestionId: curQ ? curQ.id : "",
+      mode: session.mode,
+      currentIndex,
+      currentIdx: currentIndex,
+      sheetStartedAt: session.startedAtMs,
+      startedAtMs: session.startedAtMs,
+      endAtMs: session.endAtMs,
+      remainingSec,
+      answers: session.responses,
+      responses: session.responses,
+      confidence: session.confidence,
+      checked: session.checked,
+      marked: session.marked,
+      visited: session.visited,
+      perQSec: session.qTimers,
+      qTimers: session.qTimers,
+      roughPad: session.scratchpad,
+      scratchpad: session.scratchpad,
+      mistakeTags: session.mistakeTags,
+      trapNotes: session.trapNotes,
+      flagged: session.flagged,
+      updatedAtMs: now,
+    };
   }
 
   function scheduleDraftSave() {
@@ -732,56 +935,22 @@
     clearTimeout(saveDraftTimer);
     saveDraftTimer = setTimeout(() => {
       if (!session || session.submitted || session.mode === "review") return;
-      Store.saveActiveDraft({
-        attemptId: session.attemptId,
-        sheetId: session.sheetId,
-        sheetTitle: session.sheetTitle,
-        questionIds: session.sheet.questions.map((q) => q.id),
-        mode: session.mode,
-        currentIdx: session.currentIdx,
-        startedAtMs: session.startedAtMs,
-        endAtMs: session.endAtMs,
-        responses: session.responses,
-        confidence: session.confidence,
-        checked: session.checked,
-        marked: session.marked,
-        visited: session.visited,
-        qTimers: session.qTimers,
-        scratchpad: session.scratchpad,
-        mistakeTags: session.mistakeTags,
-        trapNotes: session.trapNotes,
-        flagged: session.flagged,
-      });
-    }, 180);
+      flushElapsedIntoTimers();
+      Store.saveActiveDraft(buildDraftPayload());
+    }, 150);
   }
 
   function flushDraftNow() {
     if (!session || session.submitted || session.mode === "review") return;
     clearTimeout(saveDraftTimer);
-    Store.saveActiveDraft({
-      attemptId: session.attemptId,
-      sheetId: session.sheetId,
-      sheetTitle: session.sheetTitle,
-      questionIds: session.sheet.questions.map((q) => q.id),
-      mode: session.mode,
-      currentIdx: session.currentIdx,
-      startedAtMs: session.startedAtMs,
-      endAtMs: session.endAtMs,
-      responses: session.responses,
-      confidence: session.confidence,
-      checked: session.checked,
-      marked: session.marked,
-      visited: session.visited,
-      qTimers: session.qTimers,
-      scratchpad: session.scratchpad,
-      mistakeTags: session.mistakeTags,
-      trapNotes: session.trapNotes,
-      flagged: session.flagged,
-    });
+    saveDraftTimer = null;
+    flushElapsedIntoTimers();
+    Store.saveActiveDraft(buildDraftPayload());
   }
 
   function startTickLoop() {
     stopTickLoop();
+    tickCount = 0;
     tickInterval = setInterval(() => {
       if (!session || session.submitted || session.mode === "review") return;
       const now = Date.now();
@@ -790,6 +959,10 @@
       const curQ = session.sheet.questions[session.currentIdx];
       if (curQ) {
         session.qTimers[curQ.id] = (Number(session.qTimers[curQ.id]) || 0) + deltaSec;
+      }
+      tickCount += 1;
+      if (tickCount % 5 === 0) {
+        Store.saveActiveDraft(buildDraftPayload());
       }
       // Update timer pills lightweight (without re-rendering whole question DOM!)
       const topTimer = document.getElementById("pyq-top-timer");
@@ -901,13 +1074,14 @@
 
   function goToQuestion(idx) {
     if (!session) return;
+    flushElapsedIntoTimers();
     const max = session.sheet.questions.length - 1;
     session.currentIdx = Math.max(0, Math.min(max, idx));
     const q = session.sheet.questions[session.currentIdx];
     if (q) session.visited[q.id] = true;
     bookmarkPickerOpenFor = null;
     mobilePaletteOpen = false;
-    scheduleDraftSave();
+    flushDraftNow();
     renderCbt();
   }
 
@@ -923,7 +1097,7 @@
     } else {
       session.responses[q.id] = [optKey];
     }
-    scheduleDraftSave();
+    flushDraftNow();
     renderCbt();
   }
 
@@ -1028,11 +1202,12 @@
       deleted: false,
     };
     state.attempts.unshift(attemptSummary);
-    Store.clearActiveDraft();
+    Store.clearActiveDraft(session.sheetId);
 
     const sylRes = Store.syncMistakesToSyllabus(syllabusMistakes, session.sheetTitle, session.attemptId);
-    persistState();
+    const subRes = persistState({ immediate: true });
     renderCbt();
+    notifyDriveBackup("Attempt saved", subRes, "Attempt backed up to Google Drive.");
     openResultsModal(attemptSummary, score, sylRes.linked, autoSubmitted);
   }
 
@@ -1259,7 +1434,7 @@
       cb.dataset.conf = ck;
       cb.addEventListener("click", () => {
         session.confidence[curQ.id] = session.confidence[curQ.id] === ck ? null : ck;
-        scheduleDraftSave();
+        flushDraftNow();
         renderCbt();
       });
       confRow.appendChild(cb);
@@ -1337,7 +1512,7 @@
       clearBtn.addEventListener("click", () => {
         delete session.responses[curQ.id];
         delete session.checked[curQ.id];
-        scheduleDraftSave();
+        flushDraftNow();
         renderCbt();
       });
       leftAct.appendChild(clearBtn);
@@ -1346,7 +1521,7 @@
       markBtn.type = "button";
       markBtn.addEventListener("click", () => {
         session.marked[curQ.id] = !session.marked[curQ.id];
-        scheduleDraftSave();
+        flushDraftNow();
         renderCbt();
       });
       leftAct.appendChild(markBtn);
@@ -1360,7 +1535,7 @@
         state.questionStats[curQ.id].updatedAtMs = Date.now();
         persistState();
       }
-      scheduleDraftSave();
+      flushDraftNow();
       renderCbt();
     });
     leftAct.appendChild(flagBtn);
@@ -1467,7 +1642,7 @@
             state.questionStats[curQ.id].updatedAtMs = Date.now();
             persistState();
           }
-          scheduleDraftSave();
+          flushDraftNow();
           renderCbt();
         });
         mRow.appendChild(mb);
@@ -1481,6 +1656,10 @@
       noteInput.maxLength = 400;
       noteInput.placeholder = "Your personal trap note (saved forever)...";
       noteInput.value = session.trapNotes[curQ.id] || "";
+      noteInput.addEventListener("input", () => {
+        session.trapNotes[curQ.id] = noteInput.value;
+        scheduleDraftSave();
+      });
       noteInput.addEventListener("change", () => {
         session.trapNotes[curQ.id] = noteInput.value.trim();
         if (state.questionStats[curQ.id]) {
@@ -1488,7 +1667,7 @@
           state.questionStats[curQ.id].updatedAtMs = Date.now();
           persistState();
         }
-        scheduleDraftSave();
+        flushDraftNow();
         notify("Trap note saved.");
       });
       noteRow.appendChild(noteInput);
@@ -1642,7 +1821,7 @@
     const res = Store.scoreQuestion(q, session.responses[q.id]);
     saveQuestionStatImmediate(q, res, session.qTimers[q.id] || 0, session.confidence[q.id] || null);
     persistState();
-    scheduleDraftSave();
+    flushDraftNow();
     renderCbt();
   }
 
@@ -1675,7 +1854,7 @@
     if (low === "m" && !session.submitted && session.mode !== "review") {
       e.preventDefault();
       session.marked[curQ.id] = !session.marked[curQ.id];
-      scheduleDraftSave();
+      flushDraftNow();
       renderCbt();
       return;
     }
@@ -1683,7 +1862,7 @@
       e.preventDefault();
       delete session.responses[curQ.id];
       delete session.checked[curQ.id];
-      scheduleDraftSave();
+      flushDraftNow();
       renderCbt();
       return;
     }
@@ -1711,6 +1890,9 @@
       initialized = true;
       document.addEventListener("keydown", handleKeydown);
       window.addEventListener("pagehide", flushDraftNow);
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "hidden") flushDraftNow();
+      });
       window.addEventListener("storage", (e) => {
         if (e.key === Store.STORAGE_KEY && e.newValue) {
           try {

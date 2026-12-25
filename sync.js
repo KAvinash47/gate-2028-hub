@@ -1719,11 +1719,46 @@
       gdriveUploadInFlight = false;
       if (gdrivePendingAutoUpload && gdriveHasLiveToken() && gdriveConfig.autoSync) {
         gdrivePendingAutoUpload = false;
-        scheduleGdriveUpload();
+        if (reason === "auto-immediate" || reason === "auto-followup") {
+          setTimeout(() => {
+            if (gdriveConfig.autoSync && gdriveHasLiveToken() && gdriveState !== "disconnected" && gdriveState !== "conflict") {
+              uploadToGoogleDrive({ reason: "auto-followup" });
+            }
+          }, 30);
+        } else {
+          scheduleGdriveUpload();
+        }
       } else {
         gdrivePendingAutoUpload = false;
       }
     }
+  }
+
+  function getDriveStatus() {
+    const liveToken = gdriveHasLiveToken();
+    const state = gdriveState === "connected" && !liveToken ? "paused" : gdriveState;
+    return {
+      state,
+      connected: state === "connected" && liveToken,
+      liveToken,
+      autoSync: Boolean(gdriveConfig.autoSync),
+      pending: Boolean(gdriveUploadTimer || gdriveUploadInFlight || gdrivePendingAutoUpload || getGdrivePendingUpload()),
+      hasClientId: Boolean(gdriveConfig.clientId),
+      lastSyncMs: Number(gdriveConfig.lastSyncMs) || 0,
+    };
+  }
+
+  function syncDriveNow(reason = "manual") {
+    if (!gdriveHasLiveToken()) {
+      setGdrivePendingUpload(true);
+      if (gdriveState === "connected" || gdriveState === "syncing") {
+        gdriveMarkPaused("Drive paused — reconnect (1 click)", true);
+      }
+      return Promise.resolve({ ok: false, authExpired: true });
+    }
+    clearTimeout(gdriveUploadTimer);
+    gdriveUploadTimer = null;
+    return uploadToGoogleDrive({ reason });
   }
 
   function scheduleGdriveUpload() {
@@ -1923,20 +1958,31 @@
     }
   }
 
-  function push(appKey, payload) {
+  function push(appKey, payload, opts) {
+    const immediate = Boolean(opts && opts.immediate);
     setLocalTs(appKey, Date.now());
     pendingPayloads[appKey] = payload;
-    scheduleGdriveUpload();
+
+    let driveUploadPromise = null;
+    if (immediate && gdriveConfig.autoSync && gdriveHasLiveToken() && gdriveState !== "disconnected" && gdriveState !== "conflict") {
+      setGdrivePendingUpload(true);
+      clearTimeout(gdriveUploadTimer);
+      gdriveUploadTimer = null;
+      driveUploadPromise = uploadToGoogleDrive({ reason: "auto-immediate" });
+    } else {
+      scheduleGdriveUpload();
+    }
 
     if (DRIVE_ONLY_KEYS.has(appKey)) {
       if (gdriveState === "syncing") setStatus("Uploading to Drive...", "busy");
       else if (gdriveState === "paused") setStatus("Drive paused", "warn");
+      else if (gdriveState === "conflict") setStatus("Drive conflict", "warn");
       else if (gdriveState === "connected" && gdriveHasLiveToken()) {
-        setStatus(gdriveConfig.autoSync ? "Drive synced" : "Saved locally", gdriveConfig.autoSync ? "ok" : "muted");
+        setStatus(gdriveConfig.autoSync ? "Queued for Drive..." : "Saved locally", gdriveConfig.autoSync ? "busy" : "muted");
       } else {
         setStatus("Saved locally", "muted");
       }
-      return;
+      return driveUploadPromise;
     }
 
     if (!config.enabled || !isValidApiBase(config.apiBase)) {
@@ -1944,21 +1990,24 @@
         setStatus("Uploading to Drive...", "busy");
       } else if (gdriveState === "paused") {
         setStatus("Drive paused", "warn");
+      } else if (gdriveState === "conflict") {
+        setStatus("Drive conflict", "warn");
       } else if (gdriveState === "connected" && gdriveHasLiveToken()) {
-        setStatus(gdriveConfig.autoSync ? "Drive synced" : "Saved locally", gdriveConfig.autoSync ? "ok" : "muted");
+        setStatus(gdriveConfig.autoSync ? "Queued for Drive..." : "Saved locally", gdriveConfig.autoSync ? "busy" : "muted");
       } else {
         setStatus("Saved locally", "muted");
       }
-      return;
+      return driveUploadPromise;
     }
     if (authFailed) {
       setStatus("Sign in or check sync key", "warn");
-      return;
+      return driveUploadPromise;
     }
     clearTimeout(pushTimers[appKey]);
     pushTimers[appKey] = setTimeout(() => {
       pushNow(appKey, pendingPayloads[appKey]);
     }, 800);
+    return driveUploadPromise;
   }
 
   function flush() {
@@ -4256,6 +4305,8 @@
     mergeScheduleStates,
     sanitizePyqState: sanitizePyqStateSync,
     mergePyqStates: mergePyqStatesSync,
+    getDriveStatus,
+    syncDriveNow,
     DRIVE_ONLY_KEYS: Array.from(DRIVE_ONLY_KEYS),
   };
 })();

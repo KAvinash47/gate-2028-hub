@@ -608,7 +608,7 @@
     return createDefaultState();
   }
 
-  function saveState(state, skipSync) {
+  function saveState(state, skipSync, opts) {
     const clean = sanitizePyqState(state);
     clean.updatedAtMs = Math.max(clean.updatedAtMs || 0, Date.now());
     if (hasStorage()) {
@@ -620,42 +620,183 @@
         return { ok: false, error: err && err.name === "QuotaExceededError" ? "Storage full — export PYQ backup or delete old sheets." : "Could not save PYQ state." };
       }
     }
+    let driveSyncPromise = null;
     if (!skipSync && typeof window !== "undefined" && window.GateSync && typeof window.GateSync.push === "function") {
-      window.GateSync.push("pyq", clean);
+      driveSyncPromise = window.GateSync.push("pyq", clean, opts) || null;
     }
-    return { ok: true, state: clean };
+    return { ok: true, state: clean, driveSyncPromise };
   }
 
-  function loadActiveDraft() {
-    if (!hasStorage()) return null;
+  const MAX_ACTIVE_DRAFTS = 20;
+
+  function cloneCleanMap(obj) {
+    const out = {};
+    if (!obj || typeof obj !== "object" || Array.isArray(obj) || hasOwnForbiddenKey(obj)) return out;
+    const keys = Object.keys(obj);
+    for (let i = 0; i < keys.length && i < MAX_QUESTIONS_PER_SHEET + 10; i++) {
+      const k = keys[i];
+      if (!FORBIDDEN_KEYS.has(k)) out[k] = obj[k];
+    }
+    return out;
+  }
+
+  function normalizeDraft(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw) || hasOwnForbiddenKey(raw)) return null;
+    const sheetId = cleanId(raw.sheetId, "");
+    if (!sheetId || !Array.isArray(raw.questionIds) || raw.questionIds.length === 0) return null;
+    const questionIds = raw.questionIds
+      .slice(0, MAX_QUESTIONS_PER_SHEET)
+      .map((id) => cleanId(String(id || ""), ""))
+      .filter(Boolean);
+    if (questionIds.length === 0) return null;
+
+    const rawIdx = raw.currentIndex !== undefined ? raw.currentIndex : raw.currentIdx;
+    const currentIndex = Math.max(0, Math.min(questionIds.length - 1, Math.floor(sanitizeNum(rawIdx, 0, questionIds.length - 1, 0))));
+    const currentQuestionId = cleanId(raw.currentQuestionId, questionIds[currentIndex] || "");
+    const modeRaw = String(raw.mode || "practice").toLowerCase();
+    const mode = VALID_MODES.has(modeRaw) ? modeRaw : "practice";
+
+    const answers = cloneCleanMap(raw.answers !== undefined ? raw.answers : raw.responses);
+    const perQSec = cloneCleanMap(raw.perQSec !== undefined ? raw.perQSec : raw.qTimers);
+    const sheetStartedAt = Math.floor(sanitizeNum(raw.sheetStartedAt !== undefined ? raw.sheetStartedAt : raw.startedAtMs, 0, 9e15, Date.now()));
+    const endAtMs = Math.floor(sanitizeNum(raw.endAtMs, 0, 9e15, 0));
+    const remainingSec = raw.remainingSec !== null && raw.remainingSec !== undefined && Number.isFinite(Number(raw.remainingSec))
+      ? Math.max(0, Math.round(Number(raw.remainingSec)))
+      : (mode === "exam" && endAtMs > 0 ? Math.max(0, Math.round((endAtMs - Date.now()) / 1000)) : null);
+    const roughPad = typeof (raw.roughPad !== undefined ? raw.roughPad : raw.scratchpad) === "string"
+      ? String(raw.roughPad !== undefined ? raw.roughPad : raw.scratchpad).slice(0, 20000)
+      : "";
+    const updatedAtMs = Math.floor(sanitizeNum(raw.updatedAtMs, 0, 9e15, Date.now()));
+
+    return {
+      attemptId: cleanId(raw.attemptId, `att-${sheetStartedAt || updatedAtMs}`),
+      sheetId,
+      sheetTitle: cleanText(raw.sheetTitle, 160),
+      questionIds,
+      currentQuestionId,
+      mode,
+      currentIndex,
+      currentIdx: currentIndex,
+      sheetStartedAt,
+      startedAtMs: sheetStartedAt,
+      endAtMs,
+      remainingSec,
+      answers,
+      responses: answers,
+      confidence: cloneCleanMap(raw.confidence),
+      checked: cloneCleanMap(raw.checked),
+      marked: cloneCleanMap(raw.marked),
+      visited: cloneCleanMap(raw.visited),
+      perQSec,
+      qTimers: perQSec,
+      roughPad,
+      scratchpad: roughPad,
+      mistakeTags: cloneCleanMap(raw.mistakeTags),
+      trapNotes: cloneCleanMap(raw.trapNotes),
+      flagged: cloneCleanMap(raw.flagged),
+      updatedAtMs,
+    };
+  }
+
+  function loadAllDrafts() {
+    const empty = { version: 2, lastSheetId: "", draftsBySheet: {} };
+    if (!hasStorage()) return empty;
     try {
       const raw = localStorage.getItem(ACTIVE_DRAFT_KEY);
-      if (!raw) return null;
+      if (!raw) return empty;
       const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || hasOwnForbiddenKey(parsed)) return null;
-      if (!parsed.sheetId || !Array.isArray(parsed.questionIds) || parsed.questionIds.length === 0) return null;
-      return parsed;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || hasOwnForbiddenKey(parsed)) return empty;
+
+      const draftsBySheet = {};
+      if (parsed.draftsBySheet && typeof parsed.draftsBySheet === "object" && !Array.isArray(parsed.draftsBySheet) && !hasOwnForbiddenKey(parsed.draftsBySheet)) {
+        const keys = Object.keys(parsed.draftsBySheet);
+        for (let i = 0; i < keys.length && i < MAX_ACTIVE_DRAFTS + 5; i++) {
+          const k = keys[i];
+          if (FORBIDDEN_KEYS.has(k)) continue;
+          const norm = normalizeDraft(parsed.draftsBySheet[k]);
+          if (norm) draftsBySheet[norm.sheetId] = norm;
+        }
+      } else {
+        // Legacy single-draft migration
+        const legacy = normalizeDraft(parsed);
+        if (legacy) draftsBySheet[legacy.sheetId] = legacy;
+      }
+
+      const ids = Object.keys(draftsBySheet);
+      let lastSheetId = cleanId(parsed.lastSheetId || parsed.sheetId, "");
+      if (!lastSheetId || !draftsBySheet[lastSheetId]) {
+        ids.sort((a, b) => (draftsBySheet[b].updatedAtMs || 0) - (draftsBySheet[a].updatedAtMs || 0));
+        lastSheetId = ids[0] || "";
+      }
+      return { version: 2, lastSheetId, draftsBySheet };
     } catch {
-      return null;
+      return empty;
     }
   }
 
-  function saveActiveDraft(draft) {
-    if (!hasStorage() || !draft) return;
+  function writeAllDrafts(storeObj) {
+    if (!hasStorage()) return;
+    const entries = Object.values(storeObj.draftsBySheet || {})
+      .filter(Boolean)
+      .sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0))
+      .slice(0, MAX_ACTIVE_DRAFTS);
+
+    if (entries.length === 0) {
+      try { localStorage.removeItem(ACTIVE_DRAFT_KEY); } catch { /* ignore */ }
+      return;
+    }
+
+    const bounded = {};
+    for (const d of entries) bounded[d.sheetId] = d;
+    const lastSheetId = bounded[storeObj.lastSheetId] ? storeObj.lastSheetId : entries[0].sheetId;
+    const active = bounded[lastSheetId];
+
+    // Mirror active draft fields at top level alongside draftsBySheet for easy inspection & backward compatibility
+    const payload = {
+      ...active,
+      version: 2,
+      lastSheetId,
+      draftsBySheet: bounded,
+    };
     try {
-      localStorage.setItem(ACTIVE_DRAFT_KEY, JSON.stringify(draft));
+      localStorage.setItem(ACTIVE_DRAFT_KEY, JSON.stringify(payload));
     } catch {
       // ignore draft quota errors
     }
   }
 
-  function clearActiveDraft() {
-    if (!hasStorage()) return;
-    try {
-      localStorage.removeItem(ACTIVE_DRAFT_KEY);
-    } catch {
-      // ignore
+  function loadActiveDraft(sheetId) {
+    const all = loadAllDrafts();
+    if (sheetId) {
+      return all.draftsBySheet[sheetId] || null;
     }
+    return all.lastSheetId ? (all.draftsBySheet[all.lastSheetId] || null) : null;
+  }
+
+  function saveActiveDraft(draft) {
+    if (!hasStorage() || !draft) return null;
+    const norm = normalizeDraft({ ...draft, updatedAtMs: Date.now() });
+    if (!norm) return null;
+    const all = loadAllDrafts();
+    all.draftsBySheet[norm.sheetId] = norm;
+    all.lastSheetId = norm.sheetId;
+    writeAllDrafts(all);
+    return norm;
+  }
+
+  function clearActiveDraft(sheetId) {
+    if (!hasStorage()) return;
+    if (!sheetId) {
+      try { localStorage.removeItem(ACTIVE_DRAFT_KEY); } catch { /* ignore */ }
+      return;
+    }
+    const all = loadAllDrafts();
+    if (!all.draftsBySheet[sheetId]) return;
+    delete all.draftsBySheet[sheetId];
+    if (all.lastSheetId === sheetId) {
+      all.lastSheetId = "";
+    }
+    writeAllDrafts(all);
   }
 
   function todayKey() {
@@ -961,6 +1102,8 @@
     createDefaultState,
     loadState,
     saveState,
+    normalizeDraft,
+    loadAllDrafts,
     loadActiveDraft,
     saveActiveDraft,
     clearActiveDraft,
